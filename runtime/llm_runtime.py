@@ -164,6 +164,7 @@ class NativeLLMRuntime:
         tokenizer: Optional[Any] = None,
         extra_cflags: Optional[List[str]] = None,
         device: str = "cpu",
+        use_cuda_graph: bool = True,
     ):
         self.config = config
         self.weights = weights
@@ -172,6 +173,7 @@ class NativeLLMRuntime:
         self.tokenizer = tokenizer or SimpleTokenizer()
         self.extra_cflags = extra_cflags if extra_cflags is not None else ["-march=native", "-ffast-math"]
         self.device = device.lower()
+        self.use_cuda_graph = use_cuda_graph
 
         self.head_dim = config.hidden_size // config.num_attention_heads
         self.kv_dim = config.num_key_value_heads * self.head_dim
@@ -269,6 +271,15 @@ class NativeLLMRuntime:
             self._decode_kv_pairs.append((f"layer_{l_idx}_k_cache", dec_outs[2 * l_idx].name))
             self._decode_kv_pairs.append((f"layer_{l_idx}_v_cache", dec_outs[2 * l_idx + 1].name))
 
+        # Capture the entire Decode pass into a single static CUDA Graph when running on GPU!
+        if self.device == "cuda" and self.use_cuda_graph and hasattr(self.decode_entry.session, "enable_cuda_graph"):
+            # Initialize valid safe scalar inputs in VRAM before warmup & capture
+            self.decode_entry.session.write_tensor("input_ids", [0.0])
+            self.decode_entry.session.write_tensor("slot_mapping", [0.0])
+            self.decode_entry.session.write_tensor("block_table", [float(b) for b in range(self.num_blocks)])
+            self.decode_entry.session.write_tensor("context_len", [1.0])
+            self.decode_entry.session.enable_cuda_graph()
+
     @classmethod
     def from_huggingface(
         cls,
@@ -281,6 +292,7 @@ class NativeLLMRuntime:
         transpose_linear_weights: bool = True,
         extra_cflags: Optional[List[str]] = None,
         device: str = "cpu",
+        use_cuda_graph: bool = True,
     ) -> "NativeLLMRuntime":
         """Loads a genuine HuggingFace Qwen2 checkpoint directory (`config.json` + `.safetensors`)."""
         cfg_path = os.path.join(model_dir, "config.json")
@@ -336,6 +348,7 @@ class NativeLLMRuntime:
             tokenizer=tokenizer,
             extra_cflags=extra_cflags,
             device=device,
+            use_cuda_graph=use_cuda_graph,
         )
 
     @property
@@ -395,6 +408,9 @@ class NativeLLMRuntime:
                 dec_sess.write_raw_bytes(f"layer_{l_idx}_v_cache", sess.read_raw_bytes(v_out_name, kv_bytes))
 
         # Initialize linear block table [0, 1, ..., num_blocks-1] in Decode session ONCE
+        if hasattr(dec_sess, "sync_device"):
+            # Ensure default-stream D2D KV copies are visible to the non-blocking CUDA Graph stream!
+            dec_sess.sync_device()
         dec_sess.write_tensor("block_table", [float(b) for b in range(self.num_blocks)])
         return last_logits, P
 
@@ -475,6 +491,7 @@ class NativeLLMRuntime:
             "precision": self.precision,
             "decode_dram_bytes": self.decode_dram_bytes,
             "inplace_kv_aliases": self.decode_entry.compile_result.inplace_aliases,
+            "cuda_graph_captured": getattr(self.decode_entry.session, "cuda_graph_enabled", False),
             "prefill_bucket_stats": self.prefill_compiler.stats(),
         }
 

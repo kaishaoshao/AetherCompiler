@@ -76,11 +76,11 @@ def benchmark_gpu_qwen2():
     num_layers, dim, num_heads, num_kv_heads, intermediate, vocab_size = 4, 256, 8, 2, 512, 512
     prompt_len, gen_tokens = 24, 32
     print(
-        f"\n=== Live CUDA GPU End-to-End Qwen2 Serving Benchmark ===\n"
+        f"\n=== Live CUDA GPU End-to-End Qwen2 Serving Benchmark (Eager vs CUDA Graphs) ===\n"
         f"  Config: {num_layers} layers | dim={dim} | H={num_heads}, KV_H={num_kv_heads} | MLP={intermediate} | vocab={vocab_size}"
     )
-    print(f"{'Precision':<10} | {'VRAM (KB)':>10} | {'Ratio':>6} | {'TTFT (ms)':>10} | {'TPOT (ms)':>10} | {'GPU tok/s':>10}")
-    print("-" * 72)
+    print(f"{'Mode / Prec':<20} | {'VRAM (KB)':>10} | {'GPU Event (ms)':>14} | {'E2E TPOT (ms)':>13} | {'GPU tok/s':>10} | {'Graph Speedup':>13}")
+    print("-" * 96)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         _create_hf_qwen2_checkpoint(
@@ -88,21 +88,28 @@ def benchmark_gpu_qwen2():
             num_kv_heads=num_kv_heads, intermediate_size=intermediate, num_layers=num_layers,
         )
         prompt_ids = [4 + (i % 12) for i in range(prompt_len)]
-        fp32_vram = None
         for prec in ("fp32", "bf16", "int8", "int4"):
-            rt = NativeLLMRuntime.from_huggingface(
-                tmpdir, precision=prec, quant_group_size=32, max_seq_len=128,
-                block_size=8, prefill_buckets=(1, 8, 16, 32, 64), device="cuda",
-            )
-            rt.prefill_compiler.get_or_compile(prompt_len)
-            res = rt.generate_from_ids(prompt_ids, max_new_tokens=gen_tokens, stop_on_eos=False)
-            if fp32_vram is None:
-                fp32_vram = rt.decode_dram_bytes
-            ratio = fp32_vram / rt.decode_dram_bytes
-            print(
-                f"{prec.upper():<10} | {rt.decode_dram_bytes / 1024:>10.1f} | {ratio:>5.2f}x | "
-                f"{res.ttft_ms:>10.2f} | {res.tpot_ms:>10.3f} | {res.tokens_per_sec:>10.1f}"
-            )
+            eager_tpot = None
+            for use_cg, tag in [(False, "Eager"), (True, "CUDAGraph")]:
+                rt = NativeLLMRuntime.from_huggingface(
+                    tmpdir, precision=prec, quant_group_size=32, max_seq_len=128,
+                    block_size=8, prefill_buckets=(1, 8, 16, 32, 64), device="cuda",
+                    use_cuda_graph=use_cg,
+                )
+                rt.prefill_compiler.get_or_compile(prompt_len)
+                res = rt.generate_from_ids(prompt_ids, max_new_tokens=gen_tokens, stop_on_eos=False)
+                gpu_ev_ms = rt.decode_entry.session.benchmark_gpu(warmup=10, repeat=50)
+                if not use_cg:
+                    eager_tpot = res.tpot_ms
+                    sp_str = "1.00x"
+                else:
+                    sp = eager_tpot / res.tpot_ms if res.tpot_ms > 0 else 0.0
+                    sp_str = f"{sp:.2f}x"
+                label = f"{prec.upper()} ({tag})"
+                print(
+                    f"{label:<20} | {rt.decode_dram_bytes / 1024:>10.1f} | {gpu_ev_ms:>14.4f} | "
+                    f"{res.tpot_ms:>13.3f} | {res.tokens_per_sec:>10.1f} | {sp_str:>13}"
+                )
 
 
 def main():

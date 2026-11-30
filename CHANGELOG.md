@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.21.0] - 2026-11-30
+
+### Added
+- **CUDA Graphs Capture & Single-Submission Replay (`compiler/backend/cuda_emitter.py`, `runtime/cuda_jit.py`, `runtime/llm_runtime.py`, `tests/test_cuda_triton_gpu_backend.py`, `benchmarks/benchmark_cuda_gpu.py`)**:
+  - Routed every generated CUDA kernel launch (`<<<grid, block, 0, stream>>>`) and `cudaMemcpyAsync` onto a dedicated non-blocking `cudaStream_t`, enabling authentic `cudaStreamBeginCapture` -> `cudaStreamEndCapture` -> `cudaGraphInstantiate` -> `cudaGraphLaunch` capture of the entire multi-layer LLM Decode pass into a single static CUDA Graph.
+  - Added async stream H2D/D2H (`aether_gpu_h2d_async` / `aether_gpu_d2h_async` / `aether_gpu_stream_sync`) and `PersistentCudaSession.enable_cuda_graph()`, enabled by default on `NativeLLMRuntime(..., device="cuda", use_cuda_graph=True)` (with dynamic `context_len`, `slot_mapping`, `input_ids`, and RoPE updated in-place in GPU VRAM before each single-submission `cudaGraphLaunch`).
+  - Live RTX 5060 (`sm_120`, CUDA 12.8) measured speedups over Eager CUDA launch:
+    - 4-layer 128-dim Qwen2 Decode pure GPU `cudaEvent`: **`0.8344 ms -> 0.1670 ms` (`5.00×` faster)**, oracle `max_err = 2.99e-06` with identical tokens.
+    - 4-layer 256-dim Qwen2 Decode E2E serving: **FP32 `474.4 -> 1,178.0 tok/s` (`2.48×`)**, **BF16 `228.4 -> 647.6 tok/s` (`2.84×`)**, **INT8 `365.2 -> 538.7 tok/s` (`1.48×`)**, **INT4 `325.8 -> 577.7 tok/s` (`1.77×`)**.
+
+---
+
 ## [0.20.0] - 2026-11-30
 
 ### Added

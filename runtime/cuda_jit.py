@@ -148,6 +148,31 @@ class CudaJitExecutor:
         self.lib.aether_gpu_sync.argtypes = []
         self.lib.aether_gpu_sync.restype = ctypes.c_int
 
+        # CUDA Graphs & Async Stream C-ABI
+        self.lib.aether_gpu_graph_capture.argtypes = [ctypes.c_void_p]
+        self.lib.aether_gpu_graph_capture.restype = ctypes.c_void_p
+
+        self.lib.aether_gpu_graph_replay.argtypes = [ctypes.c_void_p]
+        self.lib.aether_gpu_graph_replay.restype = ctypes.c_int
+
+        self.lib.aether_gpu_graph_replay_sync.argtypes = [ctypes.c_void_p]
+        self.lib.aether_gpu_graph_replay_sync.restype = ctypes.c_int
+
+        self.lib.aether_gpu_graph_benchmark.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self.lib.aether_gpu_graph_benchmark.restype = ctypes.c_float
+
+        self.lib.aether_gpu_graph_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.aether_gpu_graph_destroy.restype = None
+
+        self.lib.aether_gpu_h2d_async.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        self.lib.aether_gpu_h2d_async.restype = ctypes.c_int
+
+        self.lib.aether_gpu_d2h_async.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        self.lib.aether_gpu_d2h_async.restype = ctypes.c_int
+
+        self.lib.aether_gpu_stream_sync.argtypes = [ctypes.c_void_p]
+        self.lib.aether_gpu_stream_sync.restype = ctypes.c_int
+
     @property
     def is_available(self) -> bool:
         return self._compiled and self.lib is not None and self.gpu_info is not None
@@ -254,9 +279,30 @@ class PersistentCudaSession:
         self.d_ptr = self.lib.aether_gpu_alloc(self.alloc_bytes)
         if not self.d_ptr:
             raise MemoryError(f"cudaMalloc failed for {self.alloc_bytes} bytes on GPU")
+        self._graph_handle = None
+        self._pending_h2d_bufs: List[Any] = []
 
         for name, data in static_inputs.items():
             self.write_tensor(name, data)
+
+    @property
+    def cuda_graph_enabled(self) -> bool:
+        return bool(self._graph_handle)
+
+    def enable_cuda_graph(self) -> bool:
+        """
+        Captures the entire GPU forward pass on `self.d_ptr` into a single static CUDA Graph
+        (`cudaStreamBeginCapture` -> `cudaStreamEndCapture` -> `cudaGraphInstantiate`).
+        Subsequent `run()` calls replay all kernels with a single `cudaGraphLaunch`!
+        """
+        if self._graph_handle:
+            return True
+        self.lib.aether_gpu_sync()
+        handle = self.lib.aether_gpu_graph_capture(self.d_ptr)
+        if not handle:
+            raise RuntimeError("CUDA Graph capture failed (aether_gpu_graph_capture returned NULL)")
+        self._graph_handle = handle
+        return True
 
     def write_tensor(self, name: str, data: Any) -> None:
         if name not in self.tensor_offsets:
@@ -270,16 +316,29 @@ class PersistentCudaSession:
         nbytes = min(len(raw), self.alloc_bytes - offset_bytes)
         if nbytes > 0:
             buf = ctypes.create_string_buffer(raw, nbytes)
-            err = self.lib.aether_gpu_h2d(self.d_ptr, offset_bytes, buf, nbytes)
+            if self._graph_handle:
+                self._pending_h2d_bufs.append(buf)
+                err = self.lib.aether_gpu_h2d_async(self._graph_handle, offset_bytes, buf, nbytes)
+            else:
+                err = self.lib.aether_gpu_h2d(self.d_ptr, offset_bytes, buf, nbytes)
             if err != 0:
                 raise RuntimeError(f"cudaMemcpy H2D failed for '{name}' (cudaError={err})")
 
     def read_raw_bytes(self, name: str, nbytes: int) -> bytes:
         offset_bytes = int(self.tensor_offsets[name])
         buf = ctypes.create_string_buffer(nbytes)
-        err = self.lib.aether_gpu_d2h(buf, self.d_ptr, offset_bytes, nbytes)
-        if err != 0:
-            raise RuntimeError(f"cudaMemcpy D2H failed for '{name}' (cudaError={err})")
+        if self._graph_handle:
+            err = self.lib.aether_gpu_d2h_async(self._graph_handle, buf, offset_bytes, nbytes)
+            if err != 0:
+                raise RuntimeError(f"cudaMemcpyAsync D2H failed for '{name}' (cudaError={err})")
+            err_s = self.lib.aether_gpu_stream_sync(self._graph_handle)
+            self._pending_h2d_bufs.clear()
+            if err_s != 0:
+                raise RuntimeError(f"cudaStreamSynchronize failed for '{name}' (cudaError={err_s})")
+        else:
+            err = self.lib.aether_gpu_d2h(buf, self.d_ptr, offset_bytes, nbytes)
+            if err != 0:
+                raise RuntimeError(f"cudaMemcpy D2H failed for '{name}' (cudaError={err})")
         return buf.raw
 
     def write_raw_bytes(self, name: str, raw: bytes) -> None:
@@ -297,20 +356,34 @@ class PersistentCudaSession:
         if err != 0:
             raise RuntimeError(f"cudaMemcpy D2D failed (cudaError={err})")
 
+    def sync_device(self) -> None:
+        err = self.lib.aether_gpu_sync()
+        if err != 0:
+            raise RuntimeError(f"cudaDeviceSynchronize failed (cudaError={err})")
+
     def zero_tensor(self, name: str, nbytes: int) -> None:
         if name in self.tensor_offsets:
             offset_bytes = int(self.tensor_offsets[name])
             self.lib.aether_gpu_zero(self.d_ptr, offset_bytes, nbytes)
 
     def run(self, num_cores: int = 1) -> None:
-        err = self.lib.aether_gpu_run(self.d_ptr)
-        if err != 0:
-            raise RuntimeError(f"CUDA kernel launch failed (cudaError={err})")
-        err_s = self.lib.aether_gpu_sync()
-        if err_s != 0:
-            raise RuntimeError(f"cudaDeviceSynchronize failed (cudaError={err_s})")
+        if self._graph_handle:
+            # Single cudaGraphLaunch on the dedicated non-blocking stream!
+            # Ordering with subsequent read_tensor() is guaranteed by same-stream D2H + sync.
+            err = self.lib.aether_gpu_graph_replay(self._graph_handle)
+            if err != 0:
+                raise RuntimeError(f"cudaGraphLaunch failed (cudaError={err})")
+        else:
+            err = self.lib.aether_gpu_run(self.d_ptr)
+            if err != 0:
+                raise RuntimeError(f"CUDA kernel launch failed (cudaError={err})")
+            err_s = self.lib.aether_gpu_sync()
+            if err_s != 0:
+                raise RuntimeError(f"cudaDeviceSynchronize failed (cudaError={err_s})")
 
     def benchmark_gpu(self, warmup: int = 5, repeat: int = 20) -> float:
+        if self._graph_handle:
+            return float(self.lib.aether_gpu_graph_benchmark(self._graph_handle, warmup, repeat))
         return float(self.lib.aether_gpu_benchmark(self.d_ptr, warmup, repeat))
 
     def read_tensor(self, name: str, num_elements: int) -> List[float]:
@@ -320,6 +393,12 @@ class PersistentCudaSession:
         return unpack_bytes_to_values(raw, dt, num_elements)
 
     def close(self):
+        if getattr(self, "_graph_handle", None):
+            try:
+                self.lib.aether_gpu_graph_destroy(self._graph_handle)
+            except Exception:
+                pass
+            self._graph_handle = None
         if getattr(self, "d_ptr", None):
             try:
                 self.lib.aether_gpu_free(self.d_ptr)

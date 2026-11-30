@@ -262,9 +262,64 @@ def test_4_live_cuda_gpu_qwen2_prefill_and_paged_kv_decode():
         assert worst_err < 1e-4
 
 
+def test_5_live_cuda_graph_capture_replay_and_speedup():
+    print("\n[Test 5/5] Live RTX GPU CUDA Graphs Capture & Replay (Bit-Exactness + Launch Overhead Reduction)...")
+    if not is_cuda_gpu_available():
+        print("  * No live NVIDIA GPU / nvcc detected; skipping live GPU execution [SKIP]")
+        return
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg, w2d = _create_hf_qwen2_checkpoint(
+            tmpdir, vocab_size=64, dim=128, num_heads=4, num_kv_heads=2,
+            intermediate_size=256, num_layers=4,
+        )
+        rt_eager = NativeLLMRuntime.from_huggingface(
+            tmpdir, precision="fp32", max_seq_len=64, block_size=8,
+            prefill_buckets=(1, 8, 16), device="cuda", use_cuda_graph=False,
+        )
+        rt_graph = NativeLLMRuntime.from_huggingface(
+            tmpdir, precision="fp32", max_seq_len=64, block_size=8,
+            prefill_buckets=(1, 8, 16), device="cuda", use_cuda_graph=True,
+        )
+        assert not rt_eager.decode_entry.session.cuda_graph_enabled
+        assert rt_graph.decode_entry.session.cuda_graph_enabled
+
+        # 1. Verify bit-exact equivalence across Prefill + 6 dynamic context_len Decode steps
+        prompt_ids = [4, 5, 6, 7, 8]
+        gen_eager = rt_eager.generate_from_ids(prompt_ids, max_new_tokens=6, stop_on_eos=False)
+        gen_graph = rt_graph.generate_from_ids(prompt_ids, max_new_tokens=6, stop_on_eos=False)
+        assert gen_eager.generated_token_ids == gen_graph.generated_token_ids, (
+            f"CUDA Graph tokens diverged: eager={gen_eager.generated_token_ids} vs graph={gen_graph.generated_token_ids}"
+        )
+        assert gen_graph.kv_cache_stats["cuda_graph_captured"] is True
+
+        # 2. Verify exact logits match vs independent FP64 oracle on CUDA Graph decode
+        logits_g, pos = rt_graph.prefill_tokens(prompt_ids)
+        tok0 = max(range(len(logits_g)), key=lambda i: logits_g[i])
+        dec_g = rt_graph.decode_next(tok0, pos)
+        oracle_1 = _hf_qwen2_multilayer_oracle(prompt_ids + [tok0], w2d, cfg)
+        err_oracle = _max_diff(dec_g, oracle_1)
+        assert err_oracle < 1e-4, f"CUDA Graph Decode diverged from FP64 oracle: {err_oracle}"
+
+        # 3. Hardware cudaEvent kernel replay benchmark: Eager vs CUDA Graph on 4-layer Decode!
+        eager_ms = rt_eager.decode_entry.session.benchmark_gpu(warmup=10, repeat=50)
+        graph_ms = rt_graph.decode_entry.session.benchmark_gpu(warmup=10, repeat=50)
+        speedup_gpu = eager_ms / graph_ms if graph_ms > 0 else 0.0
+        speedup_e2e = gen_eager.tpot_ms / gen_graph.tpot_ms if gen_graph.tpot_ms > 0 else 0.0
+        print(
+            f"  * 4-Layer Qwen2 Decode (60+ kernels/step):\n"
+            f"      - Pure GPU cudaEvent : Eager={eager_ms:.4f} ms vs CUDAGraph={graph_ms:.4f} ms ({speedup_gpu:.2f}x faster!)\n"
+            f"      - End-to-End Serving : Eager={gen_eager.tpot_ms:.3f} ms ({gen_eager.tokens_per_sec:.0f} tok/s) "
+            f"vs CUDAGraph={gen_graph.tpot_ms:.3f} ms ({gen_graph.tokens_per_sec:.0f} tok/s, {speedup_e2e:.2f}x faster!)\n"
+            f"      - Oracle max_err={err_oracle:.2e}, tokens identical [PASS]"
+        )
+        assert graph_ms < eager_ms, f"Expected CUDA Graph ({graph_ms:.4f} ms) faster than Eager ({eager_ms:.4f} ms)!"
+
+
 if __name__ == "__main__":
     test_1_triton_gpu_codegen_ast_valid()
     test_2_live_cuda_gemm_kernels_odd_shape_and_speedup()
     test_3_live_cuda_packed_low_precision_bf16_fp8_int8_int4()
     test_4_live_cuda_gpu_qwen2_prefill_and_paged_kv_decode()
-    print("\n>>> ALL 4/4 CUDA + TRITON GPU BACKEND TESTS PASSED! <<<")
+    test_5_live_cuda_graph_capture_replay_and_speedup()
+    print("\n>>> ALL 5/5 CUDA + TRITON + CUDA-GRAPH GPU BACKEND TESTS PASSED! <<<")

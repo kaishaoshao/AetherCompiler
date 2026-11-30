@@ -652,7 +652,15 @@ __global__ void k_paged_attention(
     O[qi * D + qo + d] = acc / l_i;
 }
 
-// --- 8. C-ABI Persistent GPU VRAM Management & Hardware Event Benchmarking ---
+// --- 8. C-ABI Persistent GPU VRAM Management, CUDA Graphs & Hardware Event Benchmarking ---
+struct AetherCudaGraphHandle {
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t graph_exec;
+    void* d_dram_base;
+    int captured;
+};
+
 extern "C" {
 void* aether_gpu_alloc(size_t nbytes) {
     void* ptr = nullptr;
@@ -677,6 +685,26 @@ int aether_gpu_zero(void* d_ptr, size_t offset, size_t nbytes) {
 }
 int aether_gpu_sync(void) {
     return (int)cudaDeviceSynchronize();
+}
+int aether_gpu_h2d_async(void* handle_v, size_t offset, const void* h_src, size_t nbytes) {
+    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;
+    return (int)cudaMemcpyAsync((uint8_t*)h->d_dram_base + offset, h_src, nbytes, cudaMemcpyHostToDevice, h->stream);
+}
+int aether_gpu_d2h_async(void* handle_v, void* h_dst, size_t offset, size_t nbytes) {
+    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;
+    return (int)cudaMemcpyAsync(h_dst, (const uint8_t*)h->d_dram_base + offset, nbytes, cudaMemcpyDeviceToHost, h->stream);
+}
+int aether_gpu_stream_sync(void* handle_v) {
+    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;
+    return (int)cudaStreamSynchronize(h->stream);
+}
+void aether_gpu_graph_destroy(void* handle_v) {
+    if (!handle_v) return;
+    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;
+    if (h->graph_exec) cudaGraphExecDestroy(h->graph_exec);
+    if (h->graph) cudaGraphDestroy(h->graph);
+    if (h->stream) cudaStreamDestroy(h->stream);
+    delete h;
 }
 }
 """
@@ -971,18 +999,72 @@ class CudaGpuCodegen:
         return lines
 
     def emit_graph(self, graph: Any) -> str:
-        """Emits a complete compilable `.cu` CUDA C++ translation unit for `graph`."""
+        """Emits a complete compilable `.cu` CUDA C++ translation unit with stream & CUDA Graph support."""
         launch_lines: List[str] = []
         for idx, node in enumerate(graph.nodes):
-            launch_lines.extend(self._emit_node_launch(node, idx))
+            raw_lines = self._emit_node_launch(node, idx)
+            # Route every <<<grid, block>>> launch and cudaMemcpyAsync onto `stream` for CUDA Graph capture!
+            for ln in raw_lines:
+                if ">>>(" in ln:
+                    ln = ln.replace(">>>(", ", 0, stream>>>(")
+                elif "cudaMemcpyAsync(" in ln and "cudaMemcpyDeviceToDevice);" in ln:
+                    ln = ln.replace("cudaMemcpyDeviceToDevice);", "cudaMemcpyDeviceToDevice, stream);")
+                launch_lines.append(ln)
 
         entry_fn = [
-            'extern "C" {',
-            f"// Compiled CUDA Entry Point for Graph '{graph.name}' (gemm_kernel={self.gemm_kernel})",
-            "int aether_gpu_run(void* d_dram_base) {",
+            f"// Compiled CUDA Stream Entry Point for Graph '{graph.name}' (gemm_kernel={self.gemm_kernel})",
+            "static int aether_gpu_run_stream(void* d_dram_base, cudaStream_t stream) {",
             "    uint8_t* dram = (uint8_t*)d_dram_base;",
             *launch_lines,
             "    return (int)cudaGetLastError();",
+            "}",
+            'extern "C" {',
+            "int aether_gpu_run(void* d_dram_base) {",
+            "    return aether_gpu_run_stream(d_dram_base, nullptr);",
+            "}",
+            "void* aether_gpu_graph_capture(void* d_dram_base) {",
+            "    AetherCudaGraphHandle* h = new AetherCudaGraphHandle();",
+            "    h->stream = nullptr; h->graph = nullptr; h->graph_exec = nullptr;",
+            "    h->d_dram_base = d_dram_base; h->captured = 0;",
+            "    if (cudaStreamCreateWithFlags(&h->stream, cudaStreamNonBlocking) != cudaSuccess) { delete h; return nullptr; }",
+            "    // Warmup once outside capture so constant memory & lazy module init complete cleanly",
+            "    if (aether_gpu_run_stream(d_dram_base, h->stream) != cudaSuccess) { aether_gpu_graph_destroy(h); return nullptr; }",
+            "    if (cudaStreamSynchronize(h->stream) != cudaSuccess) { aether_gpu_graph_destroy(h); return nullptr; }",
+            "    // Capture entire forward pass into a single static CUDA Graph!",
+            "    if (cudaStreamBeginCapture(h->stream, cudaStreamCaptureModeGlobal) != cudaSuccess) { aether_gpu_graph_destroy(h); return nullptr; }",
+            "    int launch_err = aether_gpu_run_stream(d_dram_base, h->stream);",
+            "    cudaError_t end_err = cudaStreamEndCapture(h->stream, &h->graph);",
+            "    if (launch_err != 0 || end_err != cudaSuccess || !h->graph) { aether_gpu_graph_destroy(h); return nullptr; }",
+            "    if (cudaGraphInstantiate(&h->graph_exec, h->graph, nullptr, nullptr, 0) != cudaSuccess) { aether_gpu_graph_destroy(h); return nullptr; }",
+            "    h->captured = 1;",
+            "    return (void*)h;",
+            "}",
+            "int aether_gpu_graph_replay(void* handle_v) {",
+            "    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;",
+            "    return (int)cudaGraphLaunch(h->graph_exec, h->stream);",
+            "}",
+            "int aether_gpu_graph_replay_sync(void* handle_v) {",
+            "    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;",
+            "    cudaError_t e = cudaGraphLaunch(h->graph_exec, h->stream);",
+            "    if (e != cudaSuccess) return (int)e;",
+            "    return (int)cudaStreamSynchronize(h->stream);",
+            "}",
+            "float aether_gpu_graph_benchmark(void* handle_v, int warmup, int repeat) {",
+            "    AetherCudaGraphHandle* h = (AetherCudaGraphHandle*)handle_v;",
+            "    for (int i = 0; i < warmup; ++i) cudaGraphLaunch(h->graph_exec, h->stream);",
+            "    cudaStreamSynchronize(h->stream);",
+            "    cudaEvent_t ev_start, ev_stop;",
+            "    cudaEventCreate(&ev_start);",
+            "    cudaEventCreate(&ev_stop);",
+            "    cudaEventRecord(ev_start, h->stream);",
+            "    for (int i = 0; i < repeat; ++i) cudaGraphLaunch(h->graph_exec, h->stream);",
+            "    cudaEventRecord(ev_stop, h->stream);",
+            "    cudaEventSynchronize(ev_stop);",
+            "    float ms = 0.0f;",
+            "    cudaEventElapsedTime(&ms, ev_start, ev_stop);",
+            "    cudaEventDestroy(ev_start);",
+            "    cudaEventDestroy(ev_stop);",
+            "    return ms / (float)(repeat > 0 ? repeat : 1);",
             "}",
             "float aether_gpu_benchmark(void* d_dram_base, int warmup, int repeat) {",
             "    for (int i = 0; i < warmup; ++i) aether_gpu_run(d_dram_base);",
