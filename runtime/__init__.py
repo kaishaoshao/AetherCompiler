@@ -8,7 +8,8 @@ from .profiler import (
     NPUPerformanceProfiler
 )
 from .inference_engine import ZenInferenceEngine, SimpleTokenizer, GenerationResult
-from .native_jit import NativeCJitExecutor
+from .native_jit import NativeCJitExecutor, PersistentNativeSession
+from .llm_runtime import NativeLLMRuntime, NativeLLMConfig, HFCheckpointTokenizer
 
 __all__ = [
     "VirtualNPUSimulator",
@@ -23,8 +24,12 @@ __all__ = [
     "SimpleTokenizer",
     "GenerationResult",
     "NativeCJitExecutor",
+    "PersistentNativeSession",
+    "NativeLLMRuntime",
+    "NativeLLMConfig",
+    "HFCheckpointTokenizer",
     "NPUHardwareProfile",
     "PerformanceMetrics",
     "ComparisonReport",
-    "NPUPerformanceProfiler"
+    "NPUPerformanceProfiler",
 ]

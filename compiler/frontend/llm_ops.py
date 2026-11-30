@@ -202,7 +202,11 @@ def gather_paged(cache: List[List[float]], block_table: List[float], context_len
 
 def _ref_paged_attention(inputs, attrs):
     q, k_cache, v_cache, block_table = inputs[0], inputs[1], inputs[2], inputs[3]
-    ctx = attrs["context_len"]
+    if len(inputs) >= 5:
+        dyn = inputs[4]
+        ctx = int(round(dyn[0] if isinstance(dyn, list) else dyn))
+    else:
+        ctx = attrs["context_len"]
     bs = attrs["block_size"]
     k = gather_paged(k_cache, block_table, ctx, bs)
     v = gather_paged(v_cache, block_table, ctx, bs)
@@ -219,7 +223,9 @@ def _ref_paged_kv_append(inputs, attrs):
     cache, new_rows, slot_mapping = inputs[0], inputs[1], inputs[2]
     out = [list(r) for r in cache]
     for i, slot in enumerate(slot_mapping):
-        out[int(round(slot))] = list(new_rows[i])
+        sl = int(round(slot))
+        if sl >= 0:
+            out[sl] = list(new_rows[i])
     return [out]
 
 

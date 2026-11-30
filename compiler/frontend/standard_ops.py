@@ -332,19 +332,37 @@ def register_standard_ops():
         ]
     ))
 
-    # RoPE
+    # RoPE (supports both single-head [S, D] and per-head GQA [S, H*head_dim] with cos/sin [S, head_dim])
+    def _emit_rope_c(node, ctx):
+        tokens = int(node.inputs[0].shape[0])
+        width = int(node.inputs[0].shape[1])
+        hd = int(node.attrs.get("head_dim", width))
+        half = hd // 2
+        return [
+            f"        float* in_r   = (float*)(dram_base + {node.inputs[0].allocated_offset});",
+            f"        float* c_tab  = (float*)(dram_base + {node.inputs[1].allocated_offset});",
+            f"        float* s_tab  = (float*)(dram_base + {node.inputs[2].allocated_offset});",
+            f"        float* out_r  = (float*)(dram_base + {node.outputs[0].allocated_offset});",
+            f"        for (int t = 0; t < {tokens}; ++t) {{",
+            f"            for (int base = 0; base < {width}; base += {hd}) {{",
+            f"                for (int i = 0; i < {half}; ++i) {{",
+            f"                    float x1 = in_r[t * {width} + base + i];",
+            f"                    float x2 = in_r[t * {width} + base + i + {half}];",
+            f"                    float c = c_tab[t * {hd} + i];",
+            f"                    float s = s_tab[t * {hd} + i];",
+            f"                    out_r[t * {width} + base + i] = x1 * c - x2 * s;",
+            f"                    out_r[t * {width} + base + i + {half}] = x1 * s + x2 * c;",
+            f"                }}",
+            f"            }}",
+            f"        }}",
+        ]
+
     OpRegistry.register(OpDefinition(
         name="rope",
         traits={OpTrait.ELEMENTWISE},
         infer_shape_fn=lambda in_shapes, attrs: [in_shapes[0]],
         eval_ref_fn=_ref_rope,
-        emit_c_fn=lambda node, ctx: [
-            f"        float* in   = (float*)(dram_base + {node.inputs[0].allocated_offset});",
-            f"        float* c_tab= (float*)(dram_base + {node.inputs[1].allocated_offset});",
-            f"        float* s_tab= (float*)(dram_base + {node.inputs[2].allocated_offset});",
-            f"        float* out  = (float*)(dram_base + {node.outputs[0].allocated_offset});",
-            f"        npu_rope_tile(out, in, c_tab, s_tab, {node.inputs[0].shape[0]}, {node.inputs[0].shape[1]});"
-        ]
+        emit_c_fn=_emit_rope_c,
     ))
 
     # Fused MatMul + Add + ReLU

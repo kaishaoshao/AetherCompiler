@@ -8,7 +8,7 @@ Features distinctive to Qwen:
 5. Dual Residual Highway Connections
 """
 
-from typing import Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from compiler.frontend import Graph, Tensor, Module, Linear, RMSNorm, SwiGLU, ops
 
 class QwenAttention(Module):
@@ -261,3 +261,149 @@ def build_qwen2_hf_graph(
     logits = model(graph, token_ids, cos_tab, sin_tab)
     graph.set_outputs([logits])
     return graph, token_ids, cos_tab, sin_tab
+
+
+def build_qwen2_kv_graph(
+    mode: str = "decode",
+    seq_len: int = 1,
+    vocab_size: int = 32,
+    dim: int = 16,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    intermediate_dim: int = 32,
+    num_layers: int = 1,
+    max_seq_len: int = 64,
+    block_size: int = 8,
+    eps: float = 1e-6,
+    weights: Optional[Dict[str, Any]] = None,
+) -> Graph:
+    """
+    Builds a production HuggingFace-exact Qwen2 Causal LM Graph with real Paged KV-Cache:
+      - mode="prefill" (`seq_len = bucket_s`):
+          Runs causal GQA self-attention (immune to padded bucket tail) and writes valid
+          K/V rows into per-layer Paged KV-Cache via `paged_kv_append` (slot=-1 skipped).
+      - mode="decode" (`seq_len = 1`, compiled ONCE):
+          Fuses `rope + paged_kv_append -> fused_rope_paged_kv_append`, updates Paged KV-Cache
+          in-place in resident DRAM, and runs dynamic-`context_len` `paged_attention` over
+          all cached tokens `0 .. context_len-1` with ZERO recompilation!
+    """
+    from compiler.frontend.nn import Parameter
+
+    head_dim = dim // num_heads
+    kv_dim = num_kv_heads * head_dim
+    num_blocks = (max_seq_len + block_size - 1) // block_size
+    cache_slots = num_blocks * block_size
+
+    graph = Graph(f"Qwen2_KV_{mode}_S{seq_len}")
+    token_ids = Tensor("input_ids", (seq_len,))
+    cos_tab = Tensor("rope_cos_table", (seq_len, head_dim))
+    sin_tab = Tensor("rope_sin_table", (seq_len, head_dim))
+    slot_mapping = Tensor("slot_mapping", (seq_len,))
+    graph.add_input(token_ids)
+    graph.add_input(cos_tab)
+    graph.add_input(sin_tab)
+    graph.add_input(slot_mapping)
+
+    block_table = None
+    context_len_t = None
+    if mode == "decode":
+        block_table = Tensor("block_table", (num_blocks,))
+        context_len_t = Tensor("context_len", (1,))
+        graph.add_input(block_table)
+        graph.add_input(context_len_t)
+
+    embed_w = Parameter("embed_tokens_weight", (vocab_size, dim))
+    graph.add_input(embed_w)
+    n_emb, h = ops.embedding(token_ids, embed_w, name="embed_tokens")
+    graph.add_node(n_emb)
+
+    kv_outputs: List[Tensor] = []
+    for idx in range(num_layers):
+        prefix = f"layer_{idx}"
+        k_cache_in = Tensor(f"{prefix}_k_cache", (cache_slots, kv_dim))
+        v_cache_in = Tensor(f"{prefix}_v_cache", (cache_slots, kv_dim))
+        graph.add_input(k_cache_in)
+        graph.add_input(v_cache_in)
+
+        # 1. Input RMSNorm
+        in_norm = RMSNorm(dim, eps=eps, name=f"{prefix}_input_norm")
+        norm1 = in_norm(graph, h)
+
+        # 2. Q, K, V projections (HF Qwen2 has bias on Q/K/V, no bias on O)
+        q_proj = Linear(dim, dim, bias=True, name=f"{prefix}_attn_q")
+        k_proj = Linear(dim, kv_dim, bias=True, name=f"{prefix}_attn_k")
+        v_proj = Linear(dim, kv_dim, bias=True, name=f"{prefix}_attn_v")
+        o_proj = Linear(dim, dim, bias=False, name=f"{prefix}_attn_out")
+
+        q = q_proj(graph, norm1)
+        k = k_proj(graph, norm1)
+        v = v_proj(graph, norm1)
+
+        # 3. Per-head RoPE
+        n_qr, q_rot = ops.rope(q, cos_tab, sin_tab, head_dim=head_dim, name=f"{prefix}_attn_q_rope")
+        graph.add_node(n_qr)
+        n_kr, k_rot = ops.rope(k, cos_tab, sin_tab, head_dim=head_dim, name=f"{prefix}_attn_k_rope")
+        graph.add_node(n_kr)
+
+        # 4. Append K/V into Paged KV-Cache (fused with RoPE in decode mode!)
+        n_ka, k_cache_out = ops.paged_kv_append(k_cache_in, k_rot, slot_mapping, name=f"{prefix}_k_append")
+        graph.add_node(n_ka)
+        n_va, v_cache_out = ops.paged_kv_append(v_cache_in, v, slot_mapping, name=f"{prefix}_v_append")
+        graph.add_node(n_va)
+        kv_outputs.extend([k_cache_out, v_cache_out])
+
+        # 5. Attention (Prefill: Causal GQA SDPA | Decode: Dynamic Context-Len PagedAttention)
+        if mode == "prefill":
+            n_attn, ctx_out = ops.attention(
+                q_rot, k_rot, v,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                causal=True,
+                name=f"{prefix}_attn_sdpa",
+            )
+        else:
+            n_attn, ctx_out = ops.paged_attention(
+                q_rot, k_cache_out, v_cache_out, block_table,
+                context_len=cache_slots,
+                block_size=block_size,
+                num_heads=num_heads,
+                num_kv_heads=num_kv_heads,
+                causal=True,
+                context_len_tensor=context_len_t,
+                name=f"{prefix}_paged_attn",
+            )
+        graph.add_node(n_attn)
+
+        attn_out = o_proj(graph, ctx_out)
+        n_r1, res1 = ops.add(h, attn_out, name=f"{prefix}_res1")
+        graph.add_node(n_r1)
+
+        # 6. Post-Attention RMSNorm + SwiGLU MLP + Residual
+        post_norm = RMSNorm(dim, eps=eps, name=f"{prefix}_post_norm")
+        norm2 = post_norm(graph, res1)
+        mlp = SwiGLU(dim, intermediate_dim, name=f"{prefix}_mlp")
+        mlp_out = mlp(graph, norm2)
+        n_r2, h = ops.add(res1, mlp_out, name=f"{prefix}_res2")
+        graph.add_node(n_r2)
+
+    final_norm = RMSNorm(dim, eps=eps, name="norm")
+    h = final_norm(graph, h)
+    lm_head = Linear(dim, vocab_size, bias=False, name="lm_head")
+    logits = lm_head(graph, h)
+
+    graph.set_outputs([logits] + kv_outputs)
+
+    # Bind constant weights if supplied (e.g. from HuggingFace SafeTensors or synthetic init)
+    if weights:
+        for t in graph.get_all_tensors():
+            if t.name in weights:
+                t.initial_value = weights[t.name]
+            else:
+                for k_name, val in weights.items():
+                    clean_k = k_name.replace(".", "_")
+                    if t.name == clean_k or clean_k.endswith(t.name) or t.name.endswith(clean_k):
+                        t.initial_value = val
+                        break
+
+    graph.rebuild_def_use()
+    return graph

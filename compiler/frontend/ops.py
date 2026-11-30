@@ -366,17 +366,24 @@ def paged_kv_append(cache: Tensor, new_rows: Tensor, slot_mapping: Tensor, name:
 def paged_attention(q: Tensor, k_cache: Tensor, v_cache: Tensor, block_table: Tensor,
                     context_len: int, block_size: int, num_heads: int,
                     num_kv_heads: Optional[int] = None, causal: bool = True,
+                    context_len_tensor: Optional[Tensor] = None,
                     name: str = "") -> Tuple[OpNode, Tensor]:
     """
     vLLM-style PagedAttention macro-op: gathers K/V through the block table and attends.
-    q: [Sq, H*d], k_cache/v_cache: [num_blocks*block_size, G*d], block_table: [max_blocks]
+    q: [Sq, H*d], k_cache/v_cache: [num_blocks*block_size, G*d], block_table: [max_blocks].
+    If `context_len_tensor` (shape `(1,)`) is provided, `context_len` acts as `max_context_len`
+    and the actual active context length is read dynamically from DRAM at runtime!
     """
     num_kv_heads = num_kv_heads or num_heads
     attrs = {
         "context_len": context_len, "block_size": block_size,
         "num_heads": num_heads, "num_kv_heads": num_kv_heads, "causal": causal,
     }
-    return _single_out("paged_attention", [q, k_cache, v_cache, block_table], tuple(q.shape),
+    inps = [q, k_cache, v_cache, block_table]
+    if context_len_tensor is not None:
+        attrs["max_context_len"] = context_len
+        inps.append(context_len_tensor)
+    return _single_out("paged_attention", inps, tuple(q.shape),
                        name, "paged_attention", attrs)
 
 

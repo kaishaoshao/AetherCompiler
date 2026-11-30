@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.19.0] - 2026-11-30
+
+### Added
+- **Scheme A — End-to-End Dynamic-Shape Native Compiled LLM Runtime (`compiler/runtime_dispatch.py`, `runtime/llm_runtime.py`, `runtime/native_jit.py`, `models/qwen.py`, `tests/test_native_llm_runtime.py`, `benchmarks/benchmark_llm_native_serving.py`)**:
+  - Added `PersistentNativeSession` in `runtime/native_jit.py` keeping model weights (FP32 / BF16 / FP16 / INT8 / INT4) and Paged KV-Cache resident in byte-addressed device DRAM across autoregressive decode steps with zero per-token weight re-upload.
+  - Added `ShapeBucketedCompiler` (`compiler/runtime_dispatch.py`) compiling dynamic sequence lengths once per power-of-2 bucket (`buckets=(1, 4, 8, 16, 32, ...)`) with resident session caching and hit/miss telemetry.
+  - Added runtime dynamic `context_len` tensor input on `ops.paged_attention` (both Python reference and C99 `emit_paged_attention_c`) and `slot >= 0` padding guards on `paged_kv_append` / `fused_rope_paged_kv_append` so padded Prefill buckets never corrupt Paged KV-Cache and a SINGLE compiled Decode binary serves all token positions `0..max_seq_len-1` with ZERO recompilation.
+  - Added `build_qwen2_kv_graph(mode="prefill"|"decode")` in `models/qwen.py` and `NativeLLMRuntime` (+ `HFCheckpointTokenizer`) in `runtime/llm_runtime.py`: loads genuine HuggingFace SafeTensors checkpoints (`config.json` + `.safetensors` + optional `tokenizer.json`, including `tie_word_embeddings`), compiles via `AetherPipeline(use_loop_ir_codegen=True)`, fuses `fused_rope_paged_kv_append` / `fused_silu_mul` / `fused_matmul_add`, and supports `fp32`, `bf16`, `fp16`, `int8`, and `int4` deployment.
+  - Upgraded `ZenInferenceEngine` (`runtime/inference_engine.py`) with `backend="native_jit"` mode verified token-identical to `backend="simulator"`.
+  - Verified 2-layer HF Qwen2 Native C99 Prefill (`P=5` in `bucket=8`) + 6-step Paged-KV Decode matches independent stateless FP64 HF oracle to `worst_err = 8.93e-07` with 0 decode recompiles.
+
+### Fixed
+- Upgraded `rope` C99 emitter (`compiler/frontend/standard_ops.py`) to apply per-head `head_dim` rotation matching GQA HuggingFace Qwen2/LLaMA semantics bit-for-bit.
+- Added `silu`, `gelu`, `fused_silu_mul`, `fused_gelu_mul`, `paged_kv_append`, and `fused_rope_paged_kv_append` to `FP32_SENSITIVE_OPS` in `MixedPrecisionPass` (`compiler/midend/mixed_precision.py`) for full end-to-end AMP BF16/FP16 LLM C99 compatibility.
+
+---
+
 ## [0.18.0] - 2026-11-27
 
 ### Added

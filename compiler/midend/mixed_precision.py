@@ -36,8 +36,14 @@ FP32_SENSITIVE_OPS = {
     "rope",
     "attention",
     "paged_attention",
+    "paged_kv_append",
+    "fused_rope_paged_kv_append",
     "fused_flash_attention",
     "fused_add_rmsnorm",
+    "silu",
+    "gelu",
+    "fused_silu_mul",
+    "fused_gelu_mul",
     "moe_router",
 }
 

@@ -221,6 +221,28 @@ class NativeCJitExecutor:
             "outputs": outputs,
         }
 
+    def create_session(
+        self,
+        tensor_offsets: Dict[str, int],
+        tensor_dtypes: Optional[Dict[str, str]] = None,
+        static_inputs: Optional[Dict[str, Any]] = None,
+    ) -> "PersistentNativeSession":
+        """
+        Creates a persistent resident-DRAM execution session:
+        - Allocates the byte-addressed device DRAM arena ONCE.
+        - Packs & uploads all static weights (FP32/BF16/FP16/FP8/INT8/INT4) ONCE.
+        - Subsequent `run()` calls only update dynamic inputs (e.g. 1 token ID + 1 RoPE row)
+          and keep weights & Paged KV-Cache resident across autoregressive decode steps!
+        """
+        if not self.is_available:
+            raise RuntimeError(f"Native JIT compilation failed: {self.compile_error}")
+        return PersistentNativeSession(
+            jit=self,
+            tensor_offsets=tensor_offsets,
+            tensor_dtypes=tensor_dtypes or {},
+            static_inputs=static_inputs or {},
+        )
+
     def __del__(self):
         try:
             if hasattr(self, "so_path") and os.path.exists(self.so_path):
@@ -231,3 +253,67 @@ class NativeCJitExecutor:
                 os.rmdir(self.temp_dir)
         except Exception:
             pass
+
+
+class PersistentNativeSession:
+    """
+    Resident-DRAM Native C99 Execution Session (vLLM / MLC-LLM / TensorRT-LLM runtime style).
+    Holds the compiled shared library and device DRAM buffer alive across multiple forward calls
+    so model weights and Paged KV-Cache remain resident with zero per-token weight marshaling.
+    """
+
+    def __init__(
+        self,
+        jit: NativeCJitExecutor,
+        tensor_offsets: Dict[str, int],
+        tensor_dtypes: Dict[str, str],
+        static_inputs: Dict[str, Any],
+    ):
+        self.jit = jit
+        self.tensor_offsets = dict(tensor_offsets)
+        self.tensor_dtypes = dict(tensor_dtypes)
+        self.dram_buffer, self.alloc_bytes = jit._prepare_dram(
+            static_inputs, self.tensor_offsets, tensor_dtypes=self.tensor_dtypes
+        )
+        self.dram_ptr = ctypes.cast(self.dram_buffer, ctypes.POINTER(ctypes.c_uint8))
+        self.run_func = getattr(jit.lib, "run_model")
+        self.run_func.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_int]
+        self.run_func.restype = None
+
+    def write_tensor(self, name: str, data: Any) -> None:
+        if name not in self.tensor_offsets:
+            return
+        offset_bytes = int(self.tensor_offsets[name])
+        if isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+        else:
+            dt = self.tensor_dtypes.get(name, "float32")
+            raw = pack_values_to_bytes(list(data), dt)
+        nbytes = min(len(raw), self.alloc_bytes - offset_bytes)
+        if nbytes > 0:
+            ctypes.memmove(ctypes.byref(self.dram_buffer, offset_bytes), raw, nbytes)
+
+    def read_raw_bytes(self, name: str, nbytes: int) -> bytes:
+        offset_bytes = int(self.tensor_offsets[name])
+        return ctypes.string_at(ctypes.byref(self.dram_buffer, offset_bytes), nbytes)
+
+    def write_raw_bytes(self, name: str, raw: bytes) -> None:
+        offset_bytes = int(self.tensor_offsets[name])
+        ctypes.memmove(ctypes.byref(self.dram_buffer, offset_bytes), raw, len(raw))
+
+    def zero_tensor(self, name: str, nbytes: int) -> None:
+        if name in self.tensor_offsets:
+            offset_bytes = int(self.tensor_offsets[name])
+            ctypes.memset(ctypes.byref(self.dram_buffer, offset_bytes), 0, nbytes)
+
+    def run(self, num_cores: int = 1) -> None:
+        for core_id in range(num_cores):
+            self.run_func(self.dram_ptr, core_id)
+
+    def read_tensor(self, name: str, num_elements: int) -> List[float]:
+        offset_bytes = int(self.tensor_offsets[name])
+        dt = self.tensor_dtypes.get(name, "float32")
+        nbytes = num_elements * _dtype_elem_bytes(dt)
+        raw = ctypes.string_at(ctypes.byref(self.dram_buffer, offset_bytes), nbytes)
+        return unpack_bytes_to_values(raw, dt, num_elements)
+

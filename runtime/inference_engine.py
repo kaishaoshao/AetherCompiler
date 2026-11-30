@@ -101,7 +101,8 @@ class ZenInferenceEngine:
         max_seq_len: int = 128,
         sram_kb: int = 16,
         num_cores: int = 4,
-        tokenizer: Optional[SimpleTokenizer] = None
+        tokenizer: Optional[SimpleTokenizer] = None,
+        backend: str = "simulator",
     ):
         self.dim = dim
         self.vocab_size = vocab_size
@@ -111,6 +112,7 @@ class ZenInferenceEngine:
         self.sram_kb = sram_kb
         self.num_cores = num_cores
         self.tokenizer = tokenizer or SimpleTokenizer()
+        self.backend = backend
 
         # 1. Paged KV-Cache Manager (ADR-4: Runtime concern)
         self.kv_cache_mgr = PagedKVCacheManager(
@@ -238,10 +240,21 @@ class ZenInferenceEngine:
 
         g.set_outputs([final_out])
 
-        # Compile with AetherCompiler
-        artifact = self.compiler.compile(g)
+        # Compile with AetherCompiler (uses LoopIRCCodegen when backend='native_jit')
+        if self.backend == "native_jit":
+            from compiler.driver import AetherCompiler
+            comp = AetherCompiler(sram_kb=self.sram_kb, num_cores=1, pipeline="fusion,dce")
+            artifact = comp.compile(g, use_loop_ir_codegen=True)
+        else:
+            artifact = self.compiler.compile(g)
         self._compiled_cache[seq_len] = artifact
         return artifact
+
+    def _run_artifact(self, artifact: Any, feed_dict: Dict[str, Any], seq_len: int) -> List[List[float]]:
+        if self.backend == "native_jit":
+            flat = artifact.execute_native(feed_dict)[0]
+            return [flat[r * self.dim : (r + 1) * self.dim] for r in range(seq_len)]
+        return artifact.execute_simulation(feed_dict)[0]
 
     def _compute_logits(self, hidden_state: List[float]) -> List[float]:
         """Computes vocabulary logits: hidden_state [dim] @ lm_head [dim, vocab_size]."""
@@ -294,8 +307,7 @@ class ZenInferenceEngine:
         feed_dict = dict(self.weights)
         feed_dict["input_tokens"] = prompt_embeds
 
-        outputs = artifact.execute_simulation(feed_dict)
-        final_hiddens = outputs[0]  # [seq_len, dim]
+        final_hiddens = self._run_artifact(artifact, feed_dict, seq_len)  # [seq_len, dim]
 
         # 3. Populate Paged KV-Cache with prompt keys & values
         # In a real model, K and V are extracted from attention layers.
@@ -329,8 +341,7 @@ class ZenInferenceEngine:
         feed_dict = dict(self.weights)
         feed_dict["input_tokens"] = token_embed
 
-        outputs = artifact.execute_simulation(feed_dict)
-        token_hidden = outputs[0][0]  # [dim]
+        token_hidden = self._run_artifact(artifact, feed_dict, 1)[0]  # [dim]
 
         # 4. Compute logits and sample next token
         logits = self._compute_logits(token_hidden)

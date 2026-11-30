@@ -192,8 +192,8 @@ def emit_paged_kv_append_c(node: Any, ctx: Dict[str, Any]) -> List[str]:
         f"        float* c_out = (float*)(dram_base + {node.outputs[0].allocated_offset});",
         f"        if (c_out != c_in) memcpy(c_out, c_in, {total_elems * 4});",
         f"        for (int i = 0; i < {n_new}; ++i) {{",
-        f"            int sl = (int)(slots[i] + 0.5f);",
-        f"            memcpy(c_out + sl * {width}, rows + i * {width}, {width * 4});",
+        f"            int sl = (int)floorf(slots[i] + 0.5f);",
+        f"            if (sl >= 0) memcpy(c_out + sl * {width}, rows + i * {width}, {width * 4});",
         f"        }}",
     ])
 
@@ -212,7 +212,8 @@ def emit_fused_rope_paged_kv_append_c(node: Any, ctx: Dict[str, Any]) -> List[st
         f"        float* c_out = (float*)(dram_base + {node.outputs[0].allocated_offset});",
         f"        if (c_out != c_in) memcpy(c_out, c_in, {total_elems * 4});",
         f"        for (int t = 0; t < {n_new}; ++t) {{",
-        f"            int sl = (int)(slots[t] + 0.5f);",
+        f"            int sl = (int)floorf(slots[t] + 0.5f);",
+        f"            if (sl < 0) continue;",
         f"            for (int base = 0; base < {width}; base += {hd}) {{",
         f"                for (int i = 0; i < {half}; ++i) {{",
         f"                    float x1 = k_in[t * {width} + base + i], x2 = k_in[t * {width} + base + i + {half}];",
@@ -228,7 +229,7 @@ def emit_fused_rope_paged_kv_append_c(node: Any, ctx: Dict[str, Any]) -> List[st
 def emit_paged_attention_c(node: Any, ctx: Dict[str, Any]) -> List[str]:
     Sq, D = int(node.inputs[0].shape[0]), int(node.inputs[0].shape[1])
     KV = int(node.inputs[1].shape[1])
-    ctx_len = int(node.attrs["context_len"])
+    max_ctx = int(node.attrs.get("max_context_len", node.attrs["context_len"]))
     bs = int(node.attrs["block_size"])
     H = int(node.attrs["num_heads"])
     G = int(node.attrs.get("num_kv_heads", H))
@@ -236,21 +237,31 @@ def emit_paged_attention_c(node: Any, ctx: Dict[str, Any]) -> List[str]:
     grp = H // G
     causal = 1 if node.attrs.get("causal", True) else 0
     scale = float(node.attrs.get("scale", 1.0 / math.sqrt(hd)))
-    offset = ctx_len - Sq
+    has_dyn_ctx = len(node.inputs) >= 5
+    ctx_init = (
+        f"        int ctx_len = (int)floorf(((float*)(dram_base + {node.inputs[4].allocated_offset}))[0] + 0.5f);"
+        if has_dyn_ctx
+        else f"        int ctx_len = {max_ctx};"
+    )
     return _guard([
         f"        float* Q   = (float*)(dram_base + {node.inputs[0].allocated_offset});",
         f"        float* KC  = (float*)(dram_base + {node.inputs[1].allocated_offset});",
         f"        float* VC  = (float*)(dram_base + {node.inputs[2].allocated_offset});",
         f"        float* BT  = (float*)(dram_base + {node.inputs[3].allocated_offset});",
         f"        float* O   = (float*)(dram_base + {node.outputs[0].allocated_offset});",
+        ctx_init,
+        f"        if (ctx_len > {max_ctx}) ctx_len = {max_ctx};",
+        f"        if (ctx_len < 1) ctx_len = 1;",
+        f"        int offset = ctx_len - {Sq};",
         f"        memset(O, 0, {Sq * D * 4});",
         f"        for (int h = 0; h < {H}; ++h) {{",
         f"            int qo = h * {hd}, ko = (h / {grp}) * {hd};",
         f"            for (int i = 0; i < {Sq}; ++i) {{",
-        f"                int lim = {causal} ? ({offset} + i + 1) : {ctx_len};",
-        f"                float sc[{ctx_len}]; float mx = -1e30f;",
+        f"                int lim = {causal} ? (offset + i + 1) : ctx_len;",
+        f"                if (lim < 1) lim = 1; if (lim > ctx_len) lim = ctx_len;",
+        f"                float sc[{max_ctx}]; float mx = -1e30f;",
         f"                for (int j = 0; j < lim; ++j) {{",
-        f"                    int pb = (int)(BT[j / {bs}] + 0.5f); int slot = pb * {bs} + (j % {bs});",
+        f"                    int pb = (int)floorf(BT[j / {bs}] + 0.5f); int slot = pb * {bs} + (j % {bs});",
         f"                    float dot = 0.0f;",
         f"                    for (int d = 0; d < {hd}; ++d) dot += Q[i * {D} + qo + d] * KC[slot * {KV} + ko + d];",
         f"                    sc[j] = dot * {scale:.9f}f; if (sc[j] > mx) mx = sc[j];",
@@ -258,7 +269,7 @@ def emit_paged_attention_c(node: Any, ctx: Dict[str, Any]) -> List[str]:
         f"                float denom = 0.0f;",
         f"                for (int j = 0; j < lim; ++j) {{ sc[j] = (float)exp((double)(sc[j] - mx)); denom += sc[j]; }}",
         f"                for (int j = 0; j < lim; ++j) {{",
-        f"                    int pb = (int)(BT[j / {bs}] + 0.5f); int slot = pb * {bs} + (j % {bs});",
+        f"                    int pb = (int)floorf(BT[j / {bs}] + 0.5f); int slot = pb * {bs} + (j % {bs});",
         f"                    float w = sc[j] / denom;",
         f"                    for (int d = 0; d < {hd}; ++d) O[i * {D} + qo + d] += w * VC[slot * {KV} + ko + d];",
         f"                }}",
