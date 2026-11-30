@@ -50,6 +50,7 @@ class ShapeBucketedCompiler:
         pipeline_kwargs: Optional[Dict[str, Any]] = None,
         extra_cflags: Optional[List[str]] = None,
         num_cores: int = 1,
+        device: str = "cpu",
     ):
         if graph_builder is None and symbolic_graph is None:
             raise ValueError("Provide either `graph_builder` or `symbolic_graph`.")
@@ -60,6 +61,7 @@ class ShapeBucketedCompiler:
         self.pipeline_kwargs = dict(pipeline_kwargs or {})
         self.extra_cflags = extra_cflags if extra_cflags is not None else ["-march=native", "-ffast-math"]
         self.num_cores = num_cores
+        self.device = device.lower()
 
         self._cache: Dict[int, CompiledBucketEntry] = {}
         self.cache_hits: int = 0
@@ -92,18 +94,25 @@ class ShapeBucketedCompiler:
             "enable_inplace": True,
             "enable_flow_dispatch": False,
             "enable_loop_lowering": True,
-            "use_loop_ir_codegen": True,
+            "use_loop_ir_codegen": (self.device != "cuda"),
+            "codegen_target": "cuda" if self.device == "cuda" else "loop_ir_c99",
         }
         pipe_kw.update(self.pipeline_kwargs)
         res = AetherPipeline(context=ctx, **pipe_kw).compile(g)
 
-        jit = NativeCJitExecutor(
-            res.c_source,
-            max(64, res.planned_memory_bytes),
-            extra_cflags=self.extra_cflags,
-        )
-        if not jit.is_available:
-            raise RuntimeError(f"Bucket S={bucket} Native JIT compile failed: {jit.compile_error}")
+        if self.device == "cuda":
+            from runtime.cuda_jit import CudaJitExecutor
+            jit = CudaJitExecutor(res.cuda_source, max(64, res.planned_memory_bytes))
+            if not jit.is_available:
+                raise RuntimeError(f"Bucket S={bucket} CUDA GPU JIT compile failed: {jit.compile_error}")
+        else:
+            jit = NativeCJitExecutor(
+                res.c_source,
+                max(64, res.planned_memory_bytes),
+                extra_cflags=self.extra_cflags,
+            )
+            if not jit.is_available:
+                raise RuntimeError(f"Bucket S={bucket} Native JIT compile failed: {jit.compile_error}")
 
         all_tensors = res.graph.get_all_tensors()
         offsets = {t.name: getattr(t, "allocated_offset", 0) or 0 for t in all_tensors}

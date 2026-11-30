@@ -163,6 +163,7 @@ class NativeLLMRuntime:
         prefill_buckets: Tuple[int, ...] = (1, 4, 8, 16, 32, 64),
         tokenizer: Optional[Any] = None,
         extra_cflags: Optional[List[str]] = None,
+        device: str = "cpu",
     ):
         self.config = config
         self.weights = weights
@@ -170,6 +171,7 @@ class NativeLLMRuntime:
         self.quant_group_size = quant_group_size
         self.tokenizer = tokenizer or SimpleTokenizer()
         self.extra_cflags = extra_cflags if extra_cflags is not None else ["-march=native", "-ffast-math"]
+        self.device = device.lower()
 
         self.head_dim = config.hidden_size // config.num_attention_heads
         self.kv_dim = config.num_key_value_heads * self.head_dim
@@ -187,7 +189,8 @@ class NativeLLMRuntime:
             "enable_inplace": True,
             "enable_flow_dispatch": False,
             "enable_loop_lowering": True,
-            "use_loop_ir_codegen": True,
+            "use_loop_ir_codegen": (self.device != "cuda"),
+            "codegen_target": "cuda" if self.device == "cuda" else "loop_ir_c99",
         }
         if self.precision in ("bf16", "bfloat16"):
             pipe_kw["enable_amp"] = True
@@ -224,12 +227,13 @@ class NativeLLMRuntime:
             pipeline_kwargs=pipe_kw,
             extra_cflags=self.extra_cflags,
             num_cores=1,
+            device=self.device,
         )
 
         # 2. Single Persistent Decode Compiler (S=1, compiled ONCE, reused for ALL tokens!)
         # For FP32 M=1 Decode GEMV (zero B-matrix reuse across M), use unit-stride vectorized ikj!
         decode_pipe_kw = dict(pipe_kw)
-        if self.precision == "fp32":
+        if self.precision == "fp32" and self.device != "cuda":
             from compiler.midend.loop_schedule import GemmLoopSchedule
             decode_pipe_kw["loop_schedule"] = GemmLoopSchedule(
                 mode="reordered_ikj", vector_width=8, pack_b=False, software_pipeline_stages=1
@@ -253,6 +257,7 @@ class NativeLLMRuntime:
             pipeline_kwargs=decode_pipe_kw,
             extra_cflags=self.extra_cflags,
             num_cores=1,
+            device=self.device,
         )
 
         # Pre-compile the single persistent Decode session at initialization
@@ -275,6 +280,7 @@ class NativeLLMRuntime:
         prefill_buckets: Tuple[int, ...] = (1, 4, 8, 16, 32, 64),
         transpose_linear_weights: bool = True,
         extra_cflags: Optional[List[str]] = None,
+        device: str = "cpu",
     ) -> "NativeLLMRuntime":
         """Loads a genuine HuggingFace Qwen2 checkpoint directory (`config.json` + `.safetensors`)."""
         cfg_path = os.path.join(model_dir, "config.json")
@@ -329,6 +335,7 @@ class NativeLLMRuntime:
             prefill_buckets=prefill_buckets,
             tokenizer=tokenizer,
             extra_cflags=extra_cflags,
+            device=device,
         )
 
     @property
@@ -380,8 +387,12 @@ class NativeLLMRuntime:
         for l_idx in range(self.config.num_hidden_layers):
             k_out_name = prefill_outs[1 + 2 * l_idx].name
             v_out_name = prefill_outs[1 + 2 * l_idx + 1].name
-            dec_sess.write_raw_bytes(f"layer_{l_idx}_k_cache", sess.read_raw_bytes(k_out_name, kv_bytes))
-            dec_sess.write_raw_bytes(f"layer_{l_idx}_v_cache", sess.read_raw_bytes(v_out_name, kv_bytes))
+            if hasattr(dec_sess, "copy_from_gpu_session"):
+                dec_sess.copy_from_gpu_session(f"layer_{l_idx}_k_cache", sess, k_out_name, kv_bytes)
+                dec_sess.copy_from_gpu_session(f"layer_{l_idx}_v_cache", sess, v_out_name, kv_bytes)
+            else:
+                dec_sess.write_raw_bytes(f"layer_{l_idx}_k_cache", sess.read_raw_bytes(k_out_name, kv_bytes))
+                dec_sess.write_raw_bytes(f"layer_{l_idx}_v_cache", sess.read_raw_bytes(v_out_name, kv_bytes))
 
         # Initialize linear block table [0, 1, ..., num_blocks-1] in Decode session ONCE
         dec_sess.write_tensor("block_table", [float(b) for b in range(self.num_blocks)])

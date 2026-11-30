@@ -94,6 +94,8 @@ class UnifiedCompileResult:
     loop_ir: Optional[Any] = None
     command_ir: Optional[Any] = None
     c_source: str = ""
+    cuda_source: str = ""
+    triton_source: str = ""
     codegen_backend: str = "riscv_npu"
 
     def execute_simulation(self, inputs: Dict[str, Any]) -> List[Any]:
@@ -151,6 +153,39 @@ class UnifiedCompileResult:
         )
         return [res_dict[name] for name in out_names]
 
+    def execute_cuda(self, inputs: Dict[str, Any], arch: Optional[str] = None) -> List[Any]:
+        """Compiles `self.cuda_source` with `nvcc` and executes natively on NVIDIA GPU."""
+        from runtime.cuda_jit import CudaJitExecutor
+        from compiler.frontend.nd_utils import flatten_nd
+
+        if not self.cuda_source:
+            raise RuntimeError("CUDA source was not emitted (codegen_target='cuda' required).")
+        jit = CudaJitExecutor(self.cuda_source, max(64, self.planned_memory_bytes), arch=arch)
+        if not jit.is_available:
+            raise RuntimeError(f"CUDA GPU JIT unavailable: {jit.compile_error}")
+
+        tensor_offsets = {t.name: getattr(t, "allocated_offset", 0) or 0 for t in self.graph.get_all_tensors()}
+        tensor_dtypes = {t.name: t.dtype for t in self.graph.get_all_tensors()}
+        out_names = [out.name for out in self.graph.outputs]
+        out_shapes = {out.name: tuple(out.shape) for out in self.graph.outputs}
+
+        flat_inputs: Dict[str, List[float]] = {}
+        produced = {t.name for n in self.graph.nodes for t in n.outputs}
+        for t in self.graph.get_all_tensors():
+            if t.initial_value is not None and t.name not in produced:
+                flat_inputs[t.name] = [float(x) for x in flatten_nd(t.initial_value)]
+        for k, v in inputs.items():
+            flat_inputs[k] = [float(x) for x in flatten_nd(v)]
+
+        res_dict = jit.execute(
+            flat_inputs,
+            tensor_offsets,
+            out_names,
+            out_shapes,
+            tensor_dtypes=tensor_dtypes,
+        )
+        return [res_dict[name] for name in out_names]
+
     def summary(self) -> str:
         return "\n".join([
             f"=== Unified AetherPipeline Compilation Summary ({self.graph.name}) ===",
@@ -197,6 +232,8 @@ class AetherPipeline:
         enable_loop_lowering: bool = True,
         enable_autotune: bool = False,
         use_loop_ir_codegen: bool = False,
+        codegen_target: Optional[str] = None,
+        cuda_gemm_kernel: str = "reg_tiled",
         loop_schedule: Optional[Any] = None,
         target: Optional[Any] = None,
         print_after_all: bool = False,
@@ -224,6 +261,8 @@ class AetherPipeline:
         self.enable_loop_lowering = enable_loop_lowering
         self.enable_autotune = enable_autotune
         self.use_loop_ir_codegen = use_loop_ir_codegen
+        self.codegen_target = codegen_target
+        self.cuda_gemm_kernel = cuda_gemm_kernel
         self.loop_schedule = loop_schedule
         self.target = target
         self.print_after_all = print_after_all
@@ -401,11 +440,14 @@ class AetherPipeline:
             exes, regions = flow_pass.run(opt_graph)
             flow_mod = FlowModule(name=f"{opt_graph.name}_flow", executables=exes, dispatch_regions=regions)
 
-        # ---- Stage 5: Loop IR + Software Pipelining -> Command IR -> C99 Codegen ----
+        # ---- Stage 5: Loop IR + Software Pipelining -> Command IR -> Codegen (CPU / CUDA / Triton / RV64) ----
         loop_mod = None
         cmd_mod = None
         c_source = ""
+        cuda_source = ""
+        triton_source = ""
         codegen_backend = "none"
+        target_mode = (self.codegen_target or ("loop_ir_c99" if self.use_loop_ir_codegen else "riscv_npu")).lower()
         if self.enable_loop_lowering:
             loop_mod = lower_graph_to_loop_ir(
                 opt_graph,
@@ -419,7 +461,15 @@ class AetherPipeline:
             cmd_mod = lower_loop_ir_to_command_ir(
                 loop_mod, dram_bytes=planned_bytes, sram_bytes=ctx.sram_budget_bytes, num_cores=ctx.num_cores
             )
-            if self.use_loop_ir_codegen:
+            if target_mode == "cuda":
+                from compiler.backend.cuda_emitter import CudaGpuCodegen
+                cuda_source = CudaGpuCodegen(gemm_kernel=self.cuda_gemm_kernel).emit_graph(opt_graph)
+                codegen_backend = f"cuda_{self.cuda_gemm_kernel}"
+            elif target_mode == "triton":
+                from compiler.backend.triton_emitter import TritonGpuCodegen
+                triton_source = TritonGpuCodegen().emit_graph(opt_graph)
+                codegen_backend = "triton"
+            elif target_mode == "loop_ir_c99":
                 from compiler.backend.loop_c_emitter import LoopIRCCodegen
                 c_source = LoopIRCCodegen(num_cores=ctx.num_cores).emit_module(loop_mod, opt_graph)
                 codegen_backend = "loop_ir_c99"
@@ -444,5 +494,7 @@ class AetherPipeline:
             loop_ir=loop_mod,
             command_ir=cmd_mod,
             c_source=c_source,
+            cuda_source=cuda_source,
+            triton_source=triton_source,
             codegen_backend=codegen_backend,
         )

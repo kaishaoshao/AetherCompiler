@@ -9,6 +9,7 @@ from .profiler import (
 )
 from .inference_engine import ZenInferenceEngine, SimpleTokenizer, GenerationResult
 from .native_jit import NativeCJitExecutor, PersistentNativeSession
+from .cuda_jit import CudaJitExecutor, PersistentCudaSession, is_cuda_gpu_available, detect_gpu_info
 from .llm_runtime import NativeLLMRuntime, NativeLLMConfig, HFCheckpointTokenizer
 
 __all__ = [
@@ -25,6 +26,10 @@ __all__ = [
     "GenerationResult",
     "NativeCJitExecutor",
     "PersistentNativeSession",
+    "CudaJitExecutor",
+    "PersistentCudaSession",
+    "is_cuda_gpu_available",
+    "detect_gpu_info",
     "NativeLLMRuntime",
     "NativeLLMConfig",
     "HFCheckpointTokenizer",

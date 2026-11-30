@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.20.0] - 2026-11-30
+
+### Added
+- **Direction C — Real NVIDIA CUDA C++ & OpenAI Triton GPU Backend (`compiler/backend/cuda_emitter.py`, `compiler/backend/triton_emitter.py`, `runtime/cuda_jit.py`, `tests/test_cuda_triton_gpu_backend.py`, `benchmarks/benchmark_cuda_gpu.py`)**:
+  - Implemented `CudaGpuCodegen` (`compiler/backend/cuda_emitter.py`) compiling Aether Graphs directly into self-contained `.cu` CUDA C++ translation units with:
+    - 3 progressive GEMM kernels (`naive`, bank-conflict-free `smem_tiled`, and 64×64 shared-memory + 4×4 register-blocked outer-product `reg_tiled_64x64` with fused Bias/ReLU epilogues),
+    - Real packed low-precision GPU kernels for `BF16` (`uint16_t*`), `FP16` (`uint16_t*`), `OCP FP8 E4M3FN` (`uint8_t*` + `__constant__ AETHER_FP8_E4M3_LUT[256]`), `INT8 W8A32` (`int8_t*` + scales), and `INT4 W4A32` (`uint8_t*` nibbles + scales),
+    - Full LLM GPU kernel library running 100% in GPU VRAM: `k_embedding`, warp-shuffle (`__shfl_down_sync`) `k_rmsnorm` / `k_fused_add_rmsnorm`, per-head `k_rope`, `k_fused_silu_mul` (SwiGLU), online-softmax `k_gqa_attention`, in-place `k_fused_rope_paged_kv_append` (`slot >= 0` guard), and dynamic `context_len` `k_paged_attention`,
+    - Persistent C-ABI GPU VRAM runtime (`aether_gpu_alloc/h2d/d2h/d2d/zero/run/benchmark` with hardware `cudaEventElapsedTime` timing).
+  - Implemented `CudaJitExecutor` & `PersistentCudaSession` (`runtime/cuda_jit.py`) auto-detecting `nvcc` and GPU compute capability (`sm_120` on RTX 5060 Blackwell), compiling `.cu -> .so` natively via `nvcc -O3 -arch=sm_XX --use_fast_math`, and supporting direct GPU-to-GPU `cudaMemcpyDeviceToDevice` KV-Cache handoff.
+  - Implemented `TritonGpuCodegen` (`compiler/backend/triton_emitter.py`) emitting AST-verified, runnable `@triton.jit` GPU Python modules (L2-swizzled `tl.dot` GEMM with Bias/ReLU epilogue, RMSNorm, SwiGLU).
+  - Wired `codegen_target="cuda"|"triton"` into `AetherPipeline` and `device="cuda"` into `ShapeBucketedCompiler` and `NativeLLMRuntime`.
+  - Live verified on **NVIDIA GeForce RTX 5060 Laptop GPU (Blackwell `sm_120`, CUDA 12.8)**:
+    - `1024×1024×1024` GEMM: **`6.49 TFLOPS`** (`0.3308 ms`, **`6.17×`** speedup over naive `1.05 TFLOPS`, `MaxDiff = 0.00e+00`),
+    - `2048×2048×2048` GEMM: **`5.58 TFLOPS`** (`3.0777 ms`, **`5.59×`** speedup, `MaxDiff = 0.00e+00`),
+    - End-to-end 2-layer HuggingFace Qwen2 Prefill + 6-step Paged-KV Decode 100% on GPU VRAM: **`worst_err = 9.69e-07`** vs independent FP64 HF oracle (0 host fallbacks).
+
+---
+
 ## [0.19.0] - 2026-11-30
 
 ### Added
