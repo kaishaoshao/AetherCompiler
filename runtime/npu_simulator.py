@@ -141,6 +141,7 @@ _NPU_SIM_C_SOURCE_TEMPLATE = r"""
 #define FLAG_VEC_CAUSAL      (1u << 2)
 #define FLAG_VEC_OUT_FP32    (1u << 3)
 #define FLAG_VEC_PER_GROUP   (1u << 4)
+#define FLAG_VEC_RELU        (1u << 5)
 
 __FP8_LUT__
 
@@ -477,19 +478,41 @@ int32_t npu_sim_execute(
 
         if (op == OP_DMA_COPY_SRAM) {
             uint32_t src = w[1], dst = w[2], nb = w[3];
-            CHECK_SRAM(dst, nb);
-            if (fl & FLAG_DMA_ZERO) {
-                memset(sram + dst, 0, nb);
+            uint32_t w4 = w[4];
+            uint64_t xfer = nb;
+            if (w4 != 0) {
+                uint32_t rows = w4 & 0xFFFFu;
+                uint32_t rb = (w4 >> 16) & 0xFFFFu;
+                uint32_t s_str = w[5], d_str = w[6];
+                if (rows > 0 && rb > 0) {
+                    uint64_t d_span = (uint64_t)(rows - 1u) * (uint64_t)d_str + (uint64_t)rb;
+                    CHECK_SRAM(dst, d_span);
+                    if (fl & FLAG_DMA_ZERO) {
+                        for (uint32_t r = 0; r < rows; ++r) memset(sram + dst + (uint64_t)r * d_str, 0, rb);
+                    } else {
+                        uint64_t s_span = (uint64_t)(rows - 1u) * (uint64_t)s_str + (uint64_t)rb;
+                        CHECK_SRAM(src, s_span);
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            memmove(sram + dst + (uint64_t)r * d_str, sram + src + (uint64_t)r * s_str, rb);
+                        }
+                    }
+                }
+                xfer = (uint64_t)rows * (uint64_t)rb;
             } else {
-                CHECK_SRAM(src, nb);
-                memmove(sram + dst, sram + src, nb);
+                CHECK_SRAM(dst, nb);
+                if (fl & FLAG_DMA_ZERO) {
+                    memset(sram + dst, 0, nb);
+                } else {
+                    CHECK_SRAM(src, nb);
+                    memmove(sram + dst, sram + src, nb);
+                }
             }
-            uint64_t cyc = 4u + (uint64_t)ceil((double)nb / sram_bpc);
+            uint64_t cyc = 4u + (uint64_t)ceil((double)xfer / sram_bpc);
             uint64_t st = eng_clock[ENG_DMA];
             eng_clock[ENG_DMA] = st + cyc;
             stats->dma_busy_cycles += cyc;
-            stats->sram_copy_bytes += nb;
-            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_DMA, st, st + cyc, nb, 0);
+            stats->sram_copy_bytes += xfer;
+            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_DMA, st, st + cyc, xfer, 0);
             continue;
         }
 
@@ -734,10 +757,12 @@ int32_t npu_sim_execute(
         if (op == OP_VEC_SILU_MUL) {
             uint32_t sgate = w[1], sup = w[2], sout = w[3], cnt = w[4];
             uint64_t nb = npu_elem_bytes(cnt, mode);
-            CHECK_SRAM(sgate, nb); CHECK_SRAM(sup, nb); CHECK_SRAM(sout, nb);
+            CHECK_SRAM(sgate, nb);
+            if (sup != SRAM_ADDR_NONE) CHECK_SRAM(sup, nb);
+            CHECK_SRAM(sout, nb);
             for (uint32_t i = 0; i < cnt; ++i) {
                 float g = npu_load_elem(sram + sgate, i, mode);
-                float u = npu_load_elem(sram + sup, i, mode);
+                float u = (sup != SRAM_ADDR_NONE) ? npu_load_elem(sram + sup, i, mode) : 1.0f;
                 float silu = g / (1.0f + expf(-g));
                 npu_store_elem(sram + sout, i, silu * u, mode);
             }
@@ -759,7 +784,9 @@ int32_t npu_sim_execute(
             for (uint32_t i = 0; i < cnt; ++i) {
                 float va = npu_load_elem(sram + sa, i, mode);
                 float vb = npu_load_elem(sram + sb, bcast ? (i % bcols) : i, mode);
-                npu_store_elem(sram + sout, i, (op == OP_VEC_ADD) ? (va + vb) : (va * vb), mode);
+                float r = (op == OP_VEC_ADD) ? (va + vb) : (va * vb);
+                if (op == OP_VEC_ADD && (fl & FLAG_VEC_RELU) && r < 0.0f) r = 0.0f;
+                npu_store_elem(sram + sout, i, r, mode);
             }
             uint64_t cyc = cfg->vector_startup_cycles + ceil_div_u64(cnt, v_lanes);
             uint64_t st = eng_clock[ENG_VEC];
@@ -862,8 +889,9 @@ int32_t npu_sim_execute(
             uint32_t M = w[4] & 0xFFFFu;
             uint32_t kv_dim = (w[4] >> 16) & 0xFFFFu;
             uint64_t row_bytes = npu_elem_bytes(kv_dim, mode);
+            int has_v = (sv != SRAM_ADDR_NONE);
             CHECK_SRAM(sk, (uint64_t)M * row_bytes);
-            CHECK_SRAM(sv, (uint64_t)M * row_bytes);
+            if (has_v) CHECK_SRAM(sv, (uint64_t)M * row_bytes);
             CHECK_SRAM(sslots, (uint64_t)M * 4u);
             const float* slots = (const float*)(sram + sslots);
             uint64_t written = 0;
@@ -872,10 +900,13 @@ int32_t npu_sim_execute(
                 if (slot < 0) continue; // padding guard
                 uint64_t dst_off = (uint64_t)slot * row_bytes;
                 CHECK_HBM(k_hbm + dst_off, row_bytes);
-                CHECK_HBM(v_hbm + dst_off, row_bytes);
                 memcpy(hbm + k_hbm + dst_off, sram + sk + (uint64_t)m * row_bytes, (size_t)row_bytes);
-                memcpy(hbm + v_hbm + dst_off, sram + sv + (uint64_t)m * row_bytes, (size_t)row_bytes);
-                written += 2u * row_bytes;
+                written += row_bytes;
+                if (has_v) {
+                    CHECK_HBM(v_hbm + dst_off, row_bytes);
+                    memcpy(hbm + v_hbm + dst_off, sram + sv + (uint64_t)m * row_bytes, (size_t)row_bytes);
+                    written += row_bytes;
+                }
             }
             uint64_t cyc = cfg->vector_startup_cycles + (uint64_t)ceil((double)written / dma_bpc);
             uint64_t st = eng_clock[ENG_VEC];

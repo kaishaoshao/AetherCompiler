@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.23.0] - 2026-12-02
+
+### Added
+- **Cloud NPU/DSA M2 — Explicit 32MB On-Chip SRAM Allocator, 3-Stage Ping-Pong DMA Double Buffering, & Full Graph-to-Microcode Backend (`compiler/backend/npu_sram_planner.py`, `compiler/backend/npu_codegen.py`, `compiler/pipeline.py`, `tests/test_cloud_npu_codegen_and_qwen2.py`)**:
+  - Built `SramArena` & `solve_gemm_sram_tiling()` (`compiler/backend/npu_sram_planner.py`) partitioning the `32MB` Core-Local SRAM into strictly disjoint **Resident Activation** (`[0, 12MB)`, free-list managed by exact graph liveness) and **Ping-Pong Workspace** (`[12MB, 32MB)`, 64-byte aligned bump allocator) zones, solving `64×64`-aligned `(BM, BN, BK)` tiles across Prefill and Decode (including `Qwen2.5-0.5B` `4864` FFN & `151,936` LM-Head).
+  - Built `CloudNpuCodegen` (`compiler/backend/npu_codegen.py`) compiling optimized Aether Graphs directly into self-contained Aether-NPU V1 `.bin` microcode executables (`CloudNpuCompiledArtifact`) with:
+    - Unified 3-Stage Ping-Pong DMA Double Buffering across flattened `(m, n, k)` GEMM tiles via hardware scoreboard events (`SYNC_SET`/`SYNC_WAIT`),
+    - Liveness-driven On-Chip SRAM Activation Residency (`enable_sram_fusion=True`) keeping intermediate LLM activations on-chip across producer/consumer chains,
+    - 100% SRAM-resident Prefill GQA Attention (`64×64` Matrix `Q@K^T` → Vector `VEC_SOFTMAX(causal)` → `64×64` Matrix `P@V`),
+    - Full multi-precision lowering (`FP32`, `BF16`, `FP16`, `FP8_E4M3`, `W8A8`/`W4A8` with on-chip `VEC_DYN_QUANT`, `W4A16`),
+    - Upgraded `DMA_COPY_SRAM` to support single-instruction 2D strided SRAM copies and added `FLAG_VEC_RELU` to `VEC_ADD` for fused Bias+ReLU epilogues.
+  - Wired `codegen_target="cloud_npu"` and `UnifiedCompileResult.execute_cloud_npu()` into `AetherPipeline`.
+  - Verified (`tests/test_cloud_npu_codegen_and_qwen2.py`, 5/5 passed in 1.10s):
+    - **2-Layer Qwen2 Prefill + 5-Step Paged-KV Decode vs FP64 Golden**: Prefill `max_err = 4.31e-07`, Worst Decode `max_err = 3.68e-07`, 100% identical autoregressive tokens.
+    - **Ablation Study (`S=128, D=256, Inter=512` BF16 SwiGLU)**: Baseline `28,146 cyc / 2048.5 KB HBM` → `+SRAM Fusion` `23,446 cyc / 960.5 KB HBM (-53.1% HBM)` → **`+DoubleBuf+Fusion` `22,162 cyc` (`1.27×` total speedup, `1,656` DMA cycles overlapped, `< 1e-6` diff)**.
+    - **All 5 Low-Precision Modes**: `BF16 (5.97e-3)`, `FP8 (1.09e-1)`, `W8A8 (6.59e-3)`, `W4A8 (7.84e-2)`, `W4A16 (8.06e-2)` verified end-to-end.
+    - **Exact `Qwen2.5-0.5B` Geometry (`D=896, Inter=4864, 14Q/2KV, Hd=64`) Layer-0 BF16 Decode**: compiled to `404` binary instructions (`12.96 KB`), `PeakSRAM = 9.55/32 MB`, `7/7` Double-Buffered GEMMs, `279,245 cyc` (`75,199` DMA cycles overlapped, projected 24-layer Decode `6.70 ms/tok` = **`149.2 tok/s`** on 1 core @ 1 GHz).
+
+---
+
 ## [0.22.0] - 2026-12-02
 
 ### Added

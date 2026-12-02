@@ -96,6 +96,7 @@ class UnifiedCompileResult:
     c_source: str = ""
     cuda_source: str = ""
     triton_source: str = ""
+    npu_artifact: Optional[Any] = None
     codegen_backend: str = "riscv_npu"
 
     def execute_simulation(self, inputs: Dict[str, Any]) -> List[Any]:
@@ -186,6 +187,12 @@ class UnifiedCompileResult:
         )
         return [res_dict[name] for name in out_names]
 
+    def execute_cloud_npu(self, inputs: Dict[str, Any], sim: Optional[Any] = None, max_trace_events: int = 8192):
+        """Executes compiled Aether-NPU V1 `.bin` microcode on C99 AetherNpuSimulator."""
+        if self.npu_artifact is None:
+            raise RuntimeError("Cloud NPU artifact was not emitted (use codegen_target='cloud_npu').")
+        return self.npu_artifact.execute(inputs, sim=sim, max_trace_events=max_trace_events)
+
     def summary(self) -> str:
         return "\n".join([
             f"=== Unified AetherPipeline Compilation Summary ({self.graph.name}) ===",
@@ -234,6 +241,10 @@ class AetherPipeline:
         use_loop_ir_codegen: bool = False,
         codegen_target: Optional[str] = None,
         cuda_gemm_kernel: str = "reg_tiled",
+        npu_profile: Optional[Any] = None,
+        npu_double_buffering: bool = True,
+        npu_sram_fusion: bool = True,
+        npu_quant_activation_mode: str = "w4a8",
         loop_schedule: Optional[Any] = None,
         target: Optional[Any] = None,
         print_after_all: bool = False,
@@ -263,6 +274,10 @@ class AetherPipeline:
         self.use_loop_ir_codegen = use_loop_ir_codegen
         self.codegen_target = codegen_target
         self.cuda_gemm_kernel = cuda_gemm_kernel
+        self.npu_profile = npu_profile
+        self.npu_double_buffering = npu_double_buffering
+        self.npu_sram_fusion = npu_sram_fusion
+        self.npu_quant_activation_mode = npu_quant_activation_mode
         self.loop_schedule = loop_schedule
         self.target = target
         self.print_after_all = print_after_all
@@ -446,6 +461,7 @@ class AetherPipeline:
         c_source = ""
         cuda_source = ""
         triton_source = ""
+        npu_artifact = None
         codegen_backend = "none"
         target_mode = (self.codegen_target or ("loop_ir_c99" if self.use_loop_ir_codegen else "riscv_npu")).lower()
         if self.enable_loop_lowering:
@@ -461,7 +477,16 @@ class AetherPipeline:
             cmd_mod = lower_loop_ir_to_command_ir(
                 loop_mod, dram_bytes=planned_bytes, sram_bytes=ctx.sram_budget_bytes, num_cores=ctx.num_cores
             )
-            if target_mode == "cuda":
+            if target_mode == "cloud_npu":
+                from compiler.backend.npu_codegen import CloudNpuCodegen
+                npu_artifact = CloudNpuCodegen(
+                    profile=self.npu_profile,
+                    enable_double_buffering=self.npu_double_buffering,
+                    enable_sram_fusion=self.npu_sram_fusion,
+                    quant_activation_mode=self.npu_quant_activation_mode,
+                ).emit_graph(opt_graph)
+                codegen_backend = "cloud_npu_v1"
+            elif target_mode == "cuda":
                 from compiler.backend.cuda_emitter import CudaGpuCodegen
                 cuda_source = CudaGpuCodegen(gemm_kernel=self.cuda_gemm_kernel).emit_graph(opt_graph)
                 codegen_backend = f"cuda_{self.cuda_gemm_kernel}"
@@ -496,5 +521,6 @@ class AetherPipeline:
             c_source=c_source,
             cuda_source=cuda_source,
             triton_source=triton_source,
+            npu_artifact=npu_artifact,
             codegen_backend=codegen_backend,
         )

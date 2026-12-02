@@ -109,6 +109,7 @@ FLAG_VEC_BCAST_B = 1 << 1      # For VEC_ADD: broadcast B[N] across M rows (bias
 FLAG_VEC_CAUSAL = 1 << 2       # For VEC_SOFTMAX / VEC_PAGED_ATTN: causal masking
 FLAG_VEC_OUT_FP32 = 1 << 3     # Keep vector output in FP32
 FLAG_VEC_PER_GROUP = 1 << 4    # For VEC_DYN_QUANT: per-group instead of per-token
+FLAG_VEC_RELU = 1 << 5         # For VEC_ADD: fused ReLU epilogue after add/bias
 
 
 def dtype_name_to_code(name: str) -> NpuDtype:
@@ -231,7 +232,12 @@ class NpuInstruction:
             s = f"{op.name:<18} {direction}, rows={rows}, row_bytes={row_bytes}, h_stride={h_str}, s_stride={s_str}"
         elif op == NpuOpcode.DMA_COPY_SRAM:
             kind = "ZERO" if (fl & FLAG_DMA_ZERO) else f"SRAM[0x{self.w1:x}] ->"
-            s = f"DMA_COPY_SRAM      {kind} SRAM[0x{self.w2:x}], bytes={self.w3}"
+            if self.w4 != 0:
+                rows = self.w4 & 0xFFFF
+                rb = (self.w4 >> 16) & 0xFFFF
+                s = f"DMA_COPY_SRAM_2D   {kind} SRAM[0x{self.w2:x}], rows={rows}, row_bytes={rb}, s_str={self.w5}, d_str={self.w6}"
+            else:
+                s = f"DMA_COPY_SRAM      {kind} SRAM[0x{self.w2:x}], bytes={self.w3}"
         elif op in (NpuOpcode.DMA_P2P_SEND, NpuOpcode.DMA_P2P_RECV):
             hbm = (self.w2 << 32) | self.w1
             s = f"{op.name:<18} peer_card={aux}, hbm=0x{hbm:x}, bytes={self.w3}, tag={self.w4}"
@@ -412,14 +418,22 @@ def insn_dma_copy_sram(
     dst_sram: int,
     num_bytes: int,
     zero_fill: bool = False,
+    rows: int = 0,
+    row_bytes: int = 0,
+    src_stride: int = 0,
+    dst_stride: int = 0,
     comment: str = "",
 ) -> NpuInstruction:
     flags = FLAG_DMA_ZERO if zero_fill else 0
+    w4 = ((rows & 0xFFFF) | ((row_bytes & 0xFFFF) << 16)) if (rows > 0 and row_bytes > 0) else 0
     return NpuInstruction(
         _pack_w0(NpuOpcode.DMA_COPY_SRAM, flags=flags, aux=int(NpuEngine.DMA)),
         w1=src_sram & 0xFFFFFFFF,
         w2=dst_sram & 0xFFFFFFFF,
         w3=num_bytes & 0xFFFFFFFF,
+        w4=w4,
+        w5=src_stride & 0xFFFFFFFF,
+        w6=dst_stride & 0xFFFFFFFF,
         comment=comment,
     )
 
@@ -585,9 +599,12 @@ def insn_vec_add(
     count: int,
     dtype: NpuDtype = NpuDtype.FP32,
     broadcast_cols: int = 0,
+    relu: bool = False,
     comment: str = "",
 ) -> NpuInstruction:
     flags = FLAG_VEC_BCAST_B if broadcast_cols > 0 else 0
+    if relu:
+        flags |= FLAG_VEC_RELU
     return NpuInstruction(
         _pack_w0(NpuOpcode.VEC_ADD, flags=flags, mode=int(dtype), aux=int(NpuEngine.VECTOR)),
         w1=sram_a & 0xFFFFFFFF,
