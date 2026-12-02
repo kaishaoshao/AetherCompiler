@@ -26,7 +26,8 @@ from .memory_space import (
 from .target_desc import (
     EngineKind,
     ComputeEngine,
-    TargetArchitecture
+    TargetArchitecture,
+    CloudNpuProfile
 )
 from .chip_composition import (
     HierarchyLevel,
@@ -55,7 +56,7 @@ __all__ = [
     "SymExpr", "SymVar", "SymConst", "SymBinary", "Constraint",
     "SymbolicConstraintSolver", "sym_var", "sym_const",
     "MemorySpace", "MemoryTier", "MemoryHierarchy", "DataMoverType", "DataTransferDescriptor",
-    "EngineKind", "ComputeEngine", "TargetArchitecture",
+    "EngineKind", "ComputeEngine", "TargetArchitecture", "CloudNpuProfile",
     "HierarchyLevel",
     "InterconnectType", "TransferStrategy", "InterconnectProtocolProfile", "get_protocol_profile",
     "OffloadDecision",

@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.22.0] - 2026-12-02
+
+### Added
+- **Cloud NPU/DSA M1 — `64×64 MAC / 32MB SRAM / 64GB HBM` Target, Binary Microcode ISA, & C99 Functional/Cycle Simulator (`compiler/ir/target_desc.py`, `compiler/backend/npu_isa.py`, `runtime/npu_simulator.py`, `tests/test_cloud_npu_isa_and_sim.py`)**:
+  - Added `CloudNpuProfile` and `TargetArchitecture.create_cloud_npu_64x64()` modeling a cloud systolic NPU (`64×64` MAC array @ 1.0GHz = `8.192 TFLOPS FP16` / `16.384 TOPS INT8`, `32 MB` explicit scratchpad SRAM/core, `64 GB` HBM @ `1.0 TB/s`, `256 GB/s` per-core 2D DMA, `64-lane` Vector LLM unit, PCIe multi-card ready), and fixed `find_best_engine_for_op()` to honor explicit `supported_ops` declarations before substring fallbacks.
+  - Designed **Aether-NPU V1 Fixed-Width 256-bit (32-byte) Binary Microcode ISA** (`compiler/backend/npu_isa.py`) with assembler (`NpuProgram.assemble()` -> `.bin` container with `ANPU` header), disassembler (`disassemble_bytes()` / `disassemble()`), 16 hardware 64-bit HBM Base Registers (`SET_HBM_BASE`), 16 hardware scoreboard events (`SYNC_SET` / `SYNC_WAIT`), async 2D DMA (`DMA_LOAD_2D` / `DMA_STORE_2D` / `DMA_COPY_SRAM`), systolic `MAT_GEMM` (supporting `FP32`, `BF16`, `FP16`, `FP8_E4M3`, `W8A8`, `W4A8`, `W4A16`, K-tile `ACCUM`), full on-chip LLM Vector ops (`VEC_RMSNORM` + fused residual, `VEC_ROPE`, `VEC_SOFTMAX`, `VEC_SILU_MUL`, `VEC_ADD/MUL/CAST`, `VEC_DYN_QUANT`, `VEC_EMBEDDING`, `VEC_PAGED_KV_APPEND`, `VEC_PAGED_ATTN`), and Phase-2 reserved `CORE_BARRIER` / `DMA_P2P_SEND/RECV`.
+  - Built native C99-accelerated functional & 3-engine concurrent cycle simulator (`runtime/npu_simulator.py`, `AetherNpuSimulator`) with strict `32MB` SRAM & HBM hardware bounds fault trapping (`NpuHardwareFault` with exact `fault_pc`), 3-engine (DMA / Matrix / Vector) event-synchronized cycle modeling, Roofline bottleneck reporting, and **Chrome Trace (`trace.json`)** timeline export.
+  - Verified (`tests/test_cloud_npu_isa_and_sim.py`, 6/6 passed in 0.20s): bit-exact binary roundtrip, all 7 matrix precisions (`FP32=2.23e-6`, `FP8=0.00`, `FP16=3.81e-3`, `BF16=2.72e-2`, `W8A8`, `W4A8`, `W4A16`), Ping-Pong DMA double buffering overlap (`4,072 -> 2,616 cyc`, **`1.56×` speedup**, `78.3%` MAC utilization, bit-exact identical output), full vector LLM & GQA PagedAttention accuracy, and strict 32MB SRAM / HBM OOB fault detection.
+
+---
+
 ## [0.21.0] - 2026-11-30
 
 ### Added

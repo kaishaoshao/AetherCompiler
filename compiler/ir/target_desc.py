@@ -11,7 +11,7 @@ Models heterogeneous SoC chips combining:
 
 from enum import Enum, auto
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 
 from .memory_space import MemoryHierarchy, MemoryTier, MemorySpace, DataMoverType
 
@@ -84,16 +84,21 @@ class TargetArchitecture:
             if eng.kind == EngineKind.FIXED_ASIC and eng.can_execute(op_type):
                 return eng
 
-        # 2. Search Systolic NPU for MatMul-like ops
-        if any(term in op_type for term in ("matmul", "gemm", "attention", "qkv")):
-            for eng in self.engines.values():
-                if eng.kind == EngineKind.SYSTOLIC_NPU:
-                    return eng
+        # 2. Search Systolic NPU (explicit supported_ops match first)
+        for eng in self.engines.values():
+            if eng.kind == EngineKind.SYSTOLIC_NPU and eng.can_execute(op_type):
+                return eng
 
         # 3. Search SIMD Vector Engine
         for eng in self.engines.values():
             if eng.kind == EngineKind.SIMD_VECTOR and eng.can_execute(op_type):
                 return eng
+
+        # 3b. Heuristic fallback to Systolic NPU for MatMul-like ops not explicitly claimed
+        if any(term in op_type for term in ("matmul", "gemm", "attention", "qkv")):
+            for eng in self.engines.values():
+                if eng.kind == EngineKind.SYSTOLIC_NPU:
+                    return eng
 
         # 4. Fallback to Scalar CPU
         for eng in self.engines.values():
@@ -280,3 +285,154 @@ class TargetArchitecture:
             queue_name="cpu_control_queue"
         ))
         return target
+
+    @classmethod
+    def create_cloud_npu_64x64(
+        cls,
+        profile: Optional['CloudNpuProfile'] = None,
+    ) -> 'TargetArchitecture':
+        """
+        Factory for the Cloud AI NPU/DSA Target (64x64 Systolic MAC + 32MB Core SRAM + >=50GB HBM).
+        Supports native W4A16 / W4A8 / W8A8 / BF16 / FP16 / FP8 matrix ops and full on-chip
+        nonlinear LLM ops (RMSNorm / RoPE / Softmax / SiLU / PagedAttention) with explicit
+        2D DMA double buffering and PCIe multi-card expansion.
+        """
+        cfg = profile or CloudNpuProfile()
+        return cfg.to_target_architecture()
+
+
+@dataclass
+class CloudNpuProfile:
+    """
+    Hardware specification contract for the Cloud NPU/DSA chip (Aether-NPU V1):
+      - Matrix Engine : 64x64 MAC Systolic Array (4,096 MACs/cycle/core)
+      - Vector Engine : 64-lane SIMD Vector ALU (RMSNorm, RoPE, Softmax, SiLU, DynamicQuant, Attention)
+      - On-Chip SRAM  : 32 MB explicit Scratchpad per core (compiler-managed Tiling + DMA double buffering)
+      - External HBM  : 64 GB (>= 50 GB) off-chip HBM
+      - Precisions    : W4A16, W4A8, W8A8, BF16, FP16, FP8 (E4M3), FP32 accumulators
+      - Scale Path    : Phase-1 single-core/single-chip -> Phase-2 multi-core & PCIe multi-card
+    """
+    name: str = "Aether_Cloud_NPU_64x64_V1"
+    mac_rows: int = 64
+    mac_cols: int = 64
+    sram_bytes_per_core: int = 32 * 1024 * 1024          # 32 MB per core
+    hbm_bytes: int = 64 * 1024 * 1024 * 1024             # 64 GB HBM (>= 50 GB)
+    num_cores: int = 1
+    num_cards: int = 1
+    clock_ghz: float = 1.0
+    hbm_bw_gbs: float = 1024.0                           # 1.0 TB/s chip-level HBM
+    dma_bw_gbs_per_core: float = 256.0                   # 256 GB/s per-core DMA engine
+    sram_bw_gbs_per_core: float = 4096.0                 # 4 TB/s on-chip SRAM
+    pcie_bw_gbs: float = 32.0                            # PCIe Gen4 x16 unidirectional
+    dma_alignment_bytes: int = 64
+    dma_startup_cycles: int = 40
+    matrix_pipeline_latency_cycles: int = 64             # 64-stage systolic drain latency
+    vector_lanes: int = 64
+    vector_startup_cycles: int = 16
+    num_sync_events: int = 16                            # Hardware scoreboard event IDs
+    supported_precisions: Tuple[str, ...] = (
+        "bf16", "fp16", "fp8_e4m3", "w8a8", "w4a8", "w4a16", "fp32"
+    )
+
+    @property
+    def macs_per_cycle(self) -> int:
+        return self.mac_rows * self.mac_cols
+
+    @property
+    def peak_tflops_fp16(self) -> float:
+        """Peak FP16/BF16 TFLOPS per core (2 FLOPs per MAC)."""
+        return (2.0 * self.macs_per_cycle * self.clock_ghz) / 1e3
+
+    @property
+    def peak_tops_int8(self) -> float:
+        """Peak INT8/FP8/W4A8 TOPS per core (2x dense MAC rate vs FP16)."""
+        return 2.0 * self.peak_tflops_fp16
+
+    @property
+    def dma_bytes_per_cycle(self) -> float:
+        """Effective per-core DMA throughput in bytes/cycle."""
+        return self.dma_bw_gbs_per_core / max(self.clock_ghz, 1e-6)
+
+    @property
+    def hbm_bytes_per_cycle(self) -> float:
+        return self.hbm_bw_gbs / max(self.clock_ghz, 1e-6)
+
+    @property
+    def pcie_bytes_per_cycle(self) -> float:
+        return self.pcie_bw_gbs / max(self.clock_ghz, 1e-6)
+
+    def to_target_architecture(self) -> TargetArchitecture:
+        mem = MemoryHierarchy(name=f"{self.name}_MemHierarchy")
+        mem.add_tier(MemoryTier(
+            name="HBM",
+            space=MemorySpace.THREE_D_DRAM,
+            capacity_bytes=self.hbm_bytes,
+            read_bandwidth_bytes_cycle=self.hbm_bytes_per_cycle,
+            write_bandwidth_bytes_cycle=self.hbm_bytes_per_cycle,
+            read_latency_cycles=120,
+            write_latency_cycles=80,
+            is_scratchpad=False,
+            alignment_bytes=self.dma_alignment_bytes,
+        ))
+        mem.add_tier(MemoryTier(
+            name="Core_Local_SRAM",
+            space=MemorySpace.CORE_LOCAL_SRAM,
+            capacity_bytes=self.sram_bytes_per_core,
+            read_bandwidth_bytes_cycle=self.sram_bw_gbs_per_core / max(self.clock_ghz, 1e-6),
+            write_bandwidth_bytes_cycle=self.sram_bw_gbs_per_core / max(self.clock_ghz, 1e-6),
+            read_latency_cycles=2,
+            write_latency_cycles=2,
+            is_scratchpad=True,
+            alignment_bytes=self.dma_alignment_bytes,
+        ))
+
+        target = TargetArchitecture(
+            name=self.name,
+            memory_hierarchy=mem,
+            supported_movers=[
+                DataMoverType.DMA_1D,
+                DataMoverType.DMA_2D_STRIDED,
+                DataMoverType.GATHER_SCATTER,
+            ],
+            clock_frequency_ghz=self.clock_ghz,
+        )
+        target.add_engine(ComputeEngine(
+            id="systolic_matrix_64x64",
+            kind=EngineKind.SYSTOLIC_NPU,
+            count=self.num_cores,
+            supported_ops=[
+                "matmul", "gemm", "quant_matmul",
+                "fused_matmul_add", "fused_matmul_add_relu",
+                "fused_horizontal_qkv_matmul",
+            ],
+            throughput_cycles_per_elem=1.0 / float(self.macs_per_cycle),
+            local_memory_tier="Core_Local_SRAM",
+            queue_name="matrix_queue",
+        ))
+        target.add_engine(ComputeEngine(
+            id="vector_llm_unit",
+            kind=EngineKind.SIMD_VECTOR,
+            count=self.num_cores,
+            supported_ops=[
+                "rmsnorm", "fused_add_rmsnorm", "rope", "softmax",
+                "silu", "gelu", "fused_silu_mul", "fused_gelu_mul",
+                "add", "mul", "sub", "relu", "cast", "dynamic_quant",
+                "embedding", "paged_kv_append", "fused_rope_paged_kv_append",
+                "paged_attention", "attention", "transpose",
+            ],
+            throughput_cycles_per_elem=1.0 / float(self.vector_lanes),
+            local_memory_tier="Core_Local_SRAM",
+            queue_name="vector_queue",
+        ))
+        return target
+
+    def summary(self) -> str:
+        return (
+            f"{self.name}: {self.num_cores}x({self.mac_rows}x{self.mac_cols} MAC "
+            f"@ {self.clock_ghz:.2f}GHz = {self.peak_tflops_fp16:.2f} TFLOPS FP16 / "
+            f"{self.peak_tops_int8:.2f} TOPS INT8), "
+            f"SRAM={self.sram_bytes_per_core // (1024 * 1024)}MB/core, "
+            f"HBM={self.hbm_bytes // (1024 ** 3)}GB @ {self.hbm_bw_gbs:.0f}GB/s, "
+            f"DMA={self.dma_bw_gbs_per_core:.0f}GB/s/core, "
+            f"PCIe={self.pcie_bw_gbs:.0f}GB/s ({self.num_cards} card(s))"
+        )
