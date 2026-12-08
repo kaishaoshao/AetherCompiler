@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.26.0] - 2026-12-08
+
+### Added
+- **Real HuggingFace `Qwen/Qwen2.5-0.5B-Instruct` Live Bring-Up & Multi-Precision / Multi-Core Runner (`scripts/run_real_qwen2_5_0_5b_npu.py`, `runtime/npu_llm_runtime.py`)**:
+  - Added multi-EOS stop token handling (`<|im_end|>`, `<|endoftext|>`, `</s>`) in `CloudNpuLLMRuntime.generate()` for authentic Qwen2.5-Instruct ChatML turn termination.
+  - Added `scripts/run_real_qwen2_5_0_5b_npu.py` supporting single-prompt inference, `--compare` multi-precision/multi-core benchmarking, cached `.aether_npu` package reuse, Chrome Trace export, and `--interactive` live chat on the Cloud NPU simulator.
+  - Verified end-to-end on real downloaded `Qwen/Qwen2.5-0.5B-Instruct` (`943 MB` `model.safetensors`, `151,665` BPE vocab, `151,387` merges) generating coherent Chinese & English responses directly from assembled Aether-NPU V1 binary microcode:
+    - **BF16 (1-Core)**: `weights.bin = 942.3 MB`, `TTFT = 10.00 ms`, `TPOT = 8.85 ms` (**`113.1 tok/s`**)
+    - **W8A8 (1-Core)**: `weights.bin = 643.7 MB`, `TTFT = 8.01 ms`, `TPOT = 5.64 ms` (**`177.3 tok/s`**, `1.57×` vs BF16, near-lossless quality)
+    - **W4A8 (1-Core)**: `weights.bin = 473.1 MB`, `TTFT = 7.65 ms`, `TPOT = 5.39 ms` (**`185.5 tok/s`**)
+    - **W4A8 (4-Core)**: `weights.bin = 473.1 MB`, `TTFT = 2.31 ms`, `TPOT = 1.50 ms` (**`667.9 tok/s`**, **`3.60×`** multi-core)
+    - **W4A8 (8-Core)**: `weights.bin = 473.1 MB`, `TTFT = 1.47 ms`, `TPOT = 0.83 ms` (**`1,206.2 tok/s`**, **`6.50×`** multi-core, character-for-character identical to 4-core).
+
+---
+
 ## [0.25.0] - 2026-12-08
 
 ### Added

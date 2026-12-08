@@ -1025,11 +1025,16 @@ class CloudNpuLLMRuntime:
         # Write static identity block table once for Decode
         self.sim.write_hbm_f32(io["block_table"], [float(b) for b in range(num_blocks)])
 
+        stop_ids = {self.tokenizer.eos_id}
+        for sp_eos in ("<|im_end|>", "<|endoftext|>", "</s>"):
+            if sp_eos in self.tokenizer.vocab:
+                stop_ids.add(int(self.tokenizer.vocab[sp_eos]))
+
         # --- Phase 2: Autoregressive Paged-KV Decode (ZERO KV-Cache copy, ZERO recompile!) ---
         t1 = time.perf_counter()
         cur_tok = next_tok
         for step in range(max(0, max_new_tokens - 1)):
-            if stop_on_eos and cur_tok == self.tokenizer.eos_id:
+            if stop_on_eos and cur_tok in stop_ids:
                 break
             pos = n_prompt + step
             if pos >= self.hbm_layout.max_seq_len:
