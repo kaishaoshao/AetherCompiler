@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS AetherSHAttrs.td)
+mlir_tablegen(AetherSHDialect.h.inc -gen-dialect-decls -dialect=aether_sh)
+mlir_tablegen(AetherSHDialect.cpp.inc -gen-dialect-defs -dialect=aether_sh)
+mlir_tablegen(AetherSHAttrDefs.h.inc -gen-attrdef-decls -attrdefs-dialect=aether_sh)
+mlir_tablegen(AetherSHAttrDefs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=aether_sh)
+add_public_tablegen_target(AetherSHIncGen)

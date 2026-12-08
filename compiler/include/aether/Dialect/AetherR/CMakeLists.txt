@@ -1,0 +1,6 @@
+set(LLVM_TARGET_DEFINITIONS AetherROps.td)
+mlir_tablegen(AetherRDialect.h.inc -gen-dialect-decls -dialect=aether_r)
+mlir_tablegen(AetherRDialect.cpp.inc -gen-dialect-defs -dialect=aether_r)
+mlir_tablegen(AetherROps.h.inc -gen-op-decls -dialect=aether_r)
+mlir_tablegen(AetherROps.cpp.inc -gen-op-defs -dialect=aether_r)
+add_public_tablegen_target(AetherRIncGen)

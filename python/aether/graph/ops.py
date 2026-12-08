@@ -1,0 +1,106 @@
+"""High-level Graph op builders emitting aether_r / aether IR."""
+
+from __future__ import annotations
+
+from typing import Any, Mapping, Sequence
+
+from aether.graph.dim import Dim, DimLike, StaticDim, broadcast_shapes
+from aether.graph.graph import BufferValue, Graph, TensorValue, Value
+from aether.graph.types import TensorType, Weight
+
+
+def constant_external(weight: Weight) -> TensorValue:
+    return Graph.current().add_weight(weight)
+
+
+def add(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
+    out_shape = broadcast_shapes(lhs.type.shape, rhs.type.shape)
+    out_ty = TensorType(lhs.type.dtype, out_shape, device=lhs.type.device)
+    # 发射宽松层 aether_r.add，统一交由 LegalizeRelaxedOps 展开 broadcast_to + aether.add
+    return Graph.current().emit_op("aether_r.add", [lhs, rhs], [out_ty])[0]  # type: ignore[return-value]
+
+
+def mul(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
+    out_shape = broadcast_shapes(lhs.type.shape, rhs.type.shape)
+    out_ty = TensorType(lhs.type.dtype, out_shape, device=lhs.type.device)
+    return Graph.current().emit_op("aether_r.mul", [lhs, rhs], [out_ty])[0]  # type: ignore[return-value]
+
+
+def silu(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.silu", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def matmul(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
+    if lhs.type.rank < 2 or rhs.type.rank < 2:
+        raise ValueError("matmul requires rank >= 2 tensors")
+    if lhs.type.shape[-1] != rhs.type.shape[-2]:
+        raise ValueError(
+            f"matmul contraction dim mismatch: {lhs.type.shape[-1]} vs {rhs.type.shape[-2]}"
+        )
+    batch = broadcast_shapes(lhs.type.shape[:-2], rhs.type.shape[:-2])
+    out_shape = batch + (lhs.type.shape[-2], rhs.type.shape[-1])
+    out_ty = TensorType(lhs.type.dtype, out_shape, device=lhs.type.device)
+    return Graph.current().emit_op("aether_r.matmul", [lhs, rhs], [out_ty])[0]  # type: ignore[return-value]
+
+
+def rms_norm(x: TensorValue, weight: TensorValue, eps: float = 1e-6) -> TensorValue:
+    return Graph.current().emit_op(
+        "aether.rms_norm", [x, weight], [x.type], attrs={"eps": float(eps)}
+    )[0]  # type: ignore[return-value]
+
+
+def softmax(x: TensorValue, axis: int = -1) -> TensorValue:
+    norm_axis = axis + x.type.rank if axis < 0 else axis
+    return Graph.current().emit_op(
+        "aether.softmax", [x], [x.type], attrs={"axis": norm_axis}
+    )[0]  # type: ignore[return-value]
+
+
+def embedding(indices: TensorValue, table: TensorValue) -> TensorValue:
+    out_shape = indices.type.shape + (table.type.shape[-1],)
+    out_ty = TensorType(table.type.dtype, out_shape, device=table.type.device)
+    return Graph.current().emit_op("aether.embedding", [indices, table], [out_ty])[0]  # type: ignore[return-value]
+
+
+def reshape(x: TensorValue, shape: Sequence[DimLike]) -> TensorValue:
+    dims = tuple(Dim.of(d) for d in shape)
+    out_ty = TensorType(x.type.dtype, dims, device=x.type.device)
+    return Graph.current().emit_op("aether_r.reshape", [x], [out_ty])[0]  # type: ignore[return-value]
+
+
+def transpose(x: TensorValue, perm: Sequence[int]) -> TensorValue:
+    norm_perm = [a + x.type.rank if a < 0 else a for a in perm]
+    out_shape = tuple(x.type.shape[p] for p in norm_perm)
+    out_ty = TensorType(x.type.dtype, out_shape, device=x.type.device)
+    return Graph.current().emit_op(
+        "aether_r.transpose", [x], [out_ty], attrs={"perm": list(perm)}
+    )[0]  # type: ignore[return-value]
+
+
+def buffer_slice_store(
+    buffer: BufferValue, value: TensorValue, start_pos: TensorValue, axis: int
+) -> None:
+    Graph.current().emit_op(
+        "aether.buffer.slice_store",
+        [buffer, value, start_pos],
+        [],
+        attrs={"axis": axis},
+        has_side_effect=True,
+    )
+
+
+def custom(
+    symbol: str,
+    values: Sequence[Value],
+    out_types: Sequence[TensorType],
+    parameters: Mapping[str, Any] | None = None,
+    has_side_effect: bool = False,
+) -> list[TensorValue]:
+    res = Graph.current().emit_op(
+        "aether.custom",
+        values,
+        out_types,
+        attrs={"symbol": symbol, "parameters": dict(parameters) if parameters else {}},
+        has_side_effect=has_side_effect,
+    )
+    return [v for v in res]  # type: ignore[return-value]

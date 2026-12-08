@@ -1,0 +1,176 @@
+//===----------------------------------------------------------------------===//
+// Layer 1: Aether Core Strict Graph Operations (Phase 1 LLM-ready core set)
+// Strictly typed, zero implicit broadcasting, explicit weights & effect chains.
+//===----------------------------------------------------------------------===//
+
+#ifndef AETHER_DIALECT_AETHER_AETHEROPS_TD
+#define AETHER_DIALECT_AETHER_AETHEROPS_TD
+
+include "aether/Dialect/Aether/AetherTypes.td"
+include "mlir/IR/OpBase.td"
+include "mlir/IR/SymbolInterfaces.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
+
+class Aether_Op<string mnemonic, list<Trait> traits = []>
+    : Op<Aether_Dialect, mnemonic, traits>;
+
+// 1. 顶层计算图与输出终结符
+def Aether_GraphOp : Aether_Op<"graph", [
+    IsolatedFromAbove,
+    Symbol,
+    SingleBlockImplicitTerminator<"OutputOp">
+]> {
+  let summary = "Top-level Aether computation graph with symbolic shape parameters";
+  let arguments = (ins
+    SymbolNameAttr:$sym_name,
+    TypeAttrOf<FunctionType>:$function_type,
+    StrArrayAttr:$sym_params
+  );
+  let regions = (region SizedRegion<1>:$body);
+}
+
+def Aether_OutputOp : Aether_Op<"output", [Terminator, HasParent<"GraphOp">]> {
+  let summary = "Terminates an aether.graph body with output values";
+  let arguments = (ins Variadic<AnyType>:$operands);
+  let assemblyFormat = "attr-dict ($operands^ `:` type($operands))?";
+}
+
+def Aether_RebindOp : Aether_Op<"rebind", [Pure]> {
+  let summary = "Rebinds symbolic shape metadata without data copy";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+// 2. 外部大权重引用与标量常量
+def Aether_ConstantExternalOp : Aether_Op<"constant.external", [Pure]> {
+  let summary = "External weight reference decoupled from IR payload (e.g. SafeTensors)";
+  let arguments = (ins StrAttr:$weight_name);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$weight_name attr-dict `:` type($result)";
+}
+
+// 3. 严格同形状逐元素算子（严禁隐式广播）
+def Aether_AddOp : Aether_Op<"add", [Pure, SameOperandsAndResultType]> {
+  let summary = "Strict elementwise addition (no implicit broadcasting)";
+  let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
+}
+
+def Aether_MulOp : Aether_Op<"mul", [Pure, SameOperandsAndResultType]> {
+  let summary = "Strict elementwise multiplication (no implicit broadcasting)";
+  let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
+}
+
+def Aether_SiluOp : Aether_Op<"silu", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise SiLU activation: x * sigmoid(x)";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_CastOp : Aether_Op<"cast", [Pure]> {
+  let summary = "Explicit element dtype cast";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
+// 4. 核心矩阵与标准 LLM 数值复合算子
+def Aether_MatmulOp : Aether_Op<"matmul", [Pure]> {
+  let summary = "Strict matrix multiplication (lhs[..., M, K] x rhs[..., K, N])";
+  let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_RMSNormOp : Aether_Op<"rms_norm", [Pure]> {
+  let summary = "Numerically stable RMS normalization over the last axis";
+  let arguments = (ins Aether_TensorType:$input, Aether_TensorType:$weight, F32Attr:$eps);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input `,` $weight attr-dict `:` `(` type($input) `,` type($weight) `)` `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_SoftmaxOp : Aether_Op<"softmax", [Pure, SameOperandsAndResultType]> {
+  let summary = "Softmax along a normalized non-negative axis";
+  let arguments = (ins Aether_TensorType:$input, I64Attr:$axis);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_EmbeddingOp : Aether_Op<"embedding", [Pure]> {
+  let summary = "Token embedding lookup";
+  let arguments = (ins Aether_TensorType:$indices, Aether_TensorType:$table);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$indices `,` $table attr-dict `:` `(` type($indices) `,` type($table) `)` `->` type($result)";
+}
+
+// 5. 视图与显式广播
+def Aether_BroadcastToOp : Aether_Op<"broadcast_to", [Pure]> {
+  let summary = "Explicit shape broadcast to a target symbolic shape";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+def Aether_ReshapeOp : Aether_Op<"reshape", [Pure]> {
+  let summary = "Strict reshape (no -1 dimension allowed)";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_TransposeOp : Aether_Op<"transpose", [Pure]> {
+  let summary = "Tensor transpose with explicit non-negative permutation";
+  let arguments = (ins Aether_TensorType:$input, DenseI64ArrayAttr:$perm);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
+// 6. 副作用 Chain、可变 Buffer 与扩展 Custom Op
+def Aether_ChainCreateOp : Aether_Op<"chain.create", [Pure]> {
+  let summary = "Creates a new chain depending on input chains/values";
+  let arguments = (ins Variadic<AnyType>:$inputs);
+  let results = (outs Aether_ChainType:$result);
+  let assemblyFormat = "(`(` $inputs^ `:` type($inputs) `)`)? attr-dict";
+}
+
+def Aether_BufferSliceStoreOp : Aether_Op<"buffer.slice_store"> {
+  let summary = "In-place slice update into a mutable device buffer (e.g. KV Cache)";
+  let arguments = (ins
+    Aether_BufferType:$buffer,
+    Aether_TensorType:$value,
+    Aether_TensorType:$start_pos,
+    I64Attr:$axis,
+    Aether_ChainType:$in_chain
+  );
+  let results = (outs Aether_ChainType:$out_chain);
+}
+
+def Aether_TransferOp : Aether_Op<"transfer", [Pure]> {
+  let summary = "Explicit cross-device tensor transfer";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+def Aether_CustomOp : Aether_Op<"custom"> {
+  let summary = "First-class custom operation hook (FlashAttention / RoPE / future NPU kernels)";
+  let arguments = (ins
+    StrAttr:$symbol,
+    Variadic<AnyType>:$operands,
+    DefaultValuedAttr<DictionaryAttr, "{}">:$parameters
+  );
+  let results = (outs Variadic<AnyType>:$results);
+}
+
+#endif // AETHER_DIALECT_AETHER_AETHEROPS_TD
