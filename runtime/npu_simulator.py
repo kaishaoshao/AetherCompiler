@@ -74,8 +74,10 @@ _NPU_SIM_C_SOURCE_TEMPLATE = r"""
 #define NPU_INSTR_BYTES     32u
 #define SRAM_ADDR_NONE      0xFFFFFFFFu
 
-// Error codes
+// Error / Stop codes
 #define NPU_OK                  0
+#define NPU_STOP_BARRIER        1
+#define NPU_STOP_P2P            2
 #define NPU_ERR_BAD_BINARY     -1
 #define NPU_ERR_SRAM_OOB       -2
 #define NPU_ERR_HBM_OOB        -3
@@ -278,6 +280,7 @@ typedef struct {
     double   dma_bytes_per_cycle;
     double   sram_bytes_per_cycle;
     double   pcie_bytes_per_cycle;
+    double   hbm_bytes_per_cycle;
 } NpuSimConfig;
 
 typedef struct {
@@ -345,43 +348,74 @@ static inline void record_trace(
     } \
 } while (0)
 
-int32_t npu_sim_execute(
+typedef struct {
+    uint32_t pc;
+    uint32_t num_insns;
+    int32_t  halted;
+    int32_t  waiting_barrier;
+    uint32_t barrier_mask;
+    uint32_t barrier_id;
+    int32_t  waiting_p2p;
+    int32_t  p2p_is_send;
+    uint32_t p2p_peer;
+    uint32_t p2p_tag;
+    uint64_t p2p_hbm_addr;
+    uint32_t p2p_bytes;
+    uint32_t reserved;
+    uint64_t hbm_regs[16];
+    uint64_t eng_clock[4];
+    uint64_t event_ready[16];
+    NpuSimStats stats;
+} NpuCoreState;
+
+int32_t npu_sim_init_core(
     const uint8_t* prog_bin,
     uint64_t prog_len,
-    uint8_t* hbm,
-    uint64_t hbm_size,
-    uint8_t* sram,
-    uint64_t sram_size,
-    const NpuSimConfig* cfg,
-    NpuSimStats* stats,
-    NpuTraceRecord* trace_buf,
-    uint32_t trace_cap
+    NpuCoreState* st
 ) {
-    memset(stats, 0, sizeof(NpuSimStats));
-    stats->fault_pc = -1;
-
-    if (!prog_bin || prog_len < NPU_HEADER_BYTES || !cfg) {
-        stats->status = NPU_ERR_BAD_BINARY;
+    memset(st, 0, sizeof(NpuCoreState));
+    st->stats.fault_pc = -1;
+    if (!prog_bin || prog_len < NPU_HEADER_BYTES) {
+        st->stats.status = NPU_ERR_BAD_BINARY;
         return NPU_ERR_BAD_BINARY;
     }
     uint32_t hdr[8];
     memcpy(hdr, prog_bin, NPU_HEADER_BYTES);
     if (hdr[0] != NPU_MAGIC_U32 || hdr[1] != NPU_ISA_VERSION) {
-        stats->status = NPU_ERR_BAD_BINARY;
+        st->stats.status = NPU_ERR_BAD_BINARY;
         return NPU_ERR_BAD_BINARY;
     }
     uint32_t num_insns = hdr[2];
     if (NPU_HEADER_BYTES + (uint64_t)num_insns * NPU_INSTR_BYTES != prog_len) {
-        stats->status = NPU_ERR_BAD_BINARY;
+        st->stats.status = NPU_ERR_BAD_BINARY;
         return NPU_ERR_BAD_BINARY;
     }
+    st->num_insns = num_insns;
+    return NPU_OK;
+}
 
-    uint64_t hbm_regs[16];
-    memset(hbm_regs, 0, sizeof(hbm_regs));
+int32_t npu_sim_step_core(
+    const uint8_t* prog_bin,
+    uint8_t* hbm,
+    uint64_t hbm_size,
+    uint8_t* sram,
+    uint64_t sram_size,
+    const NpuSimConfig* cfg,
+    NpuCoreState* st,
+    NpuTraceRecord* trace_buf,
+    uint32_t trace_cap,
+    int32_t stop_on_barrier,
+    int32_t stop_on_p2p,
+    int32_t allow_inner_omp
+) {
+    if (!prog_bin || !cfg || !st) return NPU_ERR_BAD_BINARY;
+    if (st->halted) return NPU_OK;
 
-    uint64_t eng_clock[4] = {0, 0, 0, 0};
-    uint64_t event_ready[16];
-    memset(event_ready, 0, sizeof(event_ready));
+    NpuSimStats* stats = &st->stats;
+    uint64_t* hbm_regs = st->hbm_regs;
+    uint64_t* eng_clock = st->eng_clock;
+    uint64_t* event_ready = st->event_ready;
+    uint32_t num_insns = st->num_insns;
 
     uint32_t mac_r = cfg->mac_rows > 0 ? cfg->mac_rows : 64u;
     uint32_t mac_c = cfg->mac_cols > 0 ? cfg->mac_cols : 64u;
@@ -390,7 +424,8 @@ int32_t npu_sim_execute(
     double sram_bpc = cfg->sram_bytes_per_cycle > 0.0 ? cfg->sram_bytes_per_cycle : 4096.0;
     double pcie_bpc = cfg->pcie_bytes_per_cycle > 0.0 ? cfg->pcie_bytes_per_cycle : 32.0;
 
-    for (uint32_t pc = 0; pc < num_insns; ++pc) {
+    for (uint32_t pc = st->pc; pc < num_insns; ++pc) {
+        st->pc = pc + 1u;
         uint32_t w[8];
         memcpy(w, prog_bin + NPU_HEADER_BYTES + (uint64_t)pc * NPU_INSTR_BYTES, NPU_INSTR_BYTES);
         uint32_t op   = w[0] & 0xFFu;
@@ -403,6 +438,7 @@ int32_t npu_sim_execute(
             continue;
         }
         if (op == OP_HALT) {
+            st->halted = 1;
             break;
         }
         if (op == OP_SYNC_SET) {
@@ -422,6 +458,12 @@ int32_t npu_sim_execute(
             continue;
         }
         if (op == OP_CORE_BARRIER) {
+            if (stop_on_barrier) {
+                st->waiting_barrier = 1;
+                st->barrier_mask = w[1];
+                st->barrier_id = w[2];
+                return NPU_STOP_BARRIER;
+            }
             uint64_t mx = u64_max(eng_clock[ENG_DMA], u64_max(eng_clock[ENG_MAT], eng_clock[ENG_VEC]));
             eng_clock[ENG_DMA] = eng_clock[ENG_MAT] = eng_clock[ENG_VEC] = mx + 8u;
             continue;
@@ -523,12 +565,21 @@ int32_t npu_sim_execute(
             uint64_t hbm_addr = ((uint64_t)w[2] << 32) | (uint64_t)w[1];
             uint32_t nb = w[3];
             CHECK_HBM(hbm_addr, nb);
-            uint64_t cyc = 200u + (uint64_t)ceil((double)nb / pcie_bpc);
-            uint64_t st = eng_clock[ENG_DMA];
-            eng_clock[ENG_DMA] = st + cyc;
+            if (stop_on_p2p) {
+                st->waiting_p2p = 1;
+                st->p2p_is_send = (op == OP_DMA_P2P_SEND) ? 1 : 0;
+                st->p2p_peer = aux;
+                st->p2p_hbm_addr = hbm_addr;
+                st->p2p_bytes = nb;
+                st->p2p_tag = w[4];
+                return NPU_STOP_P2P;
+            }
+            uint64_t cyc = 1200u + (uint64_t)ceil((double)nb / pcie_bpc);
+            uint64_t st_c = eng_clock[ENG_DMA];
+            eng_clock[ENG_DMA] = st_c + cyc;
             stats->dma_busy_cycles += cyc;
             stats->pcie_bytes += nb;
-            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_DMA, st, st + cyc, nb, 0);
+            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_DMA, st_c, st_c + cyc, nb, 0);
             continue;
         }
 
@@ -591,7 +642,7 @@ int32_t npu_sim_execute(
 
             // Fast multi-threaded C99 systolic math (bit-exact per-(m,n) k-order, 100% deterministic!)
             uint64_t total_out = (uint64_t)M * (uint64_t)N;
-            int use_omp = ((uint64_t)M * (uint64_t)N * (uint64_t)K >= 65536u) && (total_out >= 64u);
+            int use_omp = allow_inner_omp && ((uint64_t)M * (uint64_t)N * (uint64_t)K >= 65536u) && (total_out >= 64u);
             #ifdef _OPENMP
             #pragma omp parallel for schedule(static) if(use_omp)
             #endif
@@ -1034,8 +1085,159 @@ int32_t npu_sim_execute(
         return NPU_ERR_BAD_OPCODE;
     }
 
+    st->halted = 1;
     stats->total_cycles = u64_max(eng_clock[ENG_DMA], u64_max(eng_clock[ENG_MAT], eng_clock[ENG_VEC]));
     stats->status = NPU_OK;
+    return NPU_OK;
+}
+
+int32_t npu_sim_execute(
+    const uint8_t* prog_bin,
+    uint64_t prog_len,
+    uint8_t* hbm,
+    uint64_t hbm_size,
+    uint8_t* sram,
+    uint64_t sram_size,
+    const NpuSimConfig* cfg,
+    NpuSimStats* stats,
+    NpuTraceRecord* trace_buf,
+    uint32_t trace_cap
+) {
+    NpuCoreState st;
+    int32_t rc = npu_sim_init_core(prog_bin, prog_len, &st);
+    if (rc != NPU_OK) {
+        *stats = st.stats;
+        return rc;
+    }
+    rc = npu_sim_step_core(prog_bin, hbm, hbm_size, sram, sram_size, cfg, &st, trace_buf, trace_cap, 0, 0, 1);
+    *stats = st.stats;
+    return rc;
+}
+
+int32_t npu_sim_execute_multicore(
+    uint32_t num_cores,
+    const uint8_t** prog_bins,
+    const uint64_t* prog_lens,
+    uint8_t* shared_hbm,
+    uint64_t hbm_size,
+    uint8_t** core_srams,
+    uint64_t sram_size_per_core,
+    const NpuSimConfig* cfg,
+    NpuSimStats* stats_out,
+    NpuTraceRecord** trace_bufs,
+    uint32_t trace_cap_per_core,
+    uint32_t* out_barrier_count
+) {
+    if (num_cores == 0 || num_cores > 64 || !prog_bins || !core_srams || !cfg) {
+        return NPU_ERR_BAD_BINARY;
+    }
+    NpuCoreState states[64];
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        int32_t rc = npu_sim_init_core(prog_bins[c], prog_lens[c], &states[c]);
+        if (rc != NPU_OK) {
+            if (stats_out) stats_out[c] = states[c].stats;
+            return rc;
+        }
+    }
+
+    double hbm_bpc = (cfg->hbm_bytes_per_cycle > 0.0) ? cfg->hbm_bytes_per_cycle : 1024.0;
+    uint32_t barriers = 0;
+    uint64_t epoch_base_cyc = 0;
+
+    while (1) {
+        int any_active = 0;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            if (!states[c].halted) { any_active = 1; break; }
+        }
+        if (!any_active) break;
+
+        uint64_t prev_hbm[64];
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            prev_hbm[c] = states[c].stats.hbm_read_bytes + states[c].stats.hbm_write_bytes;
+        }
+
+        int32_t rcs[64];
+        memset(rcs, 0, sizeof(rcs));
+        int allow_inner = (num_cores == 1) ? 1 : 0;
+
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(num_cores > 1)
+        #endif
+        for (int32_t c = 0; c < (int32_t)num_cores; ++c) {
+            if (!states[c].halted) {
+                NpuTraceRecord* tb = trace_bufs ? trace_bufs[c] : NULL;
+                rcs[c] = npu_sim_step_core(
+                    prog_bins[c], shared_hbm, hbm_size,
+                    core_srams[c], sram_size_per_core,
+                    cfg, &states[c], tb, trace_cap_per_core,
+                    1, 0, allow_inner
+                );
+            }
+        }
+
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            if (rcs[c] < 0) {
+                if (stats_out) {
+                    for (uint32_t k = 0; k < num_cores; ++k) stats_out[k] = states[k].stats;
+                }
+                return rcs[c];
+            }
+        }
+
+        // Shared Chip-Level HBM Bandwidth Contention Accounting across concurrent cores in this epoch
+        uint64_t epoch_hbm_bytes = 0;
+        uint64_t max_dma_end = epoch_base_cyc;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            uint64_t cur_hbm = states[c].stats.hbm_read_bytes + states[c].stats.hbm_write_bytes;
+            epoch_hbm_bytes += (cur_hbm - prev_hbm[c]);
+            if (states[c].eng_clock[ENG_DMA] > max_dma_end) {
+                max_dma_end = states[c].eng_clock[ENG_DMA];
+            }
+        }
+        uint64_t min_chip_hbm_cyc = (uint64_t)ceil((double)epoch_hbm_bytes / hbm_bpc);
+        uint64_t hbm_contended_end = epoch_base_cyc + min_chip_hbm_cyc;
+        if (hbm_contended_end > max_dma_end) {
+            for (uint32_t c = 0; c < num_cores; ++c) {
+                if (states[c].eng_clock[ENG_DMA] < hbm_contended_end) {
+                    states[c].eng_clock[ENG_DMA] = hbm_contended_end;
+                }
+            }
+        }
+
+        // Synchronize all cores that hit CORE_BARRIER (8-cycle on-chip NoC barrier)
+        int any_barrier = 0;
+        uint64_t max_all = epoch_base_cyc;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            uint64_t cmx = u64_max(states[c].eng_clock[ENG_DMA], u64_max(states[c].eng_clock[ENG_MAT], states[c].eng_clock[ENG_VEC]));
+            if (cmx > max_all) max_all = cmx;
+            if (states[c].waiting_barrier) any_barrier = 1;
+        }
+        if (any_barrier) {
+            barriers++;
+            uint64_t sync_cyc = max_all + 8u;
+            for (uint32_t c = 0; c < num_cores; ++c) {
+                if (states[c].waiting_barrier) {
+                    states[c].waiting_barrier = 0;
+                    states[c].eng_clock[ENG_DMA] = sync_cyc;
+                    states[c].eng_clock[ENG_MAT] = sync_cyc;
+                    states[c].eng_clock[ENG_VEC] = sync_cyc;
+                }
+            }
+            epoch_base_cyc = sync_cyc;
+        } else {
+            epoch_base_cyc = max_all;
+        }
+    }
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        states[c].stats.total_cycles = u64_max(
+            states[c].eng_clock[ENG_DMA],
+            u64_max(states[c].eng_clock[ENG_MAT], states[c].eng_clock[ENG_VEC])
+        );
+        states[c].stats.status = NPU_OK;
+        if (stats_out) stats_out[c] = states[c].stats;
+    }
+    if (out_barrier_count) *out_barrier_count = barriers;
     return NPU_OK;
 }
 """
@@ -1054,6 +1256,7 @@ class _C_NpuSimConfig(ctypes.Structure):
         ("dma_bytes_per_cycle", ctypes.c_double),
         ("sram_bytes_per_cycle", ctypes.c_double),
         ("pcie_bytes_per_cycle", ctypes.c_double),
+        ("hbm_bytes_per_cycle", ctypes.c_double),
     ]
 
 
@@ -1142,6 +1345,35 @@ def _get_compiled_npu_sim_lib() -> ctypes.CDLL:
         ctypes.c_uint32,
     ]
     lib.npu_sim_execute.restype = ctypes.c_int32
+
+    lib.npu_sim_init_core.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p]
+    lib.npu_sim_init_core.restype = ctypes.c_int32
+
+    lib.npu_sim_step_core.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64,
+        ctypes.c_void_p, ctypes.c_uint64,
+        ctypes.POINTER(_C_NpuSimConfig), ctypes.c_void_p,
+        ctypes.POINTER(_C_NpuTraceRecord), ctypes.c_uint32,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+    ]
+    lib.npu_sim_step_core.restype = ctypes.c_int32
+
+    lib.npu_sim_execute_multicore.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_uint64,
+        ctypes.POINTER(_C_NpuSimConfig),
+        ctypes.POINTER(_C_NpuSimStats),
+        ctypes.POINTER(ctypes.POINTER(_C_NpuTraceRecord)),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.npu_sim_execute_multicore.restype = ctypes.c_int32
+
     _CACHED_SIM_LIB = lib
     return lib
 
@@ -1398,6 +1630,7 @@ class AetherNpuSimulator:
             dma_bytes_per_cycle=self.profile.dma_bytes_per_cycle,
             sram_bytes_per_cycle=self.profile.sram_bw_gbs_per_core / max(self.profile.clock_ghz, 1e-6),
             pcie_bytes_per_cycle=self.profile.pcie_bytes_per_cycle,
+            hbm_bytes_per_cycle=self.profile.hbm_bytes_per_cycle,
         )
         c_stats = _C_NpuSimStats()
         trace_arr = (_C_NpuTraceRecord * max(1, max_trace_events))() if max_trace_events > 0 else None

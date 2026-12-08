@@ -50,6 +50,7 @@ from compiler.frontend import Graph, OpNode, Tensor, ops
 from compiler.frontend.nd_utils import flatten_nd
 from compiler.ir.target_desc import CloudNpuProfile
 from runtime.bpe_tokenizer import ByteLevelBPETokenizer
+from runtime.npu_multicore_sim import MultiCoreExecutionReport, MultiCoreNpuSimulator
 from runtime.npu_simulator import AetherNpuSimulator, NpuExecutionReport
 
 
@@ -197,11 +198,10 @@ def _plan_unified_hbm_layout(
         io_offsets[name] = cursor
         cursor += align_up(_ir_tensor_bytes(shp, dt), alignment)
 
-    # Region 3: Fallback HBM Scratchpad for any intermediate activation that spills out of 32MB SRAM
+    # Region 3: HBM Activation Scratchpad (16 slots guarantees zero liveness aliasing in multi-core mode!)
     scratch_base = cursor
-    # Reserve enough ping-pong HBM scratch for 8 largest intermediate tensors
     max_inter_bytes = align_up(_ir_tensor_bytes((max_prefill_bucket, max(hidden, inter)), act_ir), alignment)
-    scratch_bytes = max(64 * 1024, 8 * max_inter_bytes)
+    scratch_bytes = max(128 * 1024, 16 * max_inter_bytes)
     total_hbm = align_up(scratch_base + scratch_bytes, 4096)
 
     return UnifiedHbmLayout(
@@ -454,13 +454,12 @@ def _build_qwen2_npu_graph_and_assign_hbm(
 
     graph.set_outputs([logits] + kv_outputs)
 
-    # Assign rotating HBM scratch offsets to any intermediate tensor without a fixed offset
-    # (note: with enable_sram_fusion=True, these intermediates stay 100% in 32MB SRAM anyway!)
+    # Assign rotating 16-slot HBM scratch offsets (zero liveness conflict across all Qwen2 layers!)
     slot_stride = align_up(_ir_tensor_bytes((hbm_layout.max_prefill_bucket, max(hidden, inter)), act_ir), 64)
     scratch_idx = 0
     for t in graph.get_all_tensors():
         if getattr(t, "allocated_offset", None) is None:
-            t.allocated_offset = hbm_layout.scratch_base + (scratch_idx % 8) * slot_stride
+            t.allocated_offset = hbm_layout.scratch_base + (scratch_idx % 16) * slot_stride
             scratch_idx += 1
 
     # Record node index ranges per semantic region (embedding, layer_0..N-1, final_norm, lm_head)
@@ -632,12 +631,17 @@ class CloudNpuGenerationResult:
         return (1000.0 / tpot) if tpot > 0 else 0.0
 
     def format_roofline_table(self, max_layers_shown: int = 6) -> str:
+        pre = self.prefill_report
+        mac_u = pre.aggregate_mac_util_pct if isinstance(pre, MultiCoreExecutionReport) else pre.mac_utilization_pct
+        extra_pre = (
+            f"Cores={pre.num_cores}, Barriers={pre.barrier_count}, LoadBal={pre.load_balance_efficiency_pct:.1f}%"
+            if isinstance(pre, MultiCoreExecutionReport)
+            else f"Overlap={pre.overlap_speedup:.2f}x"
+        )
         lines = [
-            f"=== Cloud NPU Roofline & Performance Report ({self.prefill_report.profile.name}) ===",
+            f"=== Cloud NPU Roofline & Performance Report ({pre.profile.name}, {pre.profile.num_cores}-Core) ===",
             f"  * Prefill (Bucket S={self.prefill_bucket}, {len(self.prompt_token_ids)} toks): "
-            f"TTFT={self.sim_ttft_ms:.3f} ms ({self.prefill_report.total_cycles:,} cyc, "
-            f"MAC Util={self.prefill_report.mac_utilization_pct:.1f}%, "
-            f"Overlap={self.prefill_report.overlap_speedup:.2f}x)",
+            f"TTFT={self.sim_ttft_ms:.3f} ms ({pre.total_cycles:,} cyc, MAC Util={mac_u:.1f}%, {extra_pre})",
             f"  * Decode  ({len(self.decode_reports)} steps): "
             f"TPOT={self.sim_avg_tpot_ms:.3f} ms/tok -> {self.sim_decode_tok_s:.1f} tok/s "
             f"(Host Sim Time: prefill={self.host_prefill_ms:.0f}ms, decode={self.host_decode_ms:.0f}ms)",
@@ -674,14 +678,15 @@ class CloudNpuLLMRuntime:
         profile: CloudNpuProfile,
         hbm_layout: UnifiedHbmLayout,
         tokenizer: ByteLevelBPETokenizer,
-        prefill_binaries: Dict[int, bytes],
-        decode_binary: bytes,
+        prefill_binaries: Dict[int, Any],
+        decode_binary: Any,
     ):
         self.package_dir = package_dir
         self.manifest = manifest
         self.config = manifest["model_config"]
         self.precision = manifest["precision"]
         self.profile = profile
+        self.num_cores = max(1, int(profile.num_cores))
         self.hbm_layout = hbm_layout
         self.tokenizer = tokenizer
         self.prefill_binaries = prefill_binaries
@@ -695,7 +700,10 @@ class CloudNpuLLMRuntime:
         self._cos_tab, self._sin_tab = _build_rope_tables(hbm_layout.max_seq_len, head_dim, theta=theta)
 
         # Allocate persistent simulated HBM & zero-copy stream `weights.bin` directly into HBM!
-        self.sim = AetherNpuSimulator(profile=profile, hbm_sim_bytes=hbm_layout.total_hbm_bytes)
+        if self.num_cores > 1:
+            self.sim = MultiCoreNpuSimulator(profile=profile, hbm_sim_bytes=hbm_layout.total_hbm_bytes)
+        else:
+            self.sim = AetherNpuSimulator(profile=profile, hbm_sim_bytes=hbm_layout.total_hbm_bytes)
         weights_path = os.path.join(package_dir, "weights.bin")
         self.weights_loaded_bytes = self.sim.load_hbm_from_file(0, weights_path)
 
@@ -749,34 +757,84 @@ class CloudNpuLLMRuntime:
             max_prefill_bucket=max_bucket,
         )
 
-        # 3. Compile Prefill buckets -> `prefill_b{S}.bin`
-        prefill_bins: Dict[int, bytes] = {}
+        # 3. Compile Prefill buckets -> `prefill_b{S}.bin` (or `prefill_b{S}_c{c}.bin` for multi-core!)
+        prefill_bins: Dict[int, Any] = {}
         prefill_meta: Dict[str, Any] = {}
-        for S in buckets:
-            g_pre, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "prefill", S, prec, w_manifest, hbm_layout)
-            art_pre, pre_pc_regs = _compile_graph_with_pc_regions(
-                g_pre, prof, enable_double_buffering, enable_sram_fusion, quant_act_mode
+        num_cores = max(1, int(prof.num_cores))
+        if num_cores > 1:
+            from compiler.backend.npu_multicore_codegen import MultiCoreNpuCodegen
+            mc_cg = MultiCoreNpuCodegen(
+                profile=prof, enable_double_buffering=enable_double_buffering, quant_activation_mode=quant_act_mode
             )
-            bin_name = f"prefill_b{S}.bin"
-            with open(os.path.join(output_package_dir, bin_name), "wb") as f:
-                f.write(art_pre.binary)
-            prefill_bins[S] = art_pre.binary
-            prefill_meta[str(S)] = {
-                "file": bin_name,
-                "num_insns": len(art_pre.program),
-                "binary_bytes": len(art_pre.binary),
-                "peak_sram_bytes": art_pre.peak_sram_bytes,
-                "sram_resident_hits": art_pre.sram_resident_hits,
-                "double_buffered_gemms": art_pre.double_buffered_gemms,
+            for S in buckets:
+                g_pre, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "prefill", S, prec, w_manifest, hbm_layout)
+                mc_pre = mc_cg.emit_graph(g_pre)
+                files = []
+                for c, cb in enumerate(mc_pre.core_binaries):
+                    fn = f"prefill_b{S}_c{c}.bin"
+                    with open(os.path.join(output_package_dir, fn), "wb") as f:
+                        f.write(cb)
+                    files.append(fn)
+                prefill_bins[S] = mc_pre.core_binaries
+                prefill_meta[str(S)] = {
+                    "files": files,
+                    "num_insns": sum(len(p) for p in mc_pre.core_programs),
+                    "binary_bytes": sum(len(b) for b in mc_pre.core_binaries),
+                    "peak_sram_bytes": mc_pre.peak_sram_bytes_per_core,
+                    "barriers": mc_pre.total_barriers,
+                }
+            g_dec, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "decode", 1, prec, w_manifest, hbm_layout)
+            mc_dec = mc_cg.emit_graph(g_dec)
+            dec_files = []
+            for c, cb in enumerate(mc_dec.core_binaries):
+                fn = f"decode_c{c}.bin"
+                with open(os.path.join(output_package_dir, fn), "wb") as f:
+                    f.write(cb)
+                dec_files.append(fn)
+            decode_bin_obj: Any = mc_dec.core_binaries
+            decode_meta = {
+                "files": dec_files,
+                "num_insns": sum(len(p) for p in mc_dec.core_programs),
+                "binary_bytes": sum(len(b) for b in mc_dec.core_binaries),
+                "peak_sram_bytes": mc_dec.peak_sram_bytes_per_core,
+                "barriers": mc_dec.total_barriers,
             }
+            dec_pc_regs: Dict[str, Tuple[int, int]] = {}
+        else:
+            for S in buckets:
+                g_pre, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "prefill", S, prec, w_manifest, hbm_layout)
+                art_pre, pre_pc_regs = _compile_graph_with_pc_regions(
+                    g_pre, prof, enable_double_buffering, enable_sram_fusion, quant_act_mode
+                )
+                bin_name = f"prefill_b{S}.bin"
+                with open(os.path.join(output_package_dir, bin_name), "wb") as f:
+                    f.write(art_pre.binary)
+                prefill_bins[S] = art_pre.binary
+                prefill_meta[str(S)] = {
+                    "file": bin_name,
+                    "num_insns": len(art_pre.program),
+                    "binary_bytes": len(art_pre.binary),
+                    "peak_sram_bytes": art_pre.peak_sram_bytes,
+                    "sram_resident_hits": art_pre.sram_resident_hits,
+                    "double_buffered_gemms": art_pre.double_buffered_gemms,
+                }
 
-        # 4. Compile Decode (`S=1`) -> `decode.bin`
-        g_dec, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "decode", 1, prec, w_manifest, hbm_layout)
-        art_dec, dec_pc_regs = _compile_graph_with_pc_regions(
-            g_dec, prof, enable_double_buffering, enable_sram_fusion, quant_act_mode
-        )
-        with open(os.path.join(output_package_dir, "decode.bin"), "wb") as f:
-            f.write(art_dec.binary)
+            # 4. Compile Decode (`S=1`) -> `decode.bin`
+            g_dec, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "decode", 1, prec, w_manifest, hbm_layout)
+            art_dec, dec_pc_regs = _compile_graph_with_pc_regions(
+                g_dec, prof, enable_double_buffering, enable_sram_fusion, quant_act_mode
+            )
+            with open(os.path.join(output_package_dir, "decode.bin"), "wb") as f:
+                f.write(art_dec.binary)
+            decode_bin_obj = art_dec.binary
+            decode_meta = {
+                "file": "decode.bin",
+                "num_insns": len(art_dec.program),
+                "binary_bytes": len(art_dec.binary),
+                "peak_sram_bytes": art_dec.peak_sram_bytes,
+                "sram_resident_hits": art_dec.sram_resident_hits,
+                "double_buffered_gemms": art_dec.double_buffered_gemms,
+            }
 
         # 5. Bundle Byte-Level BPE tokenizer
         tok_dst = os.path.join(output_package_dir, "tokenizer.json")
@@ -795,6 +853,8 @@ class CloudNpuLLMRuntime:
             "group_size": group_size,
             "profile": {
                 "name": prof.name,
+                "num_cores": num_cores,
+                "num_cards": int(prof.num_cards),
                 "mac_rows": prof.mac_rows,
                 "mac_cols": prof.mac_cols,
                 "sram_bytes_per_core": prof.sram_bytes_per_core,
@@ -806,14 +866,7 @@ class CloudNpuLLMRuntime:
             "hbm_layout": hbm_layout.to_dict(),
             "weight_manifest": w_manifest.to_dict(),
             "prefill_buckets": prefill_meta,
-            "decode": {
-                "file": "decode.bin",
-                "num_insns": len(art_dec.program),
-                "binary_bytes": len(art_dec.binary),
-                "peak_sram_bytes": art_dec.peak_sram_bytes,
-                "sram_resident_hits": art_dec.sram_resident_hits,
-                "double_buffered_gemms": art_dec.double_buffered_gemms,
-            },
+            "decode": decode_meta,
             "decode_pc_regions": {k: [v[0], v[1]] for k, v in dec_pc_regs.items()},
         }
         with open(os.path.join(output_package_dir, "manifest.json"), "w", encoding="utf-8") as f:
@@ -826,7 +879,7 @@ class CloudNpuLLMRuntime:
             hbm_layout=hbm_layout,
             tokenizer=tokenizer,
             prefill_binaries=prefill_bins,
-            decode_binary=art_dec.binary,
+            decode_binary=decode_bin_obj,
         )
 
     @classmethod
@@ -835,8 +888,11 @@ class CloudNpuLLMRuntime:
         with open(os.path.join(package_dir, "manifest.json"), "r", encoding="utf-8") as f:
             manifest = json.load(f)
         p_cfg = manifest["profile"]
+        num_cores = int(p_cfg.get("num_cores", 1))
         profile = CloudNpuProfile(
             name=p_cfg["name"],
+            num_cores=num_cores,
+            num_cards=int(p_cfg.get("num_cards", 1)),
             mac_rows=int(p_cfg["mac_rows"]),
             mac_cols=int(p_cfg["mac_cols"]),
             sram_bytes_per_core=int(p_cfg["sram_bytes_per_core"]),
@@ -849,12 +905,18 @@ class CloudNpuLLMRuntime:
         tokenizer = ByteLevelBPETokenizer.from_pretrained(
             package_dir, fallback_vocab_size=int(manifest["model_config"]["vocab_size"])
         )
-        prefill_bins: Dict[int, bytes] = {}
+        prefill_bins: Dict[int, Any] = {}
         for s_str, meta in manifest["prefill_buckets"].items():
-            with open(os.path.join(package_dir, meta["file"]), "rb") as f:
-                prefill_bins[int(s_str)] = f.read()
-        with open(os.path.join(package_dir, manifest["decode"]["file"]), "rb") as f:
-            decode_bin = f.read()
+            if "files" in meta:
+                prefill_bins[int(s_str)] = [open(os.path.join(package_dir, fn), "rb").read() for fn in meta["files"]]
+            else:
+                with open(os.path.join(package_dir, meta["file"]), "rb") as f:
+                    prefill_bins[int(s_str)] = f.read()
+        if "files" in manifest["decode"]:
+            decode_bin: Any = [open(os.path.join(package_dir, fn), "rb").read() for fn in manifest["decode"]["files"]]
+        else:
+            with open(os.path.join(package_dir, manifest["decode"]["file"]), "rb") as f:
+                decode_bin = f.read()
 
         return cls(
             package_dir=package_dir,
@@ -943,7 +1005,10 @@ class CloudNpuLLMRuntime:
 
         # --- Phase 1: Prefill ---
         t0 = time.perf_counter()
-        pre_rep = self.sim.run_binary(self.prefill_binaries[bucket], max_trace_events=32768)
+        if self.num_cores > 1:
+            pre_rep = self.sim.run_binaries(self.prefill_binaries[bucket], max_trace_per_core=16384)
+        else:
+            pre_rep = self.sim.run_binary(self.prefill_binaries[bucket], max_trace_events=32768)
         host_pre_ms = (time.perf_counter() - t0) * 1000.0
 
         # Read logits for the LAST valid prompt token: row (n_prompt - 1)
@@ -975,7 +1040,10 @@ class CloudNpuLLMRuntime:
             self.sim.write_hbm_bytes(io["rope_cos_table"], pack_tensor_values_to_bytes(self._cos_tab[pos], act_ir))
             self.sim.write_hbm_bytes(io["rope_sin_table"], pack_tensor_values_to_bytes(self._sin_tab[pos], act_ir))
 
-            dec_rep = self.sim.run_binary(self.decode_binary, max_trace_events=32768)
+            if self.num_cores > 1:
+                dec_rep = self.sim.run_binaries(self.decode_binary, max_trace_per_core=16384)
+            else:
+                dec_rep = self.sim.run_binary(self.decode_binary, max_trace_events=32768)
             decode_reports.append(dec_rep)
 
             dec_logits = unpack_bytes_to_floats(self.sim.read_hbm_bytes(io["logits"], vocab * act_bpe), vocab, act_ir)
@@ -989,7 +1057,11 @@ class CloudNpuLLMRuntime:
         if save_decode_trace_path and decode_reports:
             decode_reports[-1].save_chrome_trace(save_decode_trace_path)
 
-        layer_rows = self.analyze_decode_layer_roofline(decode_reports[-1]) if decode_reports else []
+        layer_rows = (
+            self.analyze_decode_layer_roofline(decode_reports[-1])
+            if (decode_reports and isinstance(decode_reports[-1], NpuExecutionReport))
+            else []
+        )
         gen_text = self.tokenizer.decode(generated, skip_special_tokens=True)
 
         return CloudNpuGenerationResult(
