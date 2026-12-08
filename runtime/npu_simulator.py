@@ -64,6 +64,9 @@ _NPU_SIM_C_SOURCE_TEMPLATE = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define NPU_MAGIC_U32       0x55504E41u  // "ANPU" little-endian
 #define NPU_ISA_VERSION     1u
@@ -586,32 +589,49 @@ int32_t npu_sim_execute(
             const uint8_t* ptr_b = sram + sram_b;
             uint8_t* ptr_c = sram + sram_c;
 
-            // Fast FP32/BF16/Quant systolic math in C99
-            for (uint32_t m = 0; m < M; ++m) {
+            // Fast multi-threaded C99 systolic math (bit-exact per-(m,n) k-order, 100% deterministic!)
+            uint64_t total_out = (uint64_t)M * (uint64_t)N;
+            int use_omp = ((uint64_t)M * (uint64_t)N * (uint64_t)K >= 65536u) && (total_out >= 64u);
+            #ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(use_omp)
+            #endif
+            for (int64_t out_i = 0; out_i < (int64_t)total_out; ++out_i) {
+                uint32_t m = (uint32_t)((uint64_t)out_i / N);
+                uint32_t n = (uint32_t)((uint64_t)out_i % N);
                 float sa = scale_a_ptr ? scale_a_ptr[m] : 1.0f;
-                for (uint32_t n = 0; n < N; ++n) {
-                    float acc = accum ? npu_load_elem(ptr_c, (uint64_t)m * N + n, c_dt) : 0.0f;
-                    if (!scale_b_ptr && !trans_b && a_dt == DT_FP32 && b_dt == DT_FP32) {
-                        const float* fa = ((const float*)ptr_a) + (uint64_t)m * K;
-                        const float* fb = (const float*)ptr_b;
-                        for (uint32_t k = 0; k < K; ++k) {
-                            acc += fa[k] * fb[(uint64_t)k * N + n];
-                        }
-                    } else {
-                        for (uint32_t k = 0; k < K; ++k) {
-                            float av = npu_load_elem(ptr_a, (uint64_t)m * K + k, a_dt);
-                            uint64_t b_idx = trans_b ? ((uint64_t)n * K + k) : ((uint64_t)k * N + n);
-                            float bv = npu_load_elem(ptr_b, b_idx, b_dt);
-                            if (scale_b_ptr) {
-                                uint64_t s_idx = (gs > 0) ? (b_idx / gs) : (uint64_t)n;
-                                bv *= scale_b_ptr[s_idx];
-                            }
-                            acc += (av * sa) * bv;
-                        }
+                float acc = accum ? npu_load_elem(ptr_c, (uint64_t)out_i, c_dt) : 0.0f;
+                if (!scale_b_ptr && !trans_b && a_dt == DT_FP32 && b_dt == DT_FP32) {
+                    const float* fa = ((const float*)ptr_a) + (uint64_t)m * K;
+                    const float* fb = (const float*)ptr_b;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += fa[k] * fb[(uint64_t)k * N + n];
                     }
-                    if (do_relu && acc < 0.0f) acc = 0.0f;
-                    npu_store_elem(ptr_c, (uint64_t)m * N + n, acc, c_dt);
+                } else if (!scale_b_ptr && trans_b && a_dt == DT_BF16 && b_dt == DT_BF16) {
+                    const uint16_t* ha = ((const uint16_t*)ptr_a) + (uint64_t)m * K;
+                    const uint16_t* hb = ((const uint16_t*)ptr_b) + (uint64_t)n * K;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += npu_bf16_to_f32(ha[k]) * npu_bf16_to_f32(hb[k]);
+                    }
+                } else if (!scale_b_ptr && !trans_b && a_dt == DT_BF16 && b_dt == DT_BF16) {
+                    const uint16_t* ha = ((const uint16_t*)ptr_a) + (uint64_t)m * K;
+                    const uint16_t* hb = (const uint16_t*)ptr_b;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += npu_bf16_to_f32(ha[k]) * npu_bf16_to_f32(hb[(uint64_t)k * N + n]);
+                    }
+                } else {
+                    for (uint32_t k = 0; k < K; ++k) {
+                        float av = npu_load_elem(ptr_a, (uint64_t)m * K + k, a_dt);
+                        uint64_t b_idx = trans_b ? ((uint64_t)n * K + k) : ((uint64_t)k * N + n);
+                        float bv = npu_load_elem(ptr_b, b_idx, b_dt);
+                        if (scale_b_ptr) {
+                            uint64_t s_idx = (gs > 0) ? (b_idx / gs) : (uint64_t)n;
+                            bv *= scale_b_ptr[s_idx];
+                        }
+                        acc += (av * sa) * bv;
+                    }
                 }
+                if (do_relu && acc < 0.0f) acc = 0.0f;
+                npu_store_elem(ptr_c, (uint64_t)out_i, acc, c_dt);
             }
 
             uint64_t m_tiles = ceil_div_u64(M, mac_r);
@@ -1099,10 +1119,10 @@ def _get_compiled_npu_sim_lib() -> ctypes.CDLL:
     if not os.path.exists(so_path):
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(c_src)
-        cmd = ["gcc", "-O3", "-march=native", "-shared", "-fPIC", c_path, "-o", so_path, "-lm"]
+        cmd = ["gcc", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", c_path, "-o", so_path, "-lm"]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            # Fallback without -march=native if cross-env
+            # Fallback without -march=native / -fopenmp
             cmd_fb = ["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", so_path, "-lm"]
             res2 = subprocess.run(cmd_fb, capture_output=True, text=True)
             if res2.returncode != 0:
@@ -1327,6 +1347,16 @@ class AetherNpuSimulator:
         if offset < 0 or offset + len(data) > self.hbm_size:
             raise ValueError(f"HBM write OOB: [{offset}, {offset + len(data)}) > {self.hbm_size}")
         ctypes.memmove(ctypes.addressof(self._hbm) + offset, data, len(data))
+
+    def load_hbm_from_file(self, offset: int, filepath: str) -> int:
+        """Zero-copy streams a binary file (e.g. weights.bin) directly into simulated HBM."""
+        file_size = os.path.getsize(filepath)
+        if offset < 0 or offset + file_size > self.hbm_size:
+            raise ValueError(f"HBM file load OOB: [{offset}, {offset + file_size}) > {self.hbm_size}")
+        mv = memoryview(self._hbm).cast("B")[offset : offset + file_size]
+        with open(filepath, "rb") as f:
+            n_read = f.readinto(mv)
+        return int(n_read or 0)
 
     def read_hbm_bytes(self, offset: int, num_bytes: int) -> bytes:
         if offset < 0 or offset + num_bytes > self.hbm_size:

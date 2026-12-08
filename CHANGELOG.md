@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.24.0] - 2026-12-08
+
+### Added
+- **Cloud NPU/DSA M3 — Zero-Copy Streaming `.safetensors` Offline Weight Quantizer, Byte-Level BPE Tokenizer, `.aether_npu` Executable Package, & Full 24-Layer `Qwen2.5-0.5B` Live Simulation (`runtime/bpe_tokenizer.py`, `compiler/backend/npu_weight_packer.py`, `runtime/npu_llm_runtime.py`, `runtime/npu_simulator.py`, `compiler/backend/npu_codegen.py`, `tests/test_cloud_npu_qwen2_5_0_5b_m3.py`)**:
+  - Built zero-dependency HuggingFace `ByteLevelBPETokenizer` (`runtime/bpe_tokenizer.py`) supporting canonical GPT-2/Qwen2 256-byte Unicode mapping (lossless UTF-8 roundtrip for English, Chinese CJK, code, punctuation), legacy string and list-format BPE merges, special tokens (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`), and Qwen2.5 ChatML formatting.
+  - Built C99-accelerated zero-copy streaming `.safetensors` offline quantizer (`compiler/backend/npu_weight_packer.py`) reading single/sharded HuggingFace checkpoints one tensor at a time (zero Python float lists!), transposing PyTorch `[out, in]` weights, packing `FP32 / BF16 / FP16 / FP8 / INT8 / INT4` + per-group FP32 scales into 64B-aligned `weights.bin`, and supporting zero-copy `tie_word_embeddings=True` via `transpose_b=True` (`FLAG_MAT_TRANSPOSE_B` wired into `CloudNpuCodegen`).
+  - Upgraded C99 `AetherNpuSimulator` (`runtime/npu_simulator.py`) with deterministic OpenMP multi-threaded `MAT_GEMM` fast-paths (preserving bit-exact single-core `64×64` cycle accounting) and zero-copy `load_hbm_from_file()`.
+  - Built standalone `.aether_npu` executable packager & serving runtime (`runtime/npu_llm_runtime.py`, `CloudNpuLLMRuntime`): compiles Prefill buckets (`prefill_b{S}.bin`) + Decode (`decode.bin`) sharing ONE unified HBM layout (Weights + In-Place Paged KV-Cache + I/O, zero KV copy between Prefill & Decode), Top-K / Top-P / Temperature / Repetition-Penalty sampling, per-layer Roofline analytics, and Chrome Trace export.
+  - Verified (`tests/test_cloud_npu_qwen2_5_0_5b_m3.py`, 4/4 passed in 6.19s):
+    - Real HF `.safetensors` 2-layer Qwen2 (`tie_word_embeddings=True`) `.aether_npu` reload matches FP64 Golden Oracle across 5 autoregressive tokens (100% identical).
+    - **Full 24-Layer, 494M-Parameter `Qwen2.5-0.5B` (`hidden=896, inter=4864, 14Q/2KV, Hd=64, vocab=151,936`, `W4A8`) Live End-to-End Execution**:
+      - Compiled & packed in **`2.95s`** (`weights.bin = 473.1 MB`, `prefill_b8.bin = 549.5 KB`, `decode.bin = 416.8 KB`, `PeakSRAM = 3.51 / 32 MB`, `169` DoubleBuf GEMMs, `434` SRAM hits).
+      - Live C99 simulation on `1-core 64×64 MAC @ 1.0 GHz, 256 GB/s DMA`: Prefill `S=8` **`TTFT = 5.694 ms`** (`1.29×` overlap, `998 ms` host sim), Decode `S=1` **`TPOT = 5.376 ms/tok` (`186.0 tok/s`, `321 ms/tok` host sim)**, with complete 24-layer + `lm_head` Roofline table & Chrome Trace JSON.
+
+---
+
 ## [0.23.0] - 2026-12-02
 
 ### Added

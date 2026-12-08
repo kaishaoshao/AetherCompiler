@@ -477,9 +477,10 @@ class CloudNpuCodegen:
         hbm_c = int(C.allocated_offset)
         hbm_sb = int(scales_tensor.allocated_offset) if scales_tensor is not None else 0
         hbm_bias = int(bias_tensor.allocated_offset) if bias_tensor is not None else 0
+        trans_b = bool(attrs.get("transpose_b", False) or getattr(B, "attrs", {}).get("transpose_b", False))
 
         a_row_stride_bytes = elem_storage_bytes(K, a_dt)
-        b_row_stride_bytes = elem_storage_bytes(N, b_dt)
+        b_row_stride_bytes = elem_storage_bytes(K, b_dt) if trans_b else elem_storage_bytes(N, b_dt)
         c_row_stride_bytes = elem_storage_bytes(N, c_dt)
 
         def _emit_load_tile(task_idx: int, slot_idx: int) -> None:
@@ -512,15 +513,25 @@ class CloudNpuCodegen:
                         src_stride=a_row_stride_bytes, dst_stride=a_tile_row_b,
                     ))
 
-            # 2. Load B tile from HBM
-            b_tile_row_b = elem_storage_bytes(nc, b_dt)
-            b_src = hbm_b + k0 * b_row_stride_bytes + elem_storage_bytes(n0, b_dt)
-            prog.emit(insn_dma_load_2d(
-                b_src, plan.b_slots[slot_idx],
-                rows=kc, row_bytes=b_tile_row_b,
-                hbm_stride_bytes=b_row_stride_bytes, sram_stride_bytes=b_tile_row_b,
-                comment=f"{node_name} load B[{k0}:{k0+kc},{n0}:{n0+nc}] -> s{slot_idx}",
-            ))
+            # 2. Load B tile from HBM (supports both [K, N] and transposed [N, K] e.g. tied lm_head!)
+            if trans_b:
+                b_tile_row_b = elem_storage_bytes(kc, b_dt)
+                b_src = hbm_b + n0 * b_row_stride_bytes + elem_storage_bytes(k0, b_dt)
+                prog.emit(insn_dma_load_2d(
+                    b_src, plan.b_slots[slot_idx],
+                    rows=nc, row_bytes=b_tile_row_b,
+                    hbm_stride_bytes=b_row_stride_bytes, sram_stride_bytes=b_tile_row_b,
+                    comment=f"{node_name} load B^T[{n0}:{n0+nc},{k0}:{k0+kc}] -> s{slot_idx}",
+                ))
+            else:
+                b_tile_row_b = elem_storage_bytes(nc, b_dt)
+                b_src = hbm_b + k0 * b_row_stride_bytes + elem_storage_bytes(n0, b_dt)
+                prog.emit(insn_dma_load_2d(
+                    b_src, plan.b_slots[slot_idx],
+                    rows=kc, row_bytes=b_tile_row_b,
+                    hbm_stride_bytes=b_row_stride_bytes, sram_stride_bytes=b_tile_row_b,
+                    comment=f"{node_name} load B[{k0}:{k0+kc},{n0}:{n0+nc}] -> s{slot_idx}",
+                ))
 
             # 3. Load Quantization Scales B if quantized
             if is_quant and scales_tensor is not None:
@@ -662,6 +673,7 @@ class CloudNpuCodegen:
                     group_size=gs,
                     accum=(not is_first_k),
                     out_fp32=True,
+                    transpose_b=trans_b,
                     a_fp16=(prec == NpuPrecMode.W4A16 and a_dt == NpuDtype.FP16),
                     relu=(do_relu and is_last_k and bias_tensor is None),
                     comment=f"{node_name} mat t={idx} [{mc}x{kc}]x[{kc}x{nc}]",
@@ -704,6 +716,7 @@ class CloudNpuCodegen:
                     M=mc, N=nc, K=kc, prec=prec,
                     sram_scale_b=plan.scale_b_slots[0], sram_scale_a=mat_sa,
                     group_size=gs, accum=(not is_first_k), out_fp32=True,
+                    transpose_b=trans_b,
                     a_fp16=(prec == NpuPrecMode.W4A16 and a_dt == NpuDtype.FP16),
                     relu=(do_relu and is_last_k and bias_tensor is None),
                 ))
