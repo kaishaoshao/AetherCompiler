@@ -45,6 +45,7 @@ from compiler.backend.npu_isa import (
     insn_dma_store_2d,
     insn_halt,
     insn_mat_gemm,
+    insn_mat_moe_swiglu,
     insn_set_hbm_base,
     insn_sync_set,
     insn_sync_wait,
@@ -52,11 +53,14 @@ from compiler.backend.npu_isa import (
     insn_vec_cast,
     insn_vec_dyn_quant,
     insn_vec_embedding,
+    insn_vec_gelu,
+    insn_vec_layernorm,
     insn_vec_mul,
     insn_vec_paged_attn,
     insn_vec_paged_kv_append,
     insn_vec_rmsnorm,
     insn_vec_rope,
+    insn_vec_scale,
     insn_vec_silu_mul,
     insn_vec_softmax,
 )
@@ -743,9 +747,91 @@ class MultiCoreNpuCodegen:
                     p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
                     p.emit(insn_set_hbm_base(2, int(kc_t.allocated_offset)))
                     p.emit(insn_set_hbm_base(3, int(vc_t.allocated_offset)))
-                    p.emit(insn_vec_paged_attn(2, 3, sq, so, sbt, sctx, M=Sq, num_heads=H, num_kv_heads=G, head_dim=hd, block_size=bs, dtype=dt, causal=bool(node.attrs.get("causal", True)), comment=node.name))
+                    p.emit(insn_vec_paged_attn(
+                        2, 3, sq, so, sbt, sctx, M=Sq, num_heads=H, num_kv_heads=G, head_dim=hd, block_size=bs,
+                        dtype=dt, causal=bool(node.attrs.get("causal", True)),
+                        scale=float(node.attrs.get("scale", 0.0) or 0.0), comment=node.name,
+                    ))
                     p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
                     self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
+                elif op == "layernorm":
+                    x_t, g_t = node.inputs[0], node.inputs[1]
+                    b_t = node.inputs[2] if len(node.inputs) >= 3 else None
+                    out_t = node.outputs[0]
+                    M, D = int(x_t.shape[0]), int(x_t.shape[1])
+                    dt = _tensor_npu_dtype(x_t)
+                    sx = a.alloc_workspace(_tensor_byte_size(x_t))
+                    sg = a.alloc_workspace(_tensor_byte_size(g_t))
+                    sb = a.alloc_workspace(_tensor_byte_size(b_t)) if b_t is not None else SRAM_ADDR_NONE
+                    so = a.alloc_workspace(_tensor_byte_size(out_t))
+                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset), sx, _tensor_byte_size(x_t))
+                    self._base_cg._emit_dma_1d(p, True, int(g_t.allocated_offset), sg, _tensor_byte_size(g_t))
+                    if b_t is not None:
+                        self._base_cg._emit_dma_1d(p, True, int(b_t.allocated_offset), sb, _tensor_byte_size(b_t))
+                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
+                    p.emit(insn_vec_layernorm(sx, sg, sb, so, M=M, D=D, eps=float(node.attrs.get("eps", 1e-5)), dtype=dt, comment=node.name))
+                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
+                elif op in ("gelu", "fused_gelu_mul"):
+                    x_t = node.inputs[0]
+                    u_t = node.inputs[1] if (op == "fused_gelu_mul" and len(node.inputs) >= 2) else None
+                    out_t = node.outputs[0]
+                    dt = _tensor_npu_dtype(x_t)
+                    sx = a.alloc_workspace(_tensor_byte_size(x_t))
+                    su = a.alloc_workspace(_tensor_byte_size(u_t)) if u_t is not None else SRAM_ADDR_NONE
+                    so = a.alloc_workspace(_tensor_byte_size(out_t))
+                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset), sx, _tensor_byte_size(x_t))
+                    if u_t is not None:
+                        self._base_cg._emit_dma_1d(p, True, int(u_t.allocated_offset), su, _tensor_byte_size(u_t))
+                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
+                    p.emit(insn_vec_gelu(sx, so, count=int(out_t.num_elements), sram_up=su, dtype=dt, comment=node.name))
+                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
+                elif op in ("scale", "scaled_add"):
+                    res_t, x_t = (node.inputs[0], node.inputs[1]) if op == "scaled_add" else (None, node.inputs[0])
+                    out_t = node.outputs[0]
+                    dt = _tensor_npu_dtype(x_t)
+                    sx = a.alloc_workspace(_tensor_byte_size(x_t))
+                    sr = a.alloc_workspace(_tensor_byte_size(res_t)) if res_t is not None else SRAM_ADDR_NONE
+                    so = a.alloc_workspace(_tensor_byte_size(out_t))
+                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset), sx, _tensor_byte_size(x_t))
+                    if res_t is not None:
+                        self._base_cg._emit_dma_1d(p, True, int(res_t.allocated_offset), sr, _tensor_byte_size(res_t))
+                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
+                    p.emit(insn_vec_scale(sx, so, count=int(out_t.num_elements), alpha=float(node.attrs.get("alpha", 1.0)), sram_residual=sr, dtype=dt, comment=node.name))
+                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
+                elif op == "moe_swiglu":
+                    # Token-row-parallel across cores in Prefill (M>=2), Core 0 in Decode (M==1)
+                    x_t, r_w, in_w, out_w = node.inputs[0], node.inputs[1], node.inputs[2], node.inputs[3]
+                    in_sc = node.inputs[4] if len(node.inputs) >= 6 else None
+                    out_sc = node.inputs[5] if len(node.inputs) >= 6 else None
+                    out_t = node.outputs[0]
+                    M, H = int(x_t.shape[0]), int(x_t.shape[1])
+                    E, I, top_k = int(node.attrs["num_experts"]), int(node.attrs["intermediate_size"]), int(node.attrs["top_k"])
+                    dt = _tensor_npu_dtype(x_t)
+                    q_dt = str(node.attrs.get("quant_dtype", "")).lower()
+                    w_prec_code = 2 if q_dt == "int4" else (1 if q_dt == "int8" else 0)
+                    gs = int(node.attrs.get("group_size", 0)) if w_prec_code > 0 else 0
+                    row_b = elem_storage_bytes(H, dt)
+                    for c, (rs, re) in enumerate(partition_range_aligned(M, self.num_cores, align=1)):
+                        mc = re - rs
+                        if mc <= 0:
+                            continue
+                        pc, ac = progs[c], arenas[c]
+                        sx = ac.alloc_workspace(mc * row_b)
+                        so = ac.alloc_workspace(mc * row_b)
+                        self._base_cg._emit_dma_1d(pc, True, int(x_t.allocated_offset) + rs * row_b, sx, mc * row_b)
+                        pc.emit(insn_sync_set(NpuEngine.DMA, 0)); pc.emit(insn_sync_wait(NpuEngine.MATRIX, 0))
+                        pc.emit(insn_set_hbm_base(4, int(r_w.allocated_offset)))
+                        pc.emit(insn_set_hbm_base(5, int(in_w.allocated_offset)))
+                        pc.emit(insn_set_hbm_base(6, int(out_w.allocated_offset)))
+                        if in_sc is not None and out_sc is not None:
+                            pc.emit(insn_set_hbm_base(7, int(in_sc.allocated_offset)))
+                            pc.emit(insn_set_hbm_base(8, int(out_sc.allocated_offset)))
+                        pc.emit(insn_mat_moe_swiglu(sx, so, M=mc, H=H, I=I, num_experts=E, top_k=top_k, act_dtype=dt, w_prec_code=w_prec_code, group_size=gs, comment=node.name))
+                        pc.emit(insn_sync_set(NpuEngine.MATRIX, 1)); pc.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                        self._base_cg._emit_dma_1d(pc, False, int(out_t.allocated_offset) + rs * row_b, so, mc * row_b)
                 elif op == "cast":
                     x_t, out_t = node.inputs[0], node.outputs[0]
                     sx = a.alloc_workspace(_tensor_byte_size(x_t))

@@ -46,6 +46,7 @@ from compiler.backend.npu_isa import (
     insn_dma_store_2d,
     insn_halt,
     insn_mat_gemm,
+    insn_mat_moe_swiglu,
     insn_set_hbm_base,
     insn_sync_set,
     insn_sync_wait,
@@ -53,11 +54,14 @@ from compiler.backend.npu_isa import (
     insn_vec_cast,
     insn_vec_dyn_quant,
     insn_vec_embedding,
+    insn_vec_gelu,
+    insn_vec_layernorm,
     insn_vec_mul,
     insn_vec_paged_attn,
     insn_vec_paged_kv_append,
     insn_vec_rmsnorm,
     insn_vec_rope,
+    insn_vec_scale,
     insn_vec_silu_mul,
     insn_vec_softmax,
 )
@@ -1065,9 +1069,78 @@ class CloudNpuCodegen:
                 prog.emit(insn_vec_paged_attn(
                     2, 3, q_sram, out_sram, bt_sram, ctx_sram,
                     M=Sq, num_heads=H, num_kv_heads=G, head_dim=hd, block_size=bs,
-                    dtype=dt, causal=causal, comment=node.name,
+                    dtype=dt, causal=causal, scale=float(node.attrs.get("scale", 0.0) or 0.0),
+                    comment=node.name,
                 ))
                 self._commit_output_to_hbm_if_needed(prog, out_t, out_sram, out_res, NpuEngine.VECTOR, event_id=3)
+
+            elif op == "layernorm":
+                x_t, g_t = node.inputs[0], node.inputs[1]
+                b_t = node.inputs[2] if len(node.inputs) >= 3 else None
+                out_t = node.outputs[0]
+                M, D = int(x_t.shape[0]), int(x_t.shape[1])
+                eps = float(node.attrs.get("eps", 1e-5))
+                dt = _tensor_npu_dtype(x_t)
+                x_sram, _ = self._stage_tensor_to_sram(prog, x_t, arena, NpuEngine.VECTOR, event_id=0)
+                g_sram, _ = self._stage_tensor_to_sram(prog, g_t, arena, NpuEngine.VECTOR, event_id=1)
+                b_sram = self._stage_tensor_to_sram(prog, b_t, arena, NpuEngine.VECTOR, event_id=2)[0] if b_t is not None else SRAM_ADDR_NONE
+                out_sram, out_res = self._alloc_output_sram(out_t, arena, _can_stay_resident(out_t))
+                prog.emit(insn_vec_layernorm(x_sram, g_sram, b_sram, out_sram, M=M, D=D, eps=eps, dtype=dt, comment=node.name))
+                self._commit_output_to_hbm_if_needed(prog, out_t, out_sram, out_res, NpuEngine.VECTOR, event_id=3)
+
+            elif op in ("gelu", "fused_gelu_mul"):
+                x_t = node.inputs[0]
+                u_t = node.inputs[1] if (op == "fused_gelu_mul" and len(node.inputs) >= 2) else None
+                out_t = node.outputs[0]
+                dt = _tensor_npu_dtype(x_t)
+                x_sram, _ = self._stage_tensor_to_sram(prog, x_t, arena, NpuEngine.VECTOR, event_id=0)
+                u_sram = self._stage_tensor_to_sram(prog, u_t, arena, NpuEngine.VECTOR, event_id=1)[0] if u_t is not None else SRAM_ADDR_NONE
+                out_sram, out_res = self._alloc_output_sram(out_t, arena, _can_stay_resident(out_t))
+                prog.emit(insn_vec_gelu(x_sram, out_sram, count=int(out_t.num_elements), sram_up=u_sram, dtype=dt, comment=node.name))
+                self._commit_output_to_hbm_if_needed(prog, out_t, out_sram, out_res, NpuEngine.VECTOR, event_id=2)
+
+            elif op in ("scale", "scaled_add"):
+                # `scale`: inputs=[x], attrs={"alpha": a}; `scaled_add`: inputs=[res, branch], attrs={"alpha": a}
+                if op == "scaled_add":
+                    res_t, x_t = node.inputs[0], node.inputs[1]
+                else:
+                    res_t, x_t = None, node.inputs[0]
+                out_t = node.outputs[0]
+                alpha = float(node.attrs.get("alpha", 1.0))
+                dt = _tensor_npu_dtype(x_t)
+                x_sram, _ = self._stage_tensor_to_sram(prog, x_t, arena, NpuEngine.VECTOR, event_id=0)
+                res_sram = self._stage_tensor_to_sram(prog, res_t, arena, NpuEngine.VECTOR, event_id=1)[0] if res_t is not None else SRAM_ADDR_NONE
+                out_sram, out_res = self._alloc_output_sram(out_t, arena, _can_stay_resident(out_t))
+                prog.emit(insn_vec_scale(x_sram, out_sram, count=int(out_t.num_elements), alpha=alpha, sram_residual=res_sram, dtype=dt, comment=node.name))
+                self._commit_output_to_hbm_if_needed(prog, out_t, out_sram, out_res, NpuEngine.VECTOR, event_id=2)
+
+            elif op == "moe_swiglu":
+                # inputs: [x, router_w, input_w, output_w] (+ optional [input_scales, output_scales])
+                x_t, r_w, in_w, out_w = node.inputs[0], node.inputs[1], node.inputs[2], node.inputs[3]
+                in_sc = node.inputs[4] if len(node.inputs) >= 6 else None
+                out_sc = node.inputs[5] if len(node.inputs) >= 6 else None
+                out_t = node.outputs[0]
+                M, H = int(x_t.shape[0]), int(x_t.shape[1])
+                E = int(node.attrs["num_experts"])
+                I = int(node.attrs["intermediate_size"])
+                top_k = int(node.attrs["top_k"])
+                dt = _tensor_npu_dtype(x_t)
+                q_dt = str(node.attrs.get("quant_dtype", "")).lower()
+                w_prec_code = 2 if q_dt == "int4" else (1 if q_dt == "int8" else 0)
+                gs = int(node.attrs.get("group_size", 0)) if w_prec_code > 0 else 0
+                x_sram, _ = self._stage_tensor_to_sram(prog, x_t, arena, NpuEngine.MATRIX, event_id=0)
+                out_sram, out_res = self._alloc_output_sram(out_t, arena, _can_stay_resident(out_t))
+                prog.emit(insn_set_hbm_base(4, int(r_w.allocated_offset), comment=f"moe_r {r_w.name}"))
+                prog.emit(insn_set_hbm_base(5, int(in_w.allocated_offset), comment=f"moe_in {in_w.name}"))
+                prog.emit(insn_set_hbm_base(6, int(out_w.allocated_offset), comment=f"moe_out {out_w.name}"))
+                if in_sc is not None and out_sc is not None:
+                    prog.emit(insn_set_hbm_base(7, int(in_sc.allocated_offset)))
+                    prog.emit(insn_set_hbm_base(8, int(out_sc.allocated_offset)))
+                prog.emit(insn_mat_moe_swiglu(
+                    x_sram, out_sram, M=M, H=H, I=I, num_experts=E, top_k=top_k,
+                    act_dtype=dt, w_prec_code=w_prec_code, group_size=gs, comment=node.name,
+                ))
+                self._commit_output_to_hbm_if_needed(prog, out_t, out_sram, out_res, NpuEngine.MATRIX, event_id=1)
 
             elif op == "fused_silu_mul":
                 g_t, u_t = node.inputs[0], node.inputs[1]

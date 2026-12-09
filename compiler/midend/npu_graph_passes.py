@@ -152,6 +152,31 @@ class NpuQuantizationLoweringPass:
                 t.allocated_offset = ent.hbm_offset
 
         for node in graph.nodes:
+            if node.op_type == "moe_swiglu":
+                in_w, out_w = node.inputs[2], node.inputs[3]
+                in_ent = entries.get(in_w.name)
+                out_ent = entries.get(out_w.name)
+                if (
+                    in_ent is not None and out_ent is not None
+                    and in_ent.scale_hbm_offset is not None and in_ent.scale_bytes > 0
+                    and out_ent.scale_hbm_offset is not None and out_ent.scale_bytes > 0
+                ):
+                    def _get_sc(wn: str, ent: PackedWeightEntry) -> Tensor:
+                        sn = f"{wn}_scales"
+                        st = scale_tensors_cache.get(sn)
+                        if st is None:
+                            st = Tensor(sn, (ent.scale_bytes // 4,), dtype="float32", attrs={"is_weight": True})
+                            st.allocated_offset = ent.scale_hbm_offset
+                            graph.add_input(st)
+                            scale_tensors_cache[sn] = st
+                        return st
+
+                    node.inputs = [node.inputs[0], node.inputs[1], in_w, out_w, _get_sc(in_w.name, in_ent), _get_sc(out_w.name, out_ent)]
+                    node.attrs["quant_dtype"] = in_ent.dtype
+                    node.attrs["group_size"] = in_ent.group_size
+                    self.quantized_count += 2
+                continue
+
             if node.op_type not in ("matmul", "fused_matmul_add"):
                 continue
             w_t = node.inputs[1]

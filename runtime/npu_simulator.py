@@ -105,6 +105,7 @@ _NPU_SIM_C_SOURCE_TEMPLATE = r"""
 #define OP_DMA_P2P_SEND     0x14u
 #define OP_DMA_P2P_RECV     0x15u
 #define OP_MAT_GEMM         0x20u
+#define OP_MAT_MOE_SWIGLU   0x21u
 #define OP_VEC_RMSNORM      0x30u
 #define OP_VEC_ROPE         0x31u
 #define OP_VEC_SOFTMAX      0x32u
@@ -116,6 +117,9 @@ _NPU_SIM_C_SOURCE_TEMPLATE = r"""
 #define OP_VEC_EMBEDDING    0x38u
 #define OP_VEC_PAGED_KV_APP 0x39u
 #define OP_VEC_PAGED_ATTN   0x3Au
+#define OP_VEC_LAYERNORM    0x3Bu
+#define OP_VEC_GELU         0x3Cu
+#define OP_VEC_SCALE        0x3Du
 
 // Dtypes
 #define DT_FP32     0u
@@ -1015,7 +1019,8 @@ int32_t npu_sim_step_core(
 
             uint32_t gqa_ratio = (KV > 0) ? (H / KV) : 1u;
             if (gqa_ratio == 0) gqa_ratio = 1u;
-            float inv_sqrt_d = 1.0f / sqrtf((float)Hd);
+            uint16_t sc_bf16 = (uint16_t)((w[7] >> 16) & 0xFFFFu);
+            float inv_sqrt_d = (sc_bf16 != 0u) ? npu_bf16_to_f32(sc_bf16) : (1.0f / sqrtf((float)Hd));
             uint64_t kv_row_bytes = npu_elem_bytes(kv_dim, mode);
 
             float* scores = (float*)malloc((size_t)ctx_len * sizeof(float));
@@ -1077,6 +1082,264 @@ int32_t npu_sim_step_core(
             stats->hbm_read_bytes += kv_read_bytes;
             stats->total_vec_ops += attn_macs;
             record_trace(trace_buf, trace_cap, stats, pc, op, ENG_VEC, st, st + cyc, kv_read_bytes, 0);
+            continue;
+        }
+
+        if (op == OP_VEC_LAYERNORM) {
+            uint32_t sx = w[1], sg = w[2], sb = w[3], sout = w[4];
+            uint32_t M = w[5] & 0xFFFFu;
+            uint32_t D = (w[5] >> 16) & 0xFFFFu;
+            float eps; memcpy(&eps, &w[6], sizeof(float));
+            int has_beta = (sb != SRAM_ADDR_NONE);
+            CHECK_SRAM(sx, npu_elem_bytes((uint64_t)M * D, mode));
+            CHECK_SRAM(sg, npu_elem_bytes(D, mode));
+            if (has_beta) CHECK_SRAM(sb, npu_elem_bytes(D, mode));
+            CHECK_SRAM(sout, npu_elem_bytes((uint64_t)M * D, mode));
+            for (uint32_t m = 0; m < M; ++m) {
+                uint64_t base = (uint64_t)m * D;
+                double sum = 0.0;
+                for (uint32_t d = 0; d < D; ++d) sum += (double)npu_load_elem(sram + sx, base + d, mode);
+                double mean = sum / (double)D;
+                double vsum = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    double diff = (double)npu_load_elem(sram + sx, base + d, mode) - mean;
+                    vsum += diff * diff;
+                }
+                double inv = 1.0 / sqrt(vsum / (double)D + (double)eps);
+                for (uint32_t d = 0; d < D; ++d) {
+                    double xv = (double)npu_load_elem(sram + sx, base + d, mode);
+                    double gv = (double)npu_load_elem(sram + sg, d, mode);
+                    double bv = has_beta ? (double)npu_load_elem(sram + sb, d, mode) : 0.0;
+                    npu_store_elem(sram + sout, base + d, (float)((xv - mean) * inv * gv + bv), mode);
+                }
+            }
+            uint64_t ops_n = 5u * (uint64_t)M * D;
+            uint64_t cyc = cfg->vector_startup_cycles + ceil_div_u64(ops_n, v_lanes);
+            uint64_t st_c = eng_clock[ENG_VEC];
+            eng_clock[ENG_VEC] = st_c + cyc;
+            stats->vector_busy_cycles += cyc;
+            stats->total_vec_ops += ops_n;
+            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_VEC, st_c, st_c + cyc, 0, 0);
+            continue;
+        }
+
+        if (op == OP_VEC_GELU) {
+            uint32_t sx = w[1], sup = w[2], sout = w[3], cnt = w[4];
+            int has_up = (sup != SRAM_ADDR_NONE);
+            CHECK_SRAM(sx, npu_elem_bytes(cnt, mode));
+            if (has_up) CHECK_SRAM(sup, npu_elem_bytes(cnt, mode));
+            CHECK_SRAM(sout, npu_elem_bytes(cnt, mode));
+            const float inv_sqrt2 = 0.7071067811865475f;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                float x = npu_load_elem(sram + sx, i, mode);
+                float g = 0.5f * x * (1.0f + erff(x * inv_sqrt2));
+                if (has_up) g *= npu_load_elem(sram + sup, i, mode);
+                npu_store_elem(sram + sout, i, g, mode);
+            }
+            uint64_t ops_n = (has_up ? 4u : 3u) * (uint64_t)cnt;
+            uint64_t cyc = cfg->vector_startup_cycles + ceil_div_u64(ops_n, v_lanes);
+            uint64_t st_c = eng_clock[ENG_VEC];
+            eng_clock[ENG_VEC] = st_c + cyc;
+            stats->vector_busy_cycles += cyc;
+            stats->total_vec_ops += ops_n;
+            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_VEC, st_c, st_c + cyc, 0, 0);
+            continue;
+        }
+
+        if (op == OP_VEC_SCALE) {
+            uint32_t sx = w[1], sres = w[2], sout = w[3], cnt = w[4];
+            float alpha; memcpy(&alpha, &w[5], sizeof(float));
+            int has_res = (sres != SRAM_ADDR_NONE);
+            CHECK_SRAM(sx, npu_elem_bytes(cnt, mode));
+            if (has_res) CHECK_SRAM(sres, npu_elem_bytes(cnt, mode));
+            CHECK_SRAM(sout, npu_elem_bytes(cnt, mode));
+            for (uint32_t i = 0; i < cnt; ++i) {
+                float x = npu_load_elem(sram + sx, i, mode) * alpha;
+                if (has_res) x += npu_load_elem(sram + sres, i, mode);
+                npu_store_elem(sram + sout, i, x, mode);
+            }
+            uint64_t ops_n = (has_res ? 2u : 1u) * (uint64_t)cnt;
+            uint64_t cyc = cfg->vector_startup_cycles + ceil_div_u64(ops_n, v_lanes);
+            uint64_t st_c = eng_clock[ENG_VEC];
+            eng_clock[ENG_VEC] = st_c + cyc;
+            stats->vector_busy_cycles += cyc;
+            stats->total_vec_ops += ops_n;
+            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_VEC, st_c, st_c + cyc, 0, 0);
+            continue;
+        }
+
+        if (op == OP_MAT_MOE_SWIGLU) {
+            uint32_t sx = w[1], sout = w[2];
+            uint32_t M = w[3] & 0xFFFFu;
+            uint32_t H = (w[3] >> 16) & 0xFFFFu;
+            uint32_t I = w[4] & 0xFFFFu;
+            uint32_t E = (w[4] >> 16) & 0xFFFFu;
+            uint32_t top_k = aux;
+            if (top_k > E) top_k = E;
+            uint32_t w_prec = fl & 0x0Fu;
+            uint32_t gs_log2 = (fl >> 4) & 0x0Fu;
+            uint32_t gs = (gs_log2 > 0u) ? (1u << gs_log2) : 0u;
+            uint32_t w_dt = (w_prec == 1u) ? DT_INT8 : ((w_prec == 2u) ? DT_INT4 : mode);
+            double rate_mult = (w_prec == 1u || w_prec == 2u) ? 2.0 : ((mode == DT_FP32) ? 0.5 : 1.0);
+
+            uint64_t r_hbm = hbm_regs[4];
+            uint64_t in_hbm = hbm_regs[5];
+            uint64_t out_hbm = hbm_regs[6];
+            uint64_t in_sc_hbm = hbm_regs[7];
+            uint64_t out_sc_hbm = hbm_regs[8];
+
+            CHECK_SRAM(sx, npu_elem_bytes((uint64_t)M * H, mode));
+            CHECK_SRAM(sout, npu_elem_bytes((uint64_t)M * H, mode));
+            uint64_t router_bytes = npu_elem_bytes((uint64_t)E * H, mode);
+            uint64_t exp_in_elems = (uint64_t)(2u * I) * H;
+            uint64_t exp_out_elems = (uint64_t)H * I;
+            uint64_t exp_in_bytes = npu_elem_bytes(exp_in_elems, w_dt);
+            uint64_t exp_out_bytes = npu_elem_bytes(exp_out_elems, w_dt);
+            CHECK_HBM(r_hbm, router_bytes);
+            CHECK_HBM(in_hbm, (uint64_t)E * exp_in_bytes);
+            CHECK_HBM(out_hbm, (uint64_t)E * exp_out_bytes);
+
+            uint64_t exp_in_sc_n = (w_prec > 0u && gs > 0u) ? (exp_in_elems / gs) : 0u;
+            uint64_t exp_out_sc_n = (w_prec > 0u && gs > 0u) ? (exp_out_elems / gs) : 0u;
+            if (exp_in_sc_n > 0u) CHECK_HBM(in_sc_hbm, (uint64_t)E * exp_in_sc_n * 4u);
+            if (exp_out_sc_n > 0u) CHECK_HBM(out_sc_hbm, (uint64_t)E * exp_out_sc_n * 4u);
+
+            uint8_t* exp_used = (uint8_t*)calloc((size_t)E, 1u);
+            const uint8_t* router_ptr = hbm + r_hbm;
+            const uint8_t* in_ptr = hbm + in_hbm;
+            const uint8_t* out_ptr = hbm + out_hbm;
+            const float* in_sc_ptr = (exp_in_sc_n > 0u) ? (const float*)(hbm + in_sc_hbm) : NULL;
+            const float* out_sc_ptr = (exp_out_sc_n > 0u) ? (const float*)(hbm + out_sc_hbm) : NULL;
+
+            for (uint32_t m = 0; m < M; ++m) {
+                float* x_row = (float*)malloc((size_t)H * sizeof(float));
+                for (uint32_t h = 0; h < H; ++h) x_row[h] = npu_load_elem(sram + sx, (uint64_t)m * H + h, mode);
+
+                // 1. Router GEMM: logits[E] = x_row[H] @ router_w[E, H]^T
+                float* r_logits = (float*)malloc((size_t)E * sizeof(float));
+                for (uint32_t e = 0; e < E; ++e) {
+                    float acc = 0.0f;
+                    uint64_t eb = (uint64_t)e * H;
+                    for (uint32_t h = 0; h < H; ++h) acc += x_row[h] * npu_load_elem(router_ptr, eb + h, mode);
+                    r_logits[e] = acc;
+                }
+
+                // 2. Top-K selection + Softmax over Top-K (Granite / Mixtral exact gating!)
+                uint32_t* tk_idx = (uint32_t*)malloc((size_t)top_k * sizeof(uint32_t));
+                float* tk_val = (float*)malloc((size_t)top_k * sizeof(float));
+                uint8_t* picked = (uint8_t*)calloc((size_t)E, 1u);
+                float max_lg = -1e30f;
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    uint32_t best_e = 0u;
+                    float best_v = -1e30f;
+                    for (uint32_t e = 0; e < E; ++e) {
+                        if (!picked[e] && r_logits[e] > best_v) { best_v = r_logits[e]; best_e = e; }
+                    }
+                    picked[best_e] = 1u;
+                    tk_idx[k] = best_e;
+                    tk_val[k] = best_v;
+                    exp_used[best_e] = 1u;
+                    if (best_v > max_lg) max_lg = best_v;
+                }
+                double sm_sum = 0.0;
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    tk_val[k] = expf(tk_val[k] - max_lg);
+                    sm_sum += (double)tk_val[k];
+                }
+                float inv_sm = (sm_sum > 0.0) ? (float)(1.0 / sm_sum) : 0.0f;
+                for (uint32_t k = 0; k < top_k; ++k) tk_val[k] *= inv_sm;
+
+                // 3. Active Top-K Experts SwiGLU FFN (parallelized across active experts via OpenMP!)
+                float* exp_outs = (float*)calloc((size_t)top_k * H, sizeof(float));
+                #pragma omp parallel for schedule(static) if(top_k >= 2)
+                for (int ki = 0; ki < (int)top_k; ++ki) {
+                    uint32_t e = tk_idx[ki];
+                    const uint8_t* w_in_e = in_ptr + (uint64_t)e * exp_in_bytes;
+                    const uint8_t* w_out_e = out_ptr + (uint64_t)e * exp_out_bytes;
+                    const float* sc_in_e = in_sc_ptr ? (in_sc_ptr + (uint64_t)e * exp_in_sc_n) : NULL;
+                    const float* sc_out_e = out_sc_ptr ? (out_sc_ptr + (uint64_t)e * exp_out_sc_n) : NULL;
+                    float* gate_up = (float*)malloc((size_t)(2u * I) * sizeof(float));
+                    uint32_t g_in = (gs > 0u) ? (H / gs) : 0u;
+                    for (uint32_t r = 0; r < 2u * I; ++r) {
+                        float acc = 0.0f;
+                        uint64_t rb = (uint64_t)r * H;
+                        if (sc_in_e) {
+                            for (uint32_t g = 0; g < g_in; ++g) {
+                                float sc = sc_in_e[(uint64_t)r * g_in + g];
+                                uint32_t h0 = g * gs;
+                                float psum = 0.0f;
+                                for (uint32_t j = 0; j < gs; ++j) {
+                                    psum += x_row[h0 + j] * npu_load_elem(w_in_e, rb + h0 + j, w_dt);
+                                }
+                                acc += psum * sc;
+                            }
+                        } else {
+                            for (uint32_t h = 0; h < H; ++h) {
+                                acc += x_row[h] * npu_load_elem(w_in_e, rb + h, w_dt);
+                            }
+                        }
+                        gate_up[r] = acc;
+                    }
+                    // SwiGLU: silu(chunk0) * chunk1
+                    for (uint32_t i = 0; i < I; ++i) {
+                        float gv = gate_up[i];
+                        float uv = gate_up[I + i];
+                        gate_up[i] = (gv / (1.0f + expf(-gv))) * uv;
+                    }
+                    // Down projection: [1, I] @ w_out_e[H, I]^T -> [1, H]
+                    float* dst_e = exp_outs + (uint64_t)ki * H;
+                    uint32_t g_out = (gs > 0u) ? (I / gs) : 0u;
+                    for (uint32_t r = 0; r < H; ++r) {
+                        float acc = 0.0f;
+                        uint64_t rb = (uint64_t)r * I;
+                        if (sc_out_e) {
+                            for (uint32_t g = 0; g < g_out; ++g) {
+                                float sc = sc_out_e[(uint64_t)r * g_out + g];
+                                uint32_t i0 = g * gs;
+                                float psum = 0.0f;
+                                for (uint32_t j = 0; j < gs; ++j) {
+                                    psum += gate_up[i0 + j] * npu_load_elem(w_out_e, rb + i0 + j, w_dt);
+                                }
+                                acc += psum * sc;
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < I; ++i) {
+                                acc += gate_up[i] * npu_load_elem(w_out_e, rb + i, w_dt);
+                            }
+                        }
+                        dst_e[r] = acc;
+                    }
+                    free(gate_up);
+                }
+
+                // 4. Deterministic weighted scatter-add into SRAM output [m, H]
+                for (uint32_t h = 0; h < H; ++h) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < top_k; ++k) acc += tk_val[k] * exp_outs[(uint64_t)k * H + h];
+                    npu_store_elem(sram + sout, (uint64_t)m * H + h, acc, mode);
+                }
+
+                free(exp_outs); free(picked); free(tk_val); free(tk_idx); free(r_logits); free(x_row);
+            }
+
+            // Sparse MoE Hardware Cycle & HBM Bandwidth Accounting (ONLY unique active experts moved!)
+            uint64_t e_unique = 0u;
+            for (uint32_t e = 0; e < E; ++e) e_unique += exp_used[e];
+            free(exp_used);
+            uint64_t hbm_moved = router_bytes + e_unique * (exp_in_bytes + exp_out_bytes + (exp_in_sc_n + exp_out_sc_n) * 4u);
+            uint64_t moe_macs = (uint64_t)M * (uint64_t)H * (uint64_t)E
+                              + (uint64_t)M * (uint64_t)top_k * (3u * (uint64_t)H * (uint64_t)I);
+            double eff_macs_cyc = (double)((uint64_t)mac_r * (uint64_t)(cfg->mac_cols > 0 ? cfg->mac_cols : 64u)) * rate_mult;
+            uint64_t mat_cyc = (uint64_t)cfg->matrix_drain_cycles + (uint64_t)ceil((double)moe_macs / eff_macs_cyc);
+            uint64_t mem_cyc = (uint64_t)cfg->dma_startup_cycles + (uint64_t)ceil((double)hbm_moved / dma_bpc);
+            uint64_t cyc = u64_max(mat_cyc, mem_cyc);
+            uint64_t st_c = eng_clock[ENG_MAT];
+            eng_clock[ENG_MAT] = st_c + cyc;
+            stats->matrix_busy_cycles += mat_cyc;
+            stats->dma_busy_cycles += mem_cyc;
+            stats->hbm_read_bytes += hbm_moved;
+            stats->total_macs += moe_macs;
+            record_trace(trace_buf, trace_cap, stats, pc, op, ENG_MAT, st_c, st_c + cyc, hbm_moved, moe_macs);
             continue;
         }
 

@@ -60,6 +60,7 @@ class NpuOpcode(IntEnum):
 
     # Matrix Systolic Engine 64x64 (0x20 - 0x2F)
     MAT_GEMM = 0x20          # C[M,N] (+)= A[M,K] @ B[K,N] (or B^T[N,K]) in SRAM
+    MAT_MOE_SWIGLU = 0x21    # Sparse Top-K MoE: Router -> TopK-Softmax -> Active Experts SwiGLU FFN
 
     # Vector LLM Engine 64-lane (0x30 - 0x4F)
     VEC_RMSNORM = 0x30       # RMSNorm (or Fused Add + RMSNorm when FLAG_VEC_RESIDUAL)
@@ -73,6 +74,9 @@ class NpuOpcode(IntEnum):
     VEC_EMBEDDING = 0x38     # Token ID embedding lookup (HBM_REG[reg] -> SRAM)
     VEC_PAGED_KV_APPEND = 0x39  # In-place Paged KV-Cache append (SRAM -> HBM_REG[k/v]) with slot>=0 guard
     VEC_PAGED_ATTN = 0x3A    # Dynamic context_len GQA PagedAttention (SRAM Q + HBM K/V -> SRAM Out)
+    VEC_LAYERNORM = 0x3B     # Mean/variance LayerNorm (gamma + optional beta) for Whisper/ViT/BERT
+    VEC_GELU = 0x3C          # Exact GELU (or fused GeGLU gelu(gate)*up when sram_up != NONE)
+    VEC_SCALE = 0x3D         # Scalar multiply (or fused residual + alpha * x when sram_res != NONE)
 
 
 class NpuDtype(IntEnum):
@@ -729,11 +733,14 @@ def insn_vec_paged_attn(
     block_size: int,
     dtype: NpuDtype = NpuDtype.FP32,
     causal: bool = True,
+    scale: float = 0.0,
     comment: str = "",
 ) -> NpuInstruction:
     assert 0 <= k_hbm_reg < 16 and 0 <= v_hbm_reg < 16
     aux = (k_hbm_reg & 0xF) | ((v_hbm_reg & 0xF) << 4)
     flags = FLAG_VEC_CAUSAL if causal else 0
+    # Optional custom attention scale (e.g. Granite attention_multiplier=0.015625) encoded as BF16 in w7[31:16]
+    sc_bf16 = ((float_to_u32(scale) + 0x7FFF) >> 16) & 0xFFFF if scale > 0.0 else 0
     return NpuInstruction(
         _pack_w0(NpuOpcode.VEC_PAGED_ATTN, flags=flags, mode=int(dtype), aux=aux),
         w1=sram_q & 0xFFFFFFFF,
@@ -742,7 +749,102 @@ def insn_vec_paged_attn(
         w4=sram_ctx_len & 0xFFFFFFFF,
         w5=(M & 0xFFFF) | ((num_heads & 0xFFFF) << 16),
         w6=(num_kv_heads & 0xFFFF) | ((head_dim & 0xFFFF) << 16),
-        w7=block_size & 0xFFFF,
+        w7=(block_size & 0xFFFF) | (sc_bf16 << 16),
+        comment=comment,
+    )
+
+
+def insn_vec_layernorm(
+    sram_x: int,
+    sram_gamma: int,
+    sram_beta: int,
+    sram_out: int,
+    M: int,
+    D: int,
+    eps: float = 1e-5,
+    dtype: NpuDtype = NpuDtype.FP32,
+    comment: str = "",
+) -> NpuInstruction:
+    return NpuInstruction(
+        _pack_w0(NpuOpcode.VEC_LAYERNORM, mode=int(dtype), aux=int(NpuEngine.VECTOR)),
+        w1=sram_x & 0xFFFFFFFF,
+        w2=sram_gamma & 0xFFFFFFFF,
+        w3=sram_beta & 0xFFFFFFFF,
+        w4=sram_out & 0xFFFFFFFF,
+        w5=(M & 0xFFFF) | ((D & 0xFFFF) << 16),
+        w6=float_to_u32(eps),
+        comment=comment,
+    )
+
+
+def insn_vec_gelu(
+    sram_x: int,
+    sram_out: int,
+    count: int,
+    sram_up: int = SRAM_ADDR_NONE,
+    dtype: NpuDtype = NpuDtype.FP32,
+    comment: str = "",
+) -> NpuInstruction:
+    return NpuInstruction(
+        _pack_w0(NpuOpcode.VEC_GELU, mode=int(dtype), aux=int(NpuEngine.VECTOR)),
+        w1=sram_x & 0xFFFFFFFF,
+        w2=sram_up & 0xFFFFFFFF,
+        w3=sram_out & 0xFFFFFFFF,
+        w4=count & 0xFFFFFFFF,
+        comment=comment,
+    )
+
+
+def insn_vec_scale(
+    sram_x: int,
+    sram_out: int,
+    count: int,
+    alpha: float,
+    sram_residual: int = SRAM_ADDR_NONE,
+    dtype: NpuDtype = NpuDtype.FP32,
+    comment: str = "",
+) -> NpuInstruction:
+    return NpuInstruction(
+        _pack_w0(NpuOpcode.VEC_SCALE, mode=int(dtype), aux=int(NpuEngine.VECTOR)),
+        w1=sram_x & 0xFFFFFFFF,
+        w2=sram_residual & 0xFFFFFFFF,
+        w3=sram_out & 0xFFFFFFFF,
+        w4=count & 0xFFFFFFFF,
+        w5=float_to_u32(alpha),
+        comment=comment,
+    )
+
+
+def insn_mat_moe_swiglu(
+    sram_x: int,
+    sram_out: int,
+    M: int,
+    H: int,
+    I: int,
+    num_experts: int,
+    top_k: int,
+    act_dtype: NpuDtype = NpuDtype.BF16,
+    w_prec_code: int = 0,  # 0 = act_dtype, 1 = INT8, 2 = INT4
+    group_size: int = 0,
+    comment: str = "",
+) -> NpuInstruction:
+    """
+    Hardware Sparse Top-K MoE SwiGLU FFN instruction.
+    Expects HBM base registers pre-loaded via SET_HBM_BASE:
+      R4 = router_w [E, H] (act_dtype)
+      R5 = input_w  [E, 2*I, H] (w_prec)
+      R6 = output_w [E, H, I]   (w_prec)
+      R7 = input_scales  (FP32, if w_prec > 0)
+      R8 = output_scales (FP32, if w_prec > 0)
+    """
+    gs_log2 = (group_size.bit_length() - 1) if group_size > 0 else 0
+    flags = (w_prec_code & 0x0F) | ((gs_log2 & 0x0F) << 4)
+    return NpuInstruction(
+        _pack_w0(NpuOpcode.MAT_MOE_SWIGLU, flags=flags, mode=int(act_dtype), aux=top_k & 0xFF),
+        w1=sram_x & 0xFFFFFFFF,
+        w2=sram_out & 0xFFFFFFFF,
+        w3=(M & 0xFFFF) | ((H & 0xFFFF) << 16),
+        w4=(I & 0xFFFF) | ((num_experts & 0xFFFF) << 16),
         comment=comment,
     )
 

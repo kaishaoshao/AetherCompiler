@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.29.0] - 2026-12-09
+
+### Added
+- **Aether-NPU ISA V1.1 + real `granite-3.1-1b-a400m-instruct` (Sparse MoE) bring-up** (`compiler/backend/npu_isa.py`, `runtime/npu_simulator.py`, `compiler/backend/npu_codegen.py`, `compiler/backend/npu_multicore_codegen.py`, `compiler/frontend/model_frontend.py`, `compiler/midend/npu_graph_passes.py`, `compiler/backend/npu_weight_packer.py`, `runtime/bpe_tokenizer.py`, `tests/test_cloud_npu_isa_v11_granite_moe.py`):
+  - New opcodes: `VEC_LAYERNORM`, `VEC_GELU` (optionally fused GeGLU), `VEC_SCALE` (optionally fused residual + alpha*x), `MAT_MOE_SWIGLU` (router -> top-K softmax -> active-expert SwiGLU FFN, W8/W4 group-quantized experts, only active experts counted for HBM traffic), plus custom attention scale on `VEC_PAGED_ATTN`.
+  - Frontend: `ModelArchSpec` now reads `num_local_experts`, `num_experts_per_tok`, and the MuP multipliers (`embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling`); 3D expert weights are packed/quantized; quantization lowering handles `moe_swiglu`; Granite chat template supported.
+  - Verified on real Granite-3.1-1B-A400M (W4A8, 4-core): `weights.bin = 862.6 MB`, TTFT `3.86 ms`, Decode `827.3 tok/s`, coherent English answer.
+  - Known gaps: `scaled_add` (MuP residual) is not yet fused with the following RMSNorm; Whisper-tiny (encoder-decoder, conv, cross-attention) is not supported yet.
+
+---
+
 ## [0.28.0] - 2026-12-09
 
 ### Added

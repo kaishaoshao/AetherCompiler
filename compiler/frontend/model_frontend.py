@@ -47,6 +47,14 @@ class ModelArchSpec:
     mlp_act: str = "silu"  # "silu" (SwiGLU: Qwen/Llama/Mistral) or "gelu" (GeGLU: Gemma)
     enable_thinking_template: bool = False
     eos_token_ids: Tuple[int, ...] = ()
+    # Sparse MoE (Granite-3.1-MoE, Mixtral, Qwen2-MoE)
+    num_local_experts: int = 0
+    num_experts_per_tok: int = 0
+    # MuP Scaling Multipliers (Granite-3.1, Gemma-2/3)
+    embedding_multiplier: float = 1.0
+    residual_multiplier: float = 1.0
+    attention_multiplier: float = 0.0  # 0.0 = default 1 / sqrt(head_dim)
+    logits_scaling: float = 1.0
     extra_config: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -119,6 +127,12 @@ class ModelArchSpec:
             mlp_act=mlp_act,
             enable_thinking_template=(mtype == "qwen3"),
             eos_token_ids=eos_ids,
+            num_local_experts=int(config.get("num_local_experts", 0) or 0),
+            num_experts_per_tok=int(config.get("num_experts_per_tok", 0) or 0),
+            embedding_multiplier=float(config.get("embedding_multiplier", 1.0) or 1.0),
+            residual_multiplier=float(config.get("residual_multiplier", 1.0) or 1.0),
+            attention_multiplier=float(config.get("attention_multiplier", 0.0) or 0.0),
+            logits_scaling=float(config.get("logits_scaling", 1.0) or 1.0),
             extra_config=dict(config),
         )
 
@@ -223,10 +237,17 @@ def build_standard_llm_graph(
         graph.add_input(block_table)
         graph.add_input(context_len_t)
 
-    # 2. Token Embedding
+    # 2. Token Embedding (+ optional MuP embedding_multiplier, e.g. Granite 3.1 = 12.0!)
     emb_w = _add_weight("embed_tokens_weight", (spec.vocab_size, spec.hidden_size), default_dt=act_ir)
     h = Tensor("embed_tokens_out", (seq_len, spec.hidden_size), dtype=act_ir)
     graph.add_node(OpNode("embedding", [token_ids, emb_w], [h], name="embed_tokens", attrs={"region": "embedding"}))
+    if spec.embedding_multiplier != 1.0:
+        h_scaled = Tensor("embed_tokens_scaled", (seq_len, spec.hidden_size), dtype=act_ir)
+        graph.add_node(OpNode(
+            "scale", [h], [h_scaled], name="embed_tokens_scale",
+            attrs={"alpha": spec.embedding_multiplier, "region": "embedding"},
+        ))
+        h = h_scaled
 
     kv_outputs: List[Tensor] = []
 
@@ -300,6 +321,7 @@ def build_standard_llm_graph(
         kv_outputs.extend([kc_out, vc_out])
 
         # Attention (Paged GQA for Decode, Flash/SRAM GQA for Prefill)
+        attn_scale = spec.attention_multiplier if spec.attention_multiplier > 0.0 else (1.0 / (spec.head_dim ** 0.5))
         if mode == "decode":
             ctx_out = Tensor(f"{p}_paged_attn_out", (seq_len, spec.q_dim), dtype=act_ir)
             graph.add_node(OpNode(
@@ -313,6 +335,7 @@ def build_standard_llm_graph(
                     "num_heads": spec.num_heads,
                     "num_kv_heads": spec.num_kv_heads,
                     "causal": True,
+                    "scale": spec.attention_multiplier,  # 0.0 -> default 1/sqrt(hd)
                     "region": reg,
                 },
             ))
@@ -327,15 +350,21 @@ def build_standard_llm_graph(
                     "num_heads": spec.num_heads,
                     "num_kv_heads": spec.num_kv_heads,
                     "causal": True,
+                    "scale": attn_scale,
                     "region": reg,
                 },
             ))
 
-        # Output Projection + Unfused Residual Add + Unfused Post-Attention RMSNorm
-        # (Mid-end `FusedAddRMSNormRewritePattern` automatically fuses `add + rmsnorm`!)
+        # Output Projection + Unfused Residual Add (or MuP scaled_add) + Post-Attention RMSNorm
         attn_out = _emit_primitive_linear(ctx_out, f"{p}_attn_out_weight", spec.q_dim, spec.hidden_size, f"{p}_attn_out", reg)
         res1 = Tensor(f"{p}_res1_out", (seq_len, spec.hidden_size), dtype=act_ir)
-        graph.add_node(OpNode("add", [h, attn_out], [res1], name=f"{p}_res1_add", attrs={"region": reg}))
+        if spec.residual_multiplier != 1.0:
+            graph.add_node(OpNode(
+                "scaled_add", [h, attn_out], [res1], name=f"{p}_res1_add",
+                attrs={"alpha": spec.residual_multiplier, "region": reg},
+            ))
+        else:
+            graph.add_node(OpNode("add", [h, attn_out], [res1], name=f"{p}_res1_add", attrs={"region": reg}))
 
         w_post_rms = _add_weight(f"{p}_post_norm_weight", (spec.hidden_size,), default_dt=act_ir)
         norm2 = Tensor(f"{p}_post_norm_out", (seq_len, spec.hidden_size), dtype=act_ir)
@@ -344,28 +373,56 @@ def build_standard_llm_graph(
             name=f"{p}_post_norm", attrs={"eps": spec.rms_norm_eps, "region": reg},
         ))
 
-        # Gated MLP (Unfused `silu/gelu` + `mul` -> Mid-end `SwiGLU/GeGLURewritePattern` fuses automatically!)
-        gate = _emit_primitive_linear(norm2, f"{p}_mlp_gate_weight", spec.hidden_size, spec.intermediate_size, f"{p}_mlp_gate", reg)
-        up = _emit_primitive_linear(norm2, f"{p}_mlp_up_weight", spec.hidden_size, spec.intermediate_size, f"{p}_mlp_up", reg)
-        gate_act = Tensor(f"{p}_mlp_act_out", (seq_len, spec.intermediate_size), dtype=act_ir)
-        graph.add_node(OpNode(spec.mlp_act, [gate], [gate_act], name=f"{p}_mlp_act", attrs={"region": reg}))
-        gated = Tensor(f"{p}_mlp_gated_out", (seq_len, spec.intermediate_size), dtype=act_ir)
-        graph.add_node(OpNode("mul", [gate_act, up], [gated], name=f"{p}_mlp_mul", attrs={"region": reg}))
-        down = _emit_primitive_linear(gated, f"{p}_mlp_down_weight", spec.intermediate_size, spec.hidden_size, f"{p}_mlp_down", reg)
+        # Sparse Top-K MoE FFN (Granite-3.1-MoE) vs Dense Gated MLP (Qwen2/3, Llama-3, Gemma)
+        if spec.num_local_experts > 0:
+            rw = _add_weight(f"{p}_moe_router_weight", (spec.num_local_experts, spec.hidden_size), default_dt=act_ir)
+            in_w = _add_weight(f"{p}_moe_input_weight", (spec.num_local_experts, 2 * spec.intermediate_size, spec.hidden_size))
+            out_w = _add_weight(f"{p}_moe_output_weight", (spec.num_local_experts, spec.hidden_size, spec.intermediate_size))
+            down = Tensor(f"{p}_moe_out", (seq_len, spec.hidden_size), dtype=act_ir)
+            graph.add_node(OpNode(
+                "moe_swiglu", [norm2, rw, in_w, out_w], [down],
+                name=f"{p}_moe_ffn",
+                attrs={
+                    "num_experts": spec.num_local_experts,
+                    "top_k": spec.num_experts_per_tok,
+                    "intermediate_size": spec.intermediate_size,
+                    "region": reg,
+                },
+            ))
+        else:
+            gate = _emit_primitive_linear(norm2, f"{p}_mlp_gate_weight", spec.hidden_size, spec.intermediate_size, f"{p}_mlp_gate", reg)
+            up = _emit_primitive_linear(norm2, f"{p}_mlp_up_weight", spec.hidden_size, spec.intermediate_size, f"{p}_mlp_up", reg)
+            gate_act = Tensor(f"{p}_mlp_act_out", (seq_len, spec.intermediate_size), dtype=act_ir)
+            graph.add_node(OpNode(spec.mlp_act, [gate], [gate_act], name=f"{p}_mlp_act", attrs={"region": reg}))
+            gated = Tensor(f"{p}_mlp_gated_out", (seq_len, spec.intermediate_size), dtype=act_ir)
+            graph.add_node(OpNode("mul", [gate_act, up], [gated], name=f"{p}_mlp_mul", attrs={"region": reg}))
+            down = _emit_primitive_linear(gated, f"{p}_mlp_down_weight", spec.intermediate_size, spec.hidden_size, f"{p}_mlp_down", reg)
 
         res2 = Tensor(f"{p}_res2_out", (seq_len, spec.hidden_size), dtype=act_ir)
-        graph.add_node(OpNode("add", [res1, down], [res2], name=f"{p}_res2_add", attrs={"region": reg}))
+        if spec.residual_multiplier != 1.0:
+            graph.add_node(OpNode(
+                "scaled_add", [res1, down], [res2], name=f"{p}_res2_add",
+                attrs={"alpha": spec.residual_multiplier, "region": reg},
+            ))
+        else:
+            graph.add_node(OpNode("add", [res1, down], [res2], name=f"{p}_res2_add", attrs={"region": reg}))
         h = res2
 
-    # 4. Final RMSNorm & LM Head (unfused! Mid-end fuses last-layer `res2_add + final_norm`!)
+    # 4. Final RMSNorm & LM Head (+ optional MuP logits_scaling, e.g. Granite 3.1 / 6.0)
     w_norm = _add_weight("norm_weight", (spec.hidden_size,), default_dt=act_ir)
     norm_out = Tensor("final_norm_out", (seq_len, spec.hidden_size), dtype=act_ir)
     graph.add_node(OpNode("rmsnorm", [h, w_norm], [norm_out], name="final_norm", attrs={"eps": spec.rms_norm_eps, "region": "final_norm"}))
 
-    # Default lm_head uses transpose_b=True (compatible with tied embed_tokens [vocab, hidden])
     if "lm_head_weight" not in w_tb:
         w_tb = {**w_tb, "lm_head_weight": True}
     logits = _emit_primitive_linear(norm_out, "lm_head_weight", spec.hidden_size, spec.vocab_size, "lm_head", "lm_head")
+    if spec.logits_scaling != 1.0:
+        logits_scaled = Tensor("lm_head_scaled", (seq_len, spec.vocab_size), dtype=act_ir)
+        graph.add_node(OpNode(
+            "scale", [logits], [logits_scaled], name="lm_head_scale",
+            attrs={"alpha": 1.0 / spec.logits_scaling, "region": "lm_head"},
+        ))
+        logits = logits_scaled
     logits.attrs["io_role"] = "logits"
 
     graph.set_outputs([logits] + kv_outputs)

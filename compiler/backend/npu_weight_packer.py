@@ -749,9 +749,27 @@ def pack_llm_weights_to_hbm_bin(
                 _pack_one(f"{p}_attn_k_norm_weight", [f"{hf_p}.self_attn.k_norm.weight", f"{p}_attn_k_norm_weight"], (head_dim,), act_dtype, is_norm=True)
             _pack_one(f"{p}_attn_out_weight", [f"{hf_p}.self_attn.o_proj.weight", f"{p}_attn_out_weight"], (q_dim, hidden_size), lin_w_dtype, transpose_hf=True)
             _pack_one(f"{p}_post_norm_weight", [f"{hf_p}.post_attention_layernorm.weight", f"{p}_post_norm_weight"], (hidden_size,), act_dtype, is_norm=True)
-            _pack_one(f"{p}_mlp_gate_weight", [f"{hf_p}.mlp.gate_proj.weight", f"{p}_mlp_gate_weight"], (hidden_size, intermediate_size), lin_w_dtype, transpose_hf=True)
-            _pack_one(f"{p}_mlp_up_weight", [f"{hf_p}.mlp.up_proj.weight", f"{p}_mlp_up_weight"], (hidden_size, intermediate_size), lin_w_dtype, transpose_hf=True)
-            _pack_one(f"{p}_mlp_down_weight", [f"{hf_p}.mlp.down_proj.weight", f"{p}_mlp_down_weight"], (intermediate_size, hidden_size), lin_w_dtype, transpose_hf=True)
+            if spec.num_local_experts > 0:
+                E = spec.num_local_experts
+                _pack_one(
+                    f"{p}_moe_router_weight",
+                    [f"{hf_p}.block_sparse_moe.router.layer.weight", f"{hf_p}.mlp.gate.weight", f"{p}_moe_router_weight"],
+                    (E, hidden_size), act_dtype, transpose_hf=False,
+                )
+                _pack_one(
+                    f"{p}_moe_input_weight",
+                    [f"{hf_p}.block_sparse_moe.input_linear.weight", f"{p}_moe_input_weight"],
+                    (E, 2 * intermediate_size, hidden_size), lin_w_dtype, transpose_hf=False,
+                )
+                _pack_one(
+                    f"{p}_moe_output_weight",
+                    [f"{hf_p}.block_sparse_moe.output_linear.weight", f"{p}_moe_output_weight"],
+                    (E, hidden_size, intermediate_size), lin_w_dtype, transpose_hf=False,
+                )
+            else:
+                _pack_one(f"{p}_mlp_gate_weight", [f"{hf_p}.mlp.gate_proj.weight", f"{p}_mlp_gate_weight"], (hidden_size, intermediate_size), lin_w_dtype, transpose_hf=True)
+                _pack_one(f"{p}_mlp_up_weight", [f"{hf_p}.mlp.up_proj.weight", f"{p}_mlp_up_weight"], (hidden_size, intermediate_size), lin_w_dtype, transpose_hf=True)
+                _pack_one(f"{p}_mlp_down_weight", [f"{hf_p}.mlp.down_proj.weight", f"{p}_mlp_down_weight"], (intermediate_size, hidden_size), lin_w_dtype, transpose_hf=True)
 
         # 3. Final RMSNorm & LM Head
         _pack_one("norm_weight", ["model.norm.weight", "norm.weight", "norm_weight"], (hidden_size,), act_dtype, is_norm=True)

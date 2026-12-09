@@ -914,7 +914,7 @@ class CloudNpuLLMRuntime:
         elif isinstance(cfg_eos, list):
             for eid in cfg_eos:
                 stop_ids.add(int(eid))
-        for sp_eos in ("<|im_end|>", "<|endoftext|>", "</s>"):
+        for sp_eos in ("<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "</s>"):
             if sp_eos in self.tokenizer.vocab:
                 stop_ids.add(int(self.tokenizer.vocab[sp_eos]))
 

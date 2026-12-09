@@ -266,10 +266,17 @@ class ByteLevelBPETokenizer:
         enable_thinking: Optional[bool] = None,
     ) -> str:
         """
-        Formats a prompt using Qwen2.5 / Qwen3 ChatML template.
-        For Qwen3, passing `enable_thinking=False` appends `<think>\\n\\n</think>\\n\\n`
-        per the official Qwen3 chat_template to skip internal reasoning tokens.
+        Formats a prompt using the tokenizer's native chat template:
+          - Granite 3.1 (`<|start_of_role|>`): `<|start_of_role|>system<|end_of_role|>...<|end_of_text|>`
+          - Qwen2.5 / Qwen3 (`<|im_start|>`): ChatML (+ optional `<think>\\n\\n</think>\\n\\n`)
         """
+        if "<|start_of_role|>" in self.vocab and "<|end_of_role|>" in self.vocab:
+            eos = "<|end_of_text|>" if "<|end_of_text|>" in self.vocab else ""
+            return (
+                f"<|start_of_role|>system<|end_of_role|>{system_message}{eos}\n"
+                f"<|start_of_role|>user<|end_of_role|>{user_message}{eos}\n"
+                f"<|start_of_role|>assistant<|end_of_role|>"
+            )
         prompt = (
             f"<|im_start|>system\n{system_message}<|im_end|>\n"
             f"<|im_start|>user\n{user_message}<|im_end|>\n"
