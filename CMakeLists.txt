@@ -55,3 +55,9 @@ if(AETHER_BUILD_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
   add_subdirectory(bindings)
 endif()
+
+# ==============================================================================
+# 4. 启用 CTest 自动化验证 (aether-contract-test + MLIR FileCheck 套件)
+# ==============================================================================
+enable_testing()
+add_subdirectory(tests)
