@@ -89,9 +89,12 @@ class SwiGLURewritePattern(RewritePattern):
                     continue
                 out_t = Tensor(node.outputs[0].name, tuple(node.outputs[0].shape), node.outputs[0].dtype,
                                attrs=dict(node.outputs[0].attrs))
+                out_t.allocated_offset = getattr(node.outputs[0], "allocated_offset", None)
+                merged_attrs = {**prod.attrs, **node.attrs}
                 rewriter.create_op(
                     "fused_silu_mul", [prod.inputs[0], other], [out_t],
                     name=f"fused_swiglu_{node.name}",
+                    attrs=merged_attrs,
                     placement_spec=node.placement_spec,
                     insert_before=node,
                 )
@@ -154,6 +157,7 @@ class PagedKVAppendRewritePattern(RewritePattern):
             k_new, cos, sin = prod.inputs
             out_t = Tensor(node.outputs[0].name, tuple(node.outputs[0].shape), node.outputs[0].dtype,
                            attrs=dict(node.outputs[0].attrs))
+            out_t.allocated_offset = getattr(node.outputs[0], "allocated_offset", None)
             merged = {**prod.attrs, **node.attrs}
             rewriter.create_op(
                 "fused_rope_paged_kv_append",
@@ -220,6 +224,9 @@ class FusedAddRMSNormRewritePattern(RewritePattern):
     def match_and_rewrite(self, node: OpNode, rewriter: PatternRewriter) -> bool:
         if node.op_type != "rmsnorm" or len(node.inputs) != 2:
             return False
+        # Do not fuse per-head Q/K-Norm (`head_dim` attr set) with full-hidden residual add
+        if node.attrs.get("head_dim"):
+            return False
         add_out, weight = node.inputs
         add_node = add_out.producer
         if add_node is None or add_node.op_type != "add" or len(add_node.inputs) != 2:
@@ -236,8 +243,10 @@ class FusedAddRMSNormRewritePattern(RewritePattern):
                 return False
 
         res_t = Tensor(add_out.name, tuple(add_out.shape), add_out.dtype, attrs=dict(add_out.attrs))
+        res_t.allocated_offset = getattr(add_out, "allocated_offset", None)
         norm_t = Tensor(node.outputs[0].name, tuple(node.outputs[0].shape), node.outputs[0].dtype,
                         attrs=dict(node.outputs[0].attrs))
+        norm_t.allocated_offset = getattr(node.outputs[0], "allocated_offset", None)
         rewriter.create_op(
             "fused_add_rmsnorm",
             [add_node.inputs[0], add_node.inputs[1], weight],
@@ -310,11 +319,14 @@ class MatMulAddRewritePattern(RewritePattern):
             ):
                 out_t = Tensor(node.outputs[0].name, tuple(node.outputs[0].shape), node.outputs[0].dtype,
                                attrs=dict(node.outputs[0].attrs))
+                out_t.allocated_offset = getattr(node.outputs[0], "allocated_offset", None)
+                merged_attrs = {**mm_node.attrs, **node.attrs}
                 rewriter.create_op(
                     "fused_matmul_add",
                     [mm_node.inputs[0], mm_node.inputs[1], bias],
                     [out_t],
                     name=f"fused_{mm_node.name}_{node.name}",
+                    attrs=merged_attrs,
                     placement_spec=node.placement_spec,
                     insert_before=node,
                 )
@@ -417,8 +429,6 @@ class RewriteDriver(CompilerPass):
                         self.applied_pattern_names.append(pat.name)
                         changed = True
                         break
-                if changed:
-                    break
             if not changed:
                 break
 

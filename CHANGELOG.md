@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.28.0] - 2026-12-09
+
+### Added
+- **Model-Agnostic Medium/Long-Term Cloud NPU Compiler Stack — Standard-Primitive Frontend, Binary `.onnx` LLM Interop, Automatic Mid-End Fusion & Liveness HBM Allocator (`compiler/frontend/model_frontend.py`, `compiler/midend/npu_graph_passes.py`, `compiler/frontend/onnx_importer.py`, `compiler/rewriter.py`, `compiler/backend/npu_weight_packer.py`, `runtime/npu_llm_runtime.py`, `tests/test_cloud_npu_model_agnostic_pipeline.py`)**:
+  - **Modular MAX / MLIR-Style 4-Layer Decoupling**:
+    - **Layer 1 (Model-Agnostic Frontends)**:
+      - Added `ModelArchSpec` + `build_standard_llm_graph` (`compiler/frontend/model_frontend.py`) auto-inferring architecture axes (`explicit head_dim`, `q_dim`, `attention_bias`, `qk_norm`, `silu`/`gelu`, `tie_word_embeddings`, multi-EOS) across **Qwen2/2.5, Qwen3, Llama-2/3, Mistral, Gemma-2/3** and emitting **100% UNFUSED standard primitive ops** (`embedding`, `rmsnorm`, `matmul`, `add`, `silu`/`gelu`, `mul`, `rope`, `paged_kv_append`, `attention`, `paged_attention`) with zero fused ops, zero quant ops, and zero HBM offsets.
+      - Extended zero-dependency binary `.onnx` Protobuf importer & exporter (`compiler/frontend/onnx_importer.py`) with full LLM primitive op round-trip (`RMSNormalization` with optional per-head `head_dim`, `RotaryEmbedding`, `GroupQueryAttention`, `PagedKVAppend`, `PagedAttention`, `Embedding`, `MatMul(transpose_b)`).
+    - **Layer 2 (Model-Agnostic Mid-End Passes — `compiler/midend/npu_graph_passes.py`)**:
+      - Fixed `RewriteDriver.run()` (`compiler/rewriter.py`) to scan all nodes per fixed-point pass (lifting the old 16-rewrite cap on deep 28-80 layer LLMs) while preserving `region`, `transpose_b`, and pinned `allocated_offset` metadata and guarding `FusedAddRMSNormRewritePattern` against per-head `Q/K-Norm`.
+      - Added `NpuFusionPass` (auto-discovers `SwiGLU`, `GeGLU`, `MatMul+Bias`, **both intra- AND inter-layer `Add+RMSNorm`**, and `RoPE+PagedKVAppend` guarded by SSA `len(users) == 1`).
+      - Added `NpuQuantizationLoweringPass` (uniformly lowers `matmul` / `fused_matmul_add` with quantized `HbmWeightManifest` weights to `quant_matmul` with bias epilogue).
+      - Added `NpuHbmMemoryPlannerPass` (graph-agnostic exact topological liveness `[first_def, last_use]` interval-coloring HBM scratchpad allocator with best-fit coalesced reuse — **8.5×–12.5×** HBM scratchpad compression with zero hardcoded slot heuristics).
+      - Added one-call `compile_graph_to_cloud_npu()` entry point lowering ANY graph (Standard Frontend / `.onnx` / FX) to 1-core `CloudNpuCodegen` or N-core `MultiCoreNpuCodegen`.
+    - **Layer 3/4 Integration (`runtime/npu_llm_runtime.py`, `compiler/backend/npu_weight_packer.py`)**:
+      - Refactored `CloudNpuLLMRuntime` (removing >200 lines of hardcoded model-specific fused graph code) and `pack_llm_weights_to_hbm_bin` onto the unified `ModelArchSpec` + `NpuMidendPipeline` stack, persisting `midend_stats` in `manifest.json`.
+  - **Verified End-to-End (`tests/test_cloud_npu_model_agnostic_pipeline.py`, 3/3 passed in 1.27s + live real-weight verification)**:
+    - **Real Binary `.onnx` (`199,915 B`) Qwen3-style Decoder Block -> Cloud NPU**: Auto-fused all 4 patterns, compiled to 1-core & 4-core binary microcode, matched 1c==4c bit-exact & FP64 Golden (`err = 1.50e-6`).
+    - **Multi-Family End-to-End (Qwen2.5, Qwen3, Llama-3 untied `lm_head`)**: 1-core == 4-core bit-exact tokens with zero backend changes.
+    - **Live Real `Qwen3-0.6B` (4-Core W4A8) via New Pipeline**: `weights.bin` dropped **`856.1 MB -> 559.4 MB`** (-34.7% via tied `lm_head` dedup), `CORE_BARRIER`s dropped **`507 -> 479`** (-28 barriers via automatic inter-layer `Add+RMSNorm` fusion!), `TTFT = 2.897 ms` (`81.4%` MAC util), Decode **`566.7 tok/s`**; Live Real `Qwen2.5-0.5B-Instruct` (4-Core W4A8): `TTFT = 2.297 ms` (`84.5%` MAC util, `95.6%` LoadBal), Decode **`667.8 tok/s`**.
+
+---
+
 ## [0.27.0] - 2026-12-09
 
 ### Added

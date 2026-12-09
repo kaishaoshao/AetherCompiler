@@ -513,8 +513,14 @@ class ONNXImporter:
 
             if op_t == "MatMul":
                 a, b = tmap[onode.inputs[0]], tmap[onode.inputs[1]]
-                n, out_t = ops.matmul(a, b, name=node_name)
-                out_t.name = _sanitize_ident(onode.outputs[0])
+                trans_b = bool(int(onode.attrs.get("transpose_b", 0)))
+                if trans_b:
+                    out_cols = b.shape[0]
+                    out_t = Tensor(_sanitize_ident(onode.outputs[0]), (a.shape[0], out_cols), dtype=a.dtype)
+                    n = OpNode("matmul", [a, b], [out_t], name=node_name, attrs={"transpose_b": True})
+                else:
+                    n, out_t = ops.matmul(a, b, name=node_name)
+                    out_t.name = _sanitize_ident(onode.outputs[0])
                 graph.add_node(n)
                 tmap[onode.outputs[0]] = out_t
 
@@ -604,7 +610,67 @@ class ONNXImporter:
 
             elif op_t in ("RMSNormalization", "SimplifiedLayerNormalization"):
                 eps = float(onode.attrs.get("epsilon", 1e-5))
-                n, out_t = ops.rmsnorm(tmap[onode.inputs[0]], tmap[onode.inputs[1]], eps=eps, name=node_name)
+                x_t, w_t = tmap[onode.inputs[0]], tmap[onode.inputs[1]]
+                if "head_dim" in onode.attrs:
+                    hd = int(onode.attrs["head_dim"])
+                    out_t = Tensor(_sanitize_ident(onode.outputs[0]), tuple(x_t.shape), dtype=x_t.dtype)
+                    n = OpNode("rmsnorm", [x_t, w_t], [out_t], name=node_name, attrs={"eps": eps, "head_dim": hd})
+                else:
+                    n, out_t = ops.rmsnorm(x_t, w_t, eps=eps, name=node_name)
+                    out_t.name = _sanitize_ident(onode.outputs[0])
+                graph.add_node(n)
+                tmap[onode.outputs[0]] = out_t
+
+            elif op_t in ("RotaryEmbedding", "RoPE"):
+                x_t, cos_t, sin_t = tmap[onode.inputs[0]], tmap[onode.inputs[1]], tmap[onode.inputs[2]]
+                hd = int(onode.attrs.get("head_dim", cos_t.shape[-1]))
+                out_t = Tensor(_sanitize_ident(onode.outputs[0]), tuple(x_t.shape), dtype=x_t.dtype)
+                n = OpNode("rope", [x_t, cos_t, sin_t], [out_t], name=node_name, attrs={"head_dim": hd})
+                graph.add_node(n)
+                tmap[onode.outputs[0]] = out_t
+
+            elif op_t in ("Attention", "GroupQueryAttention"):
+                q_t, k_t, v_t = tmap[onode.inputs[0]], tmap[onode.inputs[1]], tmap[onode.inputs[2]]
+                n_heads = int(onode.attrs.get("num_heads", 1))
+                n_kv = int(onode.attrs.get("num_kv_heads", n_heads))
+                causal = bool(int(onode.attrs.get("causal", 1)))
+                out_t = Tensor(_sanitize_ident(onode.outputs[0]), tuple(q_t.shape), dtype=q_t.dtype)
+                n = OpNode(
+                    "attention", [q_t, k_t, v_t], [out_t], name=node_name,
+                    attrs={"num_heads": n_heads, "num_kv_heads": n_kv, "causal": causal},
+                )
+                graph.add_node(n)
+                tmap[onode.outputs[0]] = out_t
+
+            elif op_t == "PagedKVAppend":
+                cache_t, rows_t, slots_t = tmap[onode.inputs[0]], tmap[onode.inputs[1]], tmap[onode.inputs[2]]
+                out_t = Tensor(_sanitize_ident(onode.outputs[0]), tuple(cache_t.shape), dtype=cache_t.dtype)
+                n = OpNode("paged_kv_append", [cache_t, rows_t, slots_t], [out_t], name=node_name)
+                graph.add_node(n)
+                tmap[onode.outputs[0]] = out_t
+
+            elif op_t == "PagedAttention":
+                inps = [tmap[k] for k in onode.inputs]
+                q_t = inps[0]
+                n_heads = int(onode.attrs.get("num_heads", 1))
+                n_kv = int(onode.attrs.get("num_kv_heads", n_heads))
+                blk_sz = int(onode.attrs.get("block_size", 16))
+                ctx_max = int(onode.attrs.get("context_len", inps[1].shape[0]))
+                causal = bool(int(onode.attrs.get("causal", 1)))
+                out_t = Tensor(_sanitize_ident(onode.outputs[0]), tuple(q_t.shape), dtype=q_t.dtype)
+                n = OpNode(
+                    "paged_attention", inps, [out_t], name=node_name,
+                    attrs={
+                        "num_heads": n_heads, "num_kv_heads": n_kv,
+                        "block_size": blk_sz, "context_len": ctx_max, "causal": causal,
+                    },
+                )
+                graph.add_node(n)
+                tmap[onode.outputs[0]] = out_t
+
+            elif op_t == "Embedding":
+                ids_t, w_t = tmap[onode.inputs[0]], tmap[onode.inputs[1]]
+                n, out_t = ops.embedding(ids_t, w_t, name=node_name)
                 out_t.name = _sanitize_ident(onode.outputs[0])
                 graph.add_node(n)
                 tmap[onode.outputs[0]] = out_t
@@ -781,6 +847,11 @@ AETHER_TO_ONNX_OP = {
     "gelu": "Gelu",
     "softmax": "Softmax",
     "rmsnorm": "RMSNormalization",
+    "rope": "RotaryEmbedding",
+    "attention": "GroupQueryAttention",
+    "paged_kv_append": "PagedKVAppend",
+    "paged_attention": "PagedAttention",
+    "embedding": "Embedding",
     "transpose": "Transpose",
     "permute": "Transpose",
     "concat": "Concat",
@@ -808,8 +879,25 @@ def export_graph_to_onnx_bytes(graph: Graph, opset_version: int = 17) -> bytes:
         if onnx_op is None:
             raise ValueError(f"export_graph_to_onnx_bytes: unsupported op_type '{node.op_type}'")
         attrs: Dict[str, Any] = {}
-        if node.op_type == "rmsnorm":
+        if node.op_type == "matmul":
+            if node.attrs.get("transpose_b"):
+                attrs["transpose_b"] = 1
+        elif node.op_type == "rmsnorm":
             attrs["epsilon"] = float(node.attrs.get("eps", 1e-5))
+            if node.attrs.get("head_dim"):
+                attrs["head_dim"] = int(node.attrs["head_dim"])
+        elif node.op_type == "rope":
+            attrs["head_dim"] = int(node.attrs.get("head_dim", node.inputs[1].shape[-1]))
+        elif node.op_type == "attention":
+            attrs["num_heads"] = int(node.attrs.get("num_heads", 1))
+            attrs["num_kv_heads"] = int(node.attrs.get("num_kv_heads", attrs["num_heads"]))
+            attrs["causal"] = 1 if node.attrs.get("causal", True) else 0
+        elif node.op_type == "paged_attention":
+            attrs["num_heads"] = int(node.attrs.get("num_heads", 1))
+            attrs["num_kv_heads"] = int(node.attrs.get("num_kv_heads", attrs["num_heads"]))
+            attrs["block_size"] = int(node.attrs.get("block_size", 16))
+            attrs["context_len"] = int(node.attrs.get("context_len", node.inputs[1].shape[0]))
+            attrs["causal"] = 1 if node.attrs.get("causal", True) else 0
         elif node.op_type == "permute":
             attrs["perm"] = list(node.attrs.get("dims", (1, 0)))
         elif node.op_type == "concat":

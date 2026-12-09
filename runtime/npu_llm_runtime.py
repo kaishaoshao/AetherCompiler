@@ -240,269 +240,57 @@ def _plan_unified_hbm_layout(
     )
 
 
-def _build_qwen2_npu_graph_and_assign_hbm(
+def _compile_llm_midend_graph(
     config: Dict[str, Any],
     mode: str,
     seq_len: int,
     precision: str,
     weight_manifest: HbmWeightManifest,
     hbm_layout: UnifiedHbmLayout,
-) -> Tuple[Graph, Dict[str, Tuple[int, int]]]:
+) -> Tuple[Graph, Dict[str, Tuple[int, int]], Any]:
     """
-    Builds a lightweight metadata-only Qwen2/Qwen2.5 Graph (ZERO Python float lists!),
-    runs `RewriteDriver` fusion (`fused_add_rmsnorm`, `fused_silu_mul`, `fused_rope_paged_kv_append`),
-    and assigns the exact unified HBM offsets (Weights + In-Place KV-Cache + I/O + Scratch).
-    Returns `(fused_graph, layer_node_ranges)` for exact per-layer Roofline attribution.
+    Model-Agnostic Compilation Front+Mid-End (Modular MAX / MLIR Paradigm):
+      1. Frontend (`ModelArchSpec` + `build_standard_llm_graph`):
+         Emits ONLY pure, UNFUSED standard primitive ops (`embedding`, `rmsnorm`, `matmul`,
+         `add`, `silu`/`gelu`, `mul`, `rope`, `paged_kv_append`, `attention`, `paged_attention`).
+      2. Mid-End (`NpuMidendPipeline`):
+         - `RewriteDriver` auto-fuses `SwiGLU`, `MatMul+Bias`, intra- & inter-layer `Add+RMSNorm`,
+           and `RoPE+PagedKVAppend` (auto-guarded by `len(users) == 1` in Prefill vs Decode!).
+         - `NpuQuantizationLoweringPass` lowers quantized weights (`W8A8/W4A8/W4A16`) to `quant_matmul`.
+         - `NpuHbmMemoryPlannerPass` computes exact topological liveness interval coloring for HBM!
     """
-    vocab = int(config["vocab_size"])
-    hidden = int(config["hidden_size"])
-    inter = int(config["intermediate_size"])
-    num_layers = int(config["num_hidden_layers"])
-    n_heads = int(config["num_attention_heads"])
-    n_kv = int(config["num_key_value_heads"])
-    hd = int(config.get("head_dim", hidden // n_heads))
-    q_dim = n_heads * hd
-    kv_dim = n_kv * hd
-    eps = float(config.get("rms_norm_eps", 1e-6))
-    blk_sz = hbm_layout.block_size
-    num_blocks = (hbm_layout.max_seq_len + blk_sz - 1) // blk_sz
-    cache_slots = num_blocks * blk_sz
-    act_ir = hbm_layout.act_dtype
-    model_tag = str(config.get("model_type", "qwen2")).upper()
+    from compiler.frontend.model_frontend import ModelArchSpec, build_standard_llm_graph
+    from compiler.midend.npu_graph_passes import NpuMidendPipeline
 
-    graph = Graph(f"{model_tag}_NPU_{mode}_S{seq_len}_{precision}")
+    spec = ModelArchSpec.from_hf_config(config)
+    # Synchronize optional tensor presence with actual packed weights manifest
+    spec.has_attn_bias = "layer_0_attn_q_bias" in weight_manifest.entries
+    spec.has_qk_norm = (
+        "layer_0_attn_q_norm_weight" in weight_manifest.entries
+        and "layer_0_attn_k_norm_weight" in weight_manifest.entries
+    )
+    w_dtypes = {k: v.dtype for k, v in weight_manifest.entries.items()}
+    w_tb = {k: v.transpose_b for k, v in weight_manifest.entries.items()}
 
-    def _make_weight_tensor(name: str) -> Tuple[Tensor, Optional[Tensor], PackedWeightEntry]:
-        ent = weight_manifest.entries[name]
-        ir_dt = _dtype_to_ir_str(ent.dtype)
-        # For INT4 packed weights, shape in Graph is (K, N // 2) or flat packed bytes; keep logical (K, N)
-        # for shape inference while storing exact byte offset & transpose_b flag in attrs!
-        t = Tensor(name, ent.shape, dtype=ir_dt, attrs={"transpose_b": ent.transpose_b})
-        t.allocated_offset = ent.hbm_offset
-        graph.add_input(t)
-        sc_t = None
-        if ent.scale_hbm_offset is not None and ent.scale_bytes > 0:
-            sc_t = Tensor(f"{name}_scales", (ent.scale_bytes // 4,), dtype="float32")
-            sc_t.allocated_offset = ent.scale_hbm_offset
-            graph.add_input(sc_t)
-        return t, sc_t, ent
+    raw_graph = build_standard_llm_graph(
+        spec=spec,
+        mode=mode,
+        seq_len=seq_len,
+        act_dtype=hbm_layout.act_dtype,
+        max_seq_len=hbm_layout.max_seq_len,
+        block_size=hbm_layout.block_size,
+        weight_dtypes=w_dtypes,
+        weight_transpose_b=w_tb,
+    )
 
-    def _emit_linear(x: Tensor, w_name: str, out_cols: int, node_name: str, bias_name: Optional[str] = None) -> Tensor:
-        w_t, sc_t, ent = _make_weight_tensor(w_name)
-        b_t = None
-        if bias_name is not None and bias_name in weight_manifest.entries:
-            b_t, _, _ = _make_weight_tensor(bias_name)
-
-        M = int(x.shape[0])
-        out_t = Tensor(f"{node_name}_out", (M, out_cols), dtype=act_ir)
-        if sc_t is not None:
-            # Quantized linear (W8A8 / W4A8 / W4A16) -> quant_matmul!
-            inps = [x, w_t, sc_t] + ([b_t] if b_t is not None else [])
-            ep = "bias" if b_t is not None else "none"
-            node = OpNode(
-                op_type="quant_matmul",
-                inputs=inps,
-                outputs=[out_t],
-                name=node_name,
-                attrs={
-                    "quant_dtype": ent.dtype,
-                    "group_size": ent.group_size,
-                    "epilogue": ep,
-                    "transpose_b": ent.transpose_b,
-                },
-            )
-            graph.add_node(node)
-        elif b_t is not None:
-            node = OpNode(
-                op_type="fused_matmul_add",
-                inputs=[x, w_t, b_t],
-                outputs=[out_t],
-                name=node_name,
-                attrs={"transpose_b": ent.transpose_b},
-            )
-            graph.add_node(node)
-        else:
-            node = OpNode(
-                op_type="matmul",
-                inputs=[x, w_t],
-                outputs=[out_t],
-                name=node_name,
-                attrs={"transpose_b": ent.transpose_b},
-            )
-            graph.add_node(node)
-        return out_t
-
-    # Dynamic runtime inputs (bound to unified IO HBM offsets)
-    token_ids = Tensor("input_ids", (seq_len,), dtype="float32")
-    cos_tab = Tensor("rope_cos_table", (seq_len, hd), dtype=act_ir)
-    sin_tab = Tensor("rope_sin_table", (seq_len, hd), dtype=act_ir)
-    slot_mapping = Tensor("slot_mapping", (seq_len,), dtype="float32")
-    for t in (token_ids, cos_tab, sin_tab, slot_mapping):
-        t.allocated_offset = hbm_layout.io_offsets[t.name]
-        graph.add_input(t)
-
-    block_table = None
-    context_len_t = None
-    if mode == "decode":
-        block_table = Tensor("block_table", (num_blocks,), dtype="float32")
-        context_len_t = Tensor("context_len", (1,), dtype="float32")
-        block_table.allocated_offset = hbm_layout.io_offsets["block_table"]
-        context_len_t.allocated_offset = hbm_layout.io_offsets["context_len"]
-        graph.add_input(block_table)
-        graph.add_input(context_len_t)
-
-    # 1. Embedding
-    emb_w, _, _ = _make_weight_tensor("embed_tokens_weight")
-    h = Tensor("embed_tokens_out", (seq_len, hidden), dtype=act_ir)
-    graph.add_node(OpNode("embedding", [token_ids, emb_w], [h], name="embed_tokens", attrs={"region": "embedding"}))
-
-    kv_outputs: List[Tensor] = []
-
-    # 2. Transformer Decoder Layers (0 .. num_layers - 1)
-    for l in range(num_layers):
-        p = f"layer_{l}"
-        reg = p
-        kc_in = Tensor(f"{p}_k_cache", (cache_slots, kv_dim), dtype=act_ir)
-        vc_in = Tensor(f"{p}_v_cache", (cache_slots, kv_dim), dtype=act_ir)
-        kc_in.allocated_offset = hbm_layout.kv_offsets[kc_in.name]
-        vc_in.allocated_offset = hbm_layout.kv_offsets[vc_in.name]
-        graph.add_input(kc_in)
-        graph.add_input(vc_in)
-
-        # Input RMSNorm
-        w_in_rms, _, _ = _make_weight_tensor(f"{p}_input_norm_weight")
-        norm1 = Tensor(f"{p}_input_norm_out", (seq_len, hidden), dtype=act_ir)
-        graph.add_node(OpNode("rmsnorm", [h, w_in_rms], [norm1], name=f"{p}_input_norm", attrs={"eps": eps, "region": reg}))
-
-        # Q, K, V projections (`q_dim = n_heads * head_dim`, decoupled from `hidden` in Qwen3!)
-        q = _emit_linear(norm1, f"{p}_attn_q_weight", q_dim, f"{p}_attn_q", bias_name=f"{p}_attn_q_bias")
-        k = _emit_linear(norm1, f"{p}_attn_k_weight", kv_dim, f"{p}_attn_k", bias_name=f"{p}_attn_k_bias")
-        v = _emit_linear(norm1, f"{p}_attn_v_weight", kv_dim, f"{p}_attn_v", bias_name=f"{p}_attn_v_bias")
-        for n in graph.nodes[-3:]:
-            n.attrs["region"] = reg
-
-        # Optional per-head Q-Norm & K-Norm BEFORE RoPE (Qwen3 / Gemma2/3 architecture!)
-        q_norm_key = f"{p}_attn_q_norm_weight"
-        k_norm_key = f"{p}_attn_k_norm_weight"
-        if q_norm_key in weight_manifest.entries:
-            w_q_rms, _, _ = _make_weight_tensor(q_norm_key)
-            q_normed = Tensor(f"{p}_attn_q_norm_out", (seq_len, q_dim), dtype=act_ir)
-            graph.add_node(OpNode(
-                "rmsnorm", [q, w_q_rms], [q_normed],
-                name=f"{p}_attn_q_norm", attrs={"eps": eps, "head_dim": hd, "region": reg},
-            ))
-            q = q_normed
-        if k_norm_key in weight_manifest.entries:
-            w_k_rms, _, _ = _make_weight_tensor(k_norm_key)
-            k_normed = Tensor(f"{p}_attn_k_norm_out", (seq_len, kv_dim), dtype=act_ir)
-            graph.add_node(OpNode(
-                "rmsnorm", [k, w_k_rms], [k_normed],
-                name=f"{p}_attn_k_norm", attrs={"eps": eps, "head_dim": hd, "region": reg},
-            ))
-            k = k_normed
-
-        # Q RoPE
-        q_rot = Tensor(f"{p}_attn_q_rope_out", (seq_len, q_dim), dtype=act_ir)
-        graph.add_node(OpNode("rope", [q, cos_tab, sin_tab], [q_rot], name=f"{p}_attn_q_rope", attrs={"head_dim": hd, "region": reg}))
-
-        # K RoPE + In-Place Paged KV Append
-        kc_out = Tensor(f"{p}_k_append_out", (cache_slots, kv_dim), dtype=act_ir)
-        kc_out.allocated_offset = kc_in.allocated_offset  # Strict In-Place HBM KV-Cache!
-        vc_out = Tensor(f"{p}_v_append_out", (cache_slots, kv_dim), dtype=act_ir)
-        vc_out.allocated_offset = vc_in.allocated_offset  # Strict In-Place HBM KV-Cache!
-
-        if mode == "decode":
-            # Directly emit fused_rope_paged_kv_append (eliminates intermediate k_rot!)
-            graph.add_node(OpNode(
-                "fused_rope_paged_kv_append",
-                [kc_in, k, cos_tab, sin_tab, slot_mapping],
-                [kc_out],
-                name=f"{p}_k_rope_append",
-                attrs={"head_dim": hd, "region": reg},
-            ))
-            graph.add_node(OpNode(
-                "paged_kv_append",
-                [vc_in, v, slot_mapping],
-                [vc_out],
-                name=f"{p}_v_append",
-                attrs={"region": reg},
-            ))
-            ctx_out = Tensor(f"{p}_paged_attn_out", (seq_len, q_dim), dtype=act_ir)
-            graph.add_node(OpNode(
-                "paged_attention",
-                [q_rot, kc_out, vc_out, block_table, context_len_t],
-                [ctx_out],
-                name=f"{p}_paged_attn",
-                attrs={
-                    "context_len": cache_slots,
-                    "block_size": blk_sz,
-                    "num_heads": n_heads,
-                    "num_kv_heads": n_kv,
-                    "causal": True,
-                    "region": reg,
-                },
-            ))
-        else:
-            k_rot = Tensor(f"{p}_attn_k_rope_out", (seq_len, kv_dim), dtype=act_ir)
-            graph.add_node(OpNode("rope", [k, cos_tab, sin_tab], [k_rot], name=f"{p}_attn_k_rope", attrs={"head_dim": hd, "region": reg}))
-            graph.add_node(OpNode("paged_kv_append", [kc_in, k_rot, slot_mapping], [kc_out], name=f"{p}_k_append", attrs={"region": reg}))
-            graph.add_node(OpNode("paged_kv_append", [vc_in, v, slot_mapping], [vc_out], name=f"{p}_v_append", attrs={"region": reg}))
-            ctx_out = Tensor(f"{p}_attn_sdpa_out", (seq_len, q_dim), dtype=act_ir)
-            graph.add_node(OpNode(
-                "attention",
-                [q_rot, k_rot, v],
-                [ctx_out],
-                name=f"{p}_attn_sdpa",
-                attrs={"num_heads": n_heads, "num_kv_heads": n_kv, "causal": True, "region": reg},
-            ))
-
-        kv_outputs.extend([kc_out, vc_out])
-
-        # Output projection + Fused Residual Add & Post-Attention RMSNorm
-        attn_out = _emit_linear(ctx_out, f"{p}_attn_out_weight", hidden, f"{p}_attn_out")
-        graph.nodes[-1].attrs["region"] = reg
-        w_post_rms, _, _ = _make_weight_tensor(f"{p}_post_norm_weight")
-        res1 = Tensor(f"{p}_res1_out", (seq_len, hidden), dtype=act_ir)
-        norm2 = Tensor(f"{p}_post_norm_out", (seq_len, hidden), dtype=act_ir)
-        graph.add_node(OpNode(
-            "fused_add_rmsnorm",
-            [h, attn_out, w_post_rms],
-            [res1, norm2],
-            name=f"{p}_res1_post_norm",
-            attrs={"eps": eps, "region": reg},
-        ))
-
-        # SwiGLU MLP: Gate + Up -> Fused SiLU*Mul -> Down + Residual
-        gate = _emit_linear(norm2, f"{p}_mlp_gate_weight", inter, f"{p}_mlp_gate")
-        graph.nodes[-1].attrs["region"] = reg
-        up = _emit_linear(norm2, f"{p}_mlp_up_weight", inter, f"{p}_mlp_up")
-        graph.nodes[-1].attrs["region"] = reg
-        swi = Tensor(f"{p}_mlp_swiglu_out", (seq_len, inter), dtype=act_ir)
-        graph.add_node(OpNode("fused_silu_mul", [gate, up], [swi], name=f"{p}_mlp_swiglu", attrs={"region": reg}))
-        down = _emit_linear(swi, f"{p}_mlp_down_weight", hidden, f"{p}_mlp_down")
-        graph.nodes[-1].attrs["region"] = reg
-        res2 = Tensor(f"{p}_res2_out", (seq_len, hidden), dtype=act_ir)
-        graph.add_node(OpNode("add", [res1, down], [res2], name=f"{p}_res2", attrs={"region": reg}))
-        h = res2
-
-    # 3. Final RMSNorm & LM Head
-    w_norm, _, _ = _make_weight_tensor("norm_weight")
-    norm_out = Tensor("final_norm_out", (seq_len, hidden), dtype=act_ir)
-    graph.add_node(OpNode("rmsnorm", [h, w_norm], [norm_out], name="final_norm", attrs={"eps": eps, "region": "final_norm"}))
-
-    logits = _emit_linear(norm_out, "lm_head_weight", vocab, "lm_head")
-    graph.nodes[-1].attrs["region"] = "lm_head"
-    logits.allocated_offset = hbm_layout.io_offsets["logits"]
-
-    graph.set_outputs([logits] + kv_outputs)
-
-    # Assign rotating 16-slot HBM scratch offsets (zero liveness conflict across all Qwen2/Qwen3 layers!)
-    slot_stride = align_up(_ir_tensor_bytes((hbm_layout.max_prefill_bucket, max(hidden, q_dim, inter)), act_ir), 64)
-    scratch_idx = 0
-    for t in graph.get_all_tensors():
-        if getattr(t, "allocated_offset", None) is None:
-            t.allocated_offset = hbm_layout.scratch_base + (scratch_idx % 16) * slot_stride
-            scratch_idx += 1
+    pinned_offsets = {**hbm_layout.kv_offsets, **hbm_layout.io_offsets}
+    midend = NpuMidendPipeline(
+        weight_manifest=weight_manifest,
+        pinned_offsets=pinned_offsets,
+        scratch_base=hbm_layout.scratch_base,
+        enable_fusion=True,
+    )
+    graph, mid_report = midend.run(raw_graph)
 
     # Record node index ranges per semantic region (embedding, layer_0..N-1, final_norm, lm_head)
     region_nodes: Dict[str, Tuple[int, int]] = {}
@@ -514,8 +302,20 @@ def _build_qwen2_npu_graph_and_assign_hbm(
             st, _ = region_nodes[reg]
             region_nodes[reg] = (st, ni + 1)
 
-    graph.rebuild_def_use()
-    return graph, region_nodes
+    return graph, region_nodes, mid_report
+
+
+def _build_qwen2_npu_graph_and_assign_hbm(
+    config: Dict[str, Any],
+    mode: str,
+    seq_len: int,
+    precision: str,
+    weight_manifest: HbmWeightManifest,
+    hbm_layout: UnifiedHbmLayout,
+) -> Tuple[Graph, Dict[str, Tuple[int, int]]]:
+    """Backward-compatible wrapper invoking the model-agnostic Standard-IR + Mid-End pipeline."""
+    g, reg_nodes, _ = _compile_llm_midend_graph(config, mode, seq_len, precision, weight_manifest, hbm_layout)
+    return g, reg_nodes
 
 
 def _compile_graph_with_pc_regions(
@@ -802,14 +602,17 @@ class CloudNpuLLMRuntime:
         # 3. Compile Prefill buckets -> `prefill_b{S}.bin` (or `prefill_b{S}_c{c}.bin` for multi-core!)
         prefill_bins: Dict[int, Any] = {}
         prefill_meta: Dict[str, Any] = {}
+        midend_stats: Dict[str, Any] = {}
         num_cores = max(1, int(prof.num_cores))
+        max_total_hbm = hbm_layout.total_hbm_bytes
         if num_cores > 1:
             from compiler.backend.npu_multicore_codegen import MultiCoreNpuCodegen
             mc_cg = MultiCoreNpuCodegen(
                 profile=prof, enable_double_buffering=enable_double_buffering, quant_activation_mode=quant_act_mode
             )
             for S in buckets:
-                g_pre, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "prefill", S, prec, w_manifest, hbm_layout)
+                g_pre, _, mrep_pre = _compile_llm_midend_graph(config, "prefill", S, prec, w_manifest, hbm_layout)
+                max_total_hbm = max(max_total_hbm, mrep_pre.total_hbm_bytes)
                 mc_pre = mc_cg.emit_graph(g_pre)
                 files = []
                 for c, cb in enumerate(mc_pre.core_binaries):
@@ -825,7 +628,16 @@ class CloudNpuLLMRuntime:
                     "peak_sram_bytes": mc_pre.peak_sram_bytes_per_core,
                     "barriers": mc_pre.total_barriers,
                 }
-            g_dec, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "decode", 1, prec, w_manifest, hbm_layout)
+                midend_stats[f"prefill_b{S}"] = {
+                    "nodes_before_fusion": mrep_pre.nodes_before_fusion,
+                    "nodes_after_fusion": mrep_pre.nodes_after_fusion,
+                    "total_rewrites": mrep_pre.total_rewrites,
+                    "rewrites_by_pattern": mrep_pre.rewrites_by_pattern,
+                    "quantized_linears": mrep_pre.quantized_linears,
+                    "liveness_peak_scratch_bytes": mrep_pre.liveness_peak_scratch_bytes,
+                }
+            g_dec, _, mrep_dec = _compile_llm_midend_graph(config, "decode", 1, prec, w_manifest, hbm_layout)
+            max_total_hbm = max(max_total_hbm, mrep_dec.total_hbm_bytes)
             mc_dec = mc_cg.emit_graph(g_dec)
             dec_files = []
             for c, cb in enumerate(mc_dec.core_binaries):
@@ -841,10 +653,19 @@ class CloudNpuLLMRuntime:
                 "peak_sram_bytes": mc_dec.peak_sram_bytes_per_core,
                 "barriers": mc_dec.total_barriers,
             }
+            midend_stats["decode"] = {
+                "nodes_before_fusion": mrep_dec.nodes_before_fusion,
+                "nodes_after_fusion": mrep_dec.nodes_after_fusion,
+                "total_rewrites": mrep_dec.total_rewrites,
+                "rewrites_by_pattern": mrep_dec.rewrites_by_pattern,
+                "quantized_linears": mrep_dec.quantized_linears,
+                "liveness_peak_scratch_bytes": mrep_dec.liveness_peak_scratch_bytes,
+            }
             dec_pc_regs: Dict[str, Tuple[int, int]] = {}
         else:
             for S in buckets:
-                g_pre, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "prefill", S, prec, w_manifest, hbm_layout)
+                g_pre, _, mrep_pre = _compile_llm_midend_graph(config, "prefill", S, prec, w_manifest, hbm_layout)
+                max_total_hbm = max(max_total_hbm, mrep_pre.total_hbm_bytes)
                 art_pre, pre_pc_regs = _compile_graph_with_pc_regions(
                     g_pre, prof, enable_double_buffering, enable_sram_fusion, quant_act_mode
                 )
@@ -860,9 +681,18 @@ class CloudNpuLLMRuntime:
                     "sram_resident_hits": art_pre.sram_resident_hits,
                     "double_buffered_gemms": art_pre.double_buffered_gemms,
                 }
+                midend_stats[f"prefill_b{S}"] = {
+                    "nodes_before_fusion": mrep_pre.nodes_before_fusion,
+                    "nodes_after_fusion": mrep_pre.nodes_after_fusion,
+                    "total_rewrites": mrep_pre.total_rewrites,
+                    "rewrites_by_pattern": mrep_pre.rewrites_by_pattern,
+                    "quantized_linears": mrep_pre.quantized_linears,
+                    "liveness_peak_scratch_bytes": mrep_pre.liveness_peak_scratch_bytes,
+                }
 
             # 4. Compile Decode (`S=1`) -> `decode.bin`
-            g_dec, _ = _build_qwen2_npu_graph_and_assign_hbm(config, "decode", 1, prec, w_manifest, hbm_layout)
+            g_dec, _, mrep_dec = _compile_llm_midend_graph(config, "decode", 1, prec, w_manifest, hbm_layout)
+            max_total_hbm = max(max_total_hbm, mrep_dec.total_hbm_bytes)
             art_dec, dec_pc_regs = _compile_graph_with_pc_regions(
                 g_dec, prof, enable_double_buffering, enable_sram_fusion, quant_act_mode
             )
@@ -877,6 +707,15 @@ class CloudNpuLLMRuntime:
                 "sram_resident_hits": art_dec.sram_resident_hits,
                 "double_buffered_gemms": art_dec.double_buffered_gemms,
             }
+            midend_stats["decode"] = {
+                "nodes_before_fusion": mrep_dec.nodes_before_fusion,
+                "nodes_after_fusion": mrep_dec.nodes_after_fusion,
+                "total_rewrites": mrep_dec.total_rewrites,
+                "rewrites_by_pattern": mrep_dec.rewrites_by_pattern,
+                "quantized_linears": mrep_dec.quantized_linears,
+                "liveness_peak_scratch_bytes": mrep_dec.liveness_peak_scratch_bytes,
+            }
+        hbm_layout.total_hbm_bytes = max_total_hbm
 
         # 5. Bundle Byte-Level BPE tokenizer
         tok_dst = os.path.join(output_package_dir, "tokenizer.json")
@@ -909,6 +748,7 @@ class CloudNpuLLMRuntime:
             "weight_manifest": w_manifest.to_dict(),
             "prefill_buckets": prefill_meta,
             "decode": decode_meta,
+            "midend_stats": midend_stats,
             "decode_pc_regions": {k: [v[0], v[1]] for k, v in dec_pc_regs.items()},
         }
         with open(os.path.join(output_package_dir, "manifest.json"), "w", encoding="utf-8") as f:

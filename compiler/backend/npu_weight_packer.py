@@ -592,7 +592,7 @@ class HbmWeightManifest:
         return cls(total_weight_bytes=int(data["total_weight_bytes"]), entries=entries)
 
 
-def pack_qwen2_weights_to_hbm_bin(
+def pack_llm_weights_to_hbm_bin(
     config: Dict[str, Any],
     output_bin_path: str,
     precision: str = "bf16",
@@ -602,8 +602,10 @@ def pack_qwen2_weights_to_hbm_bin(
     alignment: int = 64,
 ) -> HbmWeightManifest:
     """
-    Streams an entire Qwen2 / Qwen2.5 model (real HF `.safetensors` OR deterministic synthetic)
-    directly into an aligned HBM weight binary image `weights.bin` with ZERO Python float lists!
+    Model-agnostic zero-Python-float-list weight packer for ANY HuggingFace CausalLM
+    (Qwen2/2.5, Qwen3, Llama-2/3, Mistral, Gemma-2/3) via declarative `ModelArchSpec`.
+    Streams real `.safetensors` OR deterministic synthetic weights directly into an aligned
+    HBM weight binary image `weights.bin` via C99!
 
     Precision mapping:
       - `"fp32"`  : activations=fp32, linear weights=fp32
@@ -614,6 +616,8 @@ def pack_qwen2_weights_to_hbm_bin(
       - `"w4a8"`  : activations=bf16 (on-chip VEC_DYN_QUANT->int8), linear weights=int4 + scales
       - `"w4a16"` : activations=bf16, linear weights=int4 + scales
     """
+    from compiler.frontend.model_frontend import ModelArchSpec
+
     prec = precision.lower()
     act_dtype = "fp32" if prec == "fp32" else ("fp16" if prec == "fp16" else "bf16")
     if prec in ("fp32", "bf16", "fp16"):
@@ -627,28 +631,17 @@ def pack_qwen2_weights_to_hbm_bin(
     else:
         raise ValueError(f"Unsupported NPU precision: {precision!r}")
 
-    vocab_size = int(config["vocab_size"])
-    hidden_size = int(config["hidden_size"])
-    intermediate_size = int(config["intermediate_size"])
-    num_layers = int(config["num_hidden_layers"])
-    num_heads = int(config["num_attention_heads"])
-    num_kv_heads = int(config["num_key_value_heads"])
-    head_dim = int(config.get("head_dim", hidden_size // num_heads))
-    q_dim = num_heads * head_dim
-    kv_dim = num_kv_heads * head_dim
-    tie_emb = bool(config.get("tie_word_embeddings", True))
-    model_type = str(config.get("model_type", "qwen2")).lower()
-    has_attn_bias = bool(config.get("attention_bias", model_type == "qwen2"))
-    if safetensors_reader is not None:
-        # Respect actual checkpoint tensors for attention bias & Q/K-Norm
-        if not has_attn_bias and safetensors_reader.has_tensor("model.layers.0.self_attn.q_proj.bias"):
-            has_attn_bias = True
-        has_qk_norm = (
-            safetensors_reader.has_tensor("model.layers.0.self_attn.q_norm.weight")
-            and safetensors_reader.has_tensor("model.layers.0.self_attn.k_norm.weight")
-        )
-    else:
-        has_qk_norm = bool(config.get("qk_norm", model_type == "qwen3"))
+    spec = ModelArchSpec.from_hf_config(config, safetensors_reader=safetensors_reader)
+    vocab_size = spec.vocab_size
+    hidden_size = spec.hidden_size
+    intermediate_size = spec.intermediate_size
+    num_layers = spec.num_layers
+    head_dim = spec.head_dim
+    q_dim = spec.q_dim
+    kv_dim = spec.kv_dim
+    tie_emb = spec.tie_word_embeddings
+    has_attn_bias = spec.has_attn_bias
+    has_qk_norm = spec.has_qk_norm
 
     entries: Dict[str, PackedWeightEntry] = {}
     cursor = 0
@@ -818,3 +811,7 @@ def pack_qwen2_weights_to_hbm_bin(
             cursor += end_pad
 
     return HbmWeightManifest(total_weight_bytes=cursor, entries=entries)
+
+
+# Backward-compatible alias
+pack_qwen2_weights_to_hbm_bin = pack_llm_weights_to_hbm_bin
