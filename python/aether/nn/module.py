@@ -1,8 +1,8 @@
-"""Layer 6 neural network Module framework (Modular `max.nn` inspired)."""
+"""Layer 6 neural network Module framework (extended with LayerNorm, Conv1d, Conv2d)."""
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any
 
 from aether.dtype import DType, DeviceRef
 from aether.graph import BufferType, Graph, GraphModuleIR, TensorType, TensorValue, Weight, ops
@@ -95,9 +95,60 @@ class RMSNorm(Module):
         return ops.rms_norm(x, w, eps=self.eps)
 
 
-class Linear(Module):
-    """无偏置或带偏置线性层，权重存储为 [in_features, out_features]（或外部按约定转置）。"""
+class LayerNorm(Module):
+    def __init__(
+        self,
+        hidden_size: int,
+        weight_name: str,
+        bias_name: str | None = None,
+        eps: float = 1e-5,
+        dtype: DType = DType.f32,
+        device: DeviceRef | None = None,
+    ):
+        dev = device or DeviceRef.NPU(0)
+        self.eps = eps
+        self.weight = Weight(weight_name, dtype, (hidden_size,), device=dev)
+        self.bias = Weight(bias_name, dtype, (hidden_size,), device=dev) if bias_name else None
 
+    def forward(self, x: TensorValue) -> TensorValue:
+        w = ops.constant_external(self.weight)
+        b = ops.constant_external(self.bias) if self.bias is not None else None
+        return ops.layer_norm(x, w, b, eps=self.eps)
+
+
+class Conv1d(Module):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        weight_name: str,
+        bias_name: str | None = None,
+        *,
+        stride: int = 1,
+        padding: int = 0,
+        dilation: int = 1,
+        groups: int = 1,
+        dtype: DType = DType.f32,
+        device: DeviceRef | None = None,
+    ):
+        dev = device or DeviceRef.NPU(0)
+        self.stride = stride
+        self.padding = padding
+        self.dilation = dilation
+        self.groups = groups
+        self.weight = Weight(weight_name, dtype, (out_channels, in_channels // groups, kernel_size), device=dev)
+        self.bias = Weight(bias_name, dtype, (out_channels,), device=dev) if bias_name else None
+
+    def forward(self, x: TensorValue) -> TensorValue:
+        w = ops.constant_external(self.weight)
+        b = ops.constant_external(self.bias) if self.bias is not None else None
+        return ops.conv1d(
+            x, w, b, stride=self.stride, padding=self.padding, dilation=self.dilation, groups=self.groups
+        )
+
+
+class Linear(Module):
     def __init__(
         self,
         in_features: int,

@@ -3,9 +3,33 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping, Union
+from typing import Mapping, Optional, Union
 
 _COMMUTATIVE_OPS = frozenset({"add", "mul", "min", "max"})
+
+
+def _try_cancel_factor(expr: Dim, divisor: Dim) -> Optional[Dim]:
+    """尝试在乘积表达式 `expr` 中递归消去精确因子 `divisor`。
+
+    例如：
+    - `_try_cancel_factor(mul(batch, 144), batch)` -> `StaticDim(144)`
+    - `_try_cancel_factor(mul(mul(batch, seq), 144), batch)` -> `mul(seq, 144)`
+    - `_try_cancel_factor(mul(batch, 12), 4)` -> `mul(batch, 3)`
+    """
+    if expr == divisor:
+        return StaticDim(1)
+    if isinstance(expr, StaticDim) and isinstance(divisor, StaticDim):
+        if divisor.value != 0 and expr.value % divisor.value == 0:
+            return StaticDim(expr.value // divisor.value)
+        return None
+    if isinstance(expr, AlgebraicDim) and expr.op == "mul":
+        left_cancel = _try_cancel_factor(expr.lhs, divisor)
+        if left_cancel is not None:
+            return AlgebraicDim.canonical("mul", left_cancel, expr.rhs)
+        right_cancel = _try_cancel_factor(expr.rhs, divisor)
+        if right_cancel is not None:
+            return AlgebraicDim.canonical("mul", expr.lhs, right_cancel)
+    return None
 
 
 class Dim:
@@ -88,6 +112,7 @@ class AlgebraicDim(Dim):
     @classmethod
     def canonical(cls, op: str, lhs: Dim, rhs: Dim) -> Dim:
         """与 C++ ExprDimAttr::getCanonical 保持完全一致的构造期规范化规则。"""
+        # 1. 常量折叠：两端均为静态维度时直接求值
         if isinstance(lhs, StaticDim) and isinstance(rhs, StaticDim):
             a, b = lhs.value, rhs.value
             if op == "add":
@@ -105,6 +130,7 @@ class AlgebraicDim(Dim):
             if op == "max":
                 return StaticDim(max(a, b))
 
+        # 2. 交换律规范序：符号/表达式在前，常量在后；同为符号时按字典序排列
         if op in _COMMUTATIVE_OPS:
             if isinstance(lhs, StaticDim) and not isinstance(rhs, StaticDim):
                 lhs, rhs = rhs, lhs
@@ -112,6 +138,7 @@ class AlgebraicDim(Dim):
                 if rhs.name < lhs.name:
                     lhs, rhs = rhs, lhs
 
+        # 3. 单位元与零元消除
         if isinstance(rhs, StaticDim):
             b = rhs.value
             if op in ("add", "sub") and b == 0:
@@ -122,6 +149,25 @@ class AlgebraicDim(Dim):
                 return StaticDim(0)
             if op in ("floordiv", "ceildiv") and b == 1:
                 return lhs
+
+        # 4. 结合律常量合并：
+        #    mul(mul(x, c1), c2) -> mul(x, c1 * c2)
+        #    add(add(x, c1), c2) -> add(x, c1 + c2)
+        #    并将常量因子统一推向最右侧：mul(mul(x, c1), y) -> mul(mul(x, y), c1)
+        if op == "mul" and isinstance(lhs, AlgebraicDim) and lhs.op == "mul":
+            if isinstance(lhs.rhs, StaticDim):
+                if isinstance(rhs, StaticDim):
+                    return cls.canonical("mul", lhs.lhs, StaticDim(lhs.rhs.value * rhs.value))
+                return cls.canonical("mul", cls.canonical("mul", lhs.lhs, rhs), lhs.rhs)
+        if op == "add" and isinstance(lhs, AlgebraicDim) and lhs.op == "add":
+            if isinstance(lhs.rhs, StaticDim) and isinstance(rhs, StaticDim):
+                return cls.canonical("add", lhs.lhs, StaticDim(lhs.rhs.value + rhs.value))
+
+        # 5. 符号公因子消元：floordiv(mul(batch, 144), batch) -> 144
+        if op == "floordiv":
+            cancelled = _try_cancel_factor(lhs, rhs)
+            if cancelled is not None:
+                return cancelled
 
         return cls(op, lhs, rhs)
 

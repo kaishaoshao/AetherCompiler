@@ -1,8 +1,4 @@
-"""High-performance PyTorch Execution Backend for Layer 1 `aether` IR.
-
-用于运行真实百兆/十亿参数模型（如 Qwen3-0.6B、DeepSeek-MoE）的端到端推理与 Golden 精度对拍，
-同时严格保持 Layer 1 无隐式广播契约、共享符号绑定校验与 Chain 副作用序检查。
-"""
+"""High-performance PyTorch Execution Backend for Layer 1 `aether` IR (LLM + MoE + Audio/CV)."""
 
 from __future__ import annotations
 
@@ -16,7 +12,7 @@ _TORCH_CUSTOM_HANDLERS: dict[str, Callable[..., list[Any]]] = {}
 
 
 def register_torch_custom_ref(symbol: str):
-    """注册基于 PyTorch 的 aether.custom 参考内核（如 Qwen3 QK-Norm+RoPE+GQA、MoE TopK）。"""
+    """注册基于 PyTorch 的 aether.custom 参考内核。"""
 
     def decorator(fn: Callable[..., list[Any]]) -> Callable[..., list[Any]]:
         _TORCH_CUSTOM_HANDLERS[symbol] = fn
@@ -26,7 +22,7 @@ def register_torch_custom_ref(symbol: str):
 
 
 def torch_compare(actual: Any, golden: Any) -> tuple[float, float]:
-    """在 float64 规约精度下计算 Cosine Similarity 与 Max Abs Diff（避免 15 万词表 fp32 求和舍入）。"""
+    """在 float64 规约精度下计算 Cosine Similarity 与 Max Abs Diff（避免大词表 fp32 舍入误差）。"""
     import torch
     import torch.nn.functional as F
 
@@ -125,7 +121,6 @@ class AetherTorchInterpreter:
             return [w if str(w.device) == self.device else w.to(self.device)]
 
         if op.name == "aether.add":
-            # 严格保持 Layer 1 无隐式广播契约
             assert args[0].shape == args[1].shape, (
                 f"Strict aether.add shape mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
             )
@@ -137,8 +132,17 @@ class AetherTorchInterpreter:
             )
             return [args[0] * args[1]]
 
+        if op.name == "aether.scale":
+            return [args[0] * float(op.attrs["factor"])]
+
         if op.name == "aether.silu":
             return [F.silu(args[0])]
+
+        if op.name == "aether.relu":
+            return [F.relu(args[0])]
+
+        if op.name == "aether.gelu":
+            return [F.gelu(args[0], approximate=str(op.attrs.get("approximate", "none")))]
 
         if op.name == "aether.matmul":
             assert args[0].ndim == args[1].ndim and args[0].shape[:-2] == args[1].shape[:-2], (
@@ -152,6 +156,47 @@ class AetherTorchInterpreter:
             xf = x.float()
             var = xf.pow(2).mean(dim=-1, keepdim=True)
             out = (xf * torch.rsqrt(var + eps)).to(x.dtype) * w
+            return [out]
+
+        if op.name == "aether.layer_norm":
+            x, w = args[0], args[1]
+            b = args[2] if op.attrs.get("has_bias", False) else None
+            eps = float(op.attrs["eps"])
+            out = F.layer_norm(
+                x.float(),
+                (x.shape[-1],),
+                weight=w.float(),
+                bias=b.float() if b is not None else None,
+                eps=eps,
+            ).to(x.dtype)
+            return [out]
+
+        if op.name == "aether.conv1d":
+            x, w = args[0], args[1]
+            b = args[2] if op.attrs.get("has_bias", False) else None
+            out = F.conv1d(
+                x,
+                w,
+                bias=b,
+                stride=int(op.attrs["stride"]),
+                padding=int(op.attrs["padding"]),
+                dilation=int(op.attrs["dilation"]),
+                groups=int(op.attrs["groups"]),
+            )
+            return [out]
+
+        if op.name == "aether.conv2d":
+            x, w = args[0], args[1]
+            b = args[2] if op.attrs.get("has_bias", False) else None
+            out = F.conv2d(
+                x,
+                w,
+                bias=b,
+                stride=tuple(op.attrs["stride"]),
+                padding=tuple(op.attrs["padding"]),
+                dilation=tuple(op.attrs["dilation"]),
+                groups=int(op.attrs["groups"]),
+            )
             return [out]
 
         if op.name == "aether.softmax":

@@ -1,10 +1,10 @@
-"""High-level Graph op builders emitting aether_r / aether IR."""
+"""High-level Graph op builders emitting aether_r / aether IR (extended for CV/Audio/MoE)."""
 
 from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from aether.graph.dim import Dim, DimLike, StaticDim, broadcast_shapes
+from aether.graph.dim import AlgebraicDim, Dim, DimLike, StaticDim, broadcast_shapes
 from aether.graph.graph import BufferValue, Graph, TensorValue, Value
 from aether.graph.types import TensorType, Weight
 
@@ -16,7 +16,6 @@ def constant_external(weight: Weight) -> TensorValue:
 def add(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
     out_shape = broadcast_shapes(lhs.type.shape, rhs.type.shape)
     out_ty = TensorType(lhs.type.dtype, out_shape, device=lhs.type.device)
-    # 发射宽松层 aether_r.add，统一交由 LegalizeRelaxedOps 展开 broadcast_to + aether.add
     return Graph.current().emit_op("aether_r.add", [lhs, rhs], [out_ty])[0]  # type: ignore[return-value]
 
 
@@ -26,8 +25,26 @@ def mul(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
     return Graph.current().emit_op("aether_r.mul", [lhs, rhs], [out_ty])[0]  # type: ignore[return-value]
 
 
+def scale(x: TensorValue, factor: float) -> TensorValue:
+    """标量缩放算子（供 Granite MoE 的 embedding/residual/logits multiplier 及 Attention 缩放使用）。"""
+    return Graph.current().emit_op(
+        "aether.scale", [x], [x.type], attrs={"factor": float(factor)}
+    )[0]  # type: ignore[return-value]
+
+
 def silu(x: TensorValue) -> TensorValue:
     return Graph.current().emit_op("aether.silu", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def relu(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.relu", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def gelu(x: TensorValue, approximate: str = "none") -> TensorValue:
+    """GELU 激活（支持精确 erf 'none' 与 'tanh' 近似，供 Whisper / ViT / BERT 使用）。"""
+    return Graph.current().emit_op(
+        "aether.gelu", [x], [x.type], attrs={"approximate": approximate}
+    )[0]  # type: ignore[return-value]
 
 
 def matmul(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
@@ -46,6 +63,102 @@ def matmul(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
 def rms_norm(x: TensorValue, weight: TensorValue, eps: float = 1e-6) -> TensorValue:
     return Graph.current().emit_op(
         "aether.rms_norm", [x, weight], [x.type], attrs={"eps": float(eps)}
+    )[0]  # type: ignore[return-value]
+
+
+def layer_norm(
+    x: TensorValue,
+    weight: TensorValue,
+    bias: TensorValue | None = None,
+    eps: float = 1e-5,
+) -> TensorValue:
+    """标准 LayerNorm（最后一维归一化，供 Whisper / ViT / BERT / ONNX 使用）。"""
+    operands: list[Value] = [x, weight] if bias is None else [x, weight, bias]
+    return Graph.current().emit_op(
+        "aether.layer_norm",
+        operands,
+        [x.type],
+        attrs={"eps": float(eps), "has_bias": bias is not None},
+    )[0]  # type: ignore[return-value]
+
+
+def _conv_out_dim(in_dim: Dim, kernel: Dim, stride: int, padding: int, dilation: int) -> Dim:
+    # out = floordiv(in_dim + 2*padding - dilation*(kernel - 1) - 1, stride) + 1
+    eff_k = AlgebraicDim.canonical(
+        "mul", StaticDim(dilation), AlgebraicDim.canonical("sub", kernel, StaticDim(1))
+    )
+    num = AlgebraicDim.canonical(
+        "sub",
+        AlgebraicDim.canonical("add", in_dim, StaticDim(2 * padding)),
+        AlgebraicDim.canonical("add", eff_k, StaticDim(1)),
+    )
+    return AlgebraicDim.canonical(
+        "add", AlgebraicDim.canonical("floordiv", num, StaticDim(stride)), StaticDim(1)
+    )
+
+
+def conv1d(
+    x: TensorValue,
+    weight: TensorValue,
+    bias: TensorValue | None = None,
+    *,
+    stride: int = 1,
+    padding: int = 0,
+    dilation: int = 1,
+    groups: int = 1,
+) -> TensorValue:
+    """1D 卷积 [B, C_in, L] * [C_out, C_in/groups, K] -> [B, C_out, L_out]（供 Whisper 音频编码器使用）。"""
+    if x.type.rank != 3 or weight.type.rank != 3:
+        raise ValueError("conv1d requires rank-3 input [B, C_in, L] and weight [C_out, C_in/g, K]")
+    b_dim, _, l_dim = x.type.shape
+    c_out, _, k_dim = weight.type.shape
+    l_out = _conv_out_dim(l_dim, k_dim, stride, padding, dilation)
+    out_ty = TensorType(x.type.dtype, (b_dim, c_out, l_out), device=x.type.device)
+    operands: list[Value] = [x, weight] if bias is None else [x, weight, bias]
+    return Graph.current().emit_op(
+        "aether.conv1d",
+        operands,
+        [out_ty],
+        attrs={
+            "stride": stride,
+            "padding": padding,
+            "dilation": dilation,
+            "groups": groups,
+            "has_bias": bias is not None,
+        },
+    )[0]  # type: ignore[return-value]
+
+
+def conv2d(
+    x: TensorValue,
+    weight: TensorValue,
+    bias: TensorValue | None = None,
+    *,
+    stride: tuple[int, int] = (1, 1),
+    padding: tuple[int, int] = (0, 0),
+    dilation: tuple[int, int] = (1, 1),
+    groups: int = 1,
+) -> TensorValue:
+    """2D 卷积 [B, C_in, H, W] * [C_out, C_in/groups, KH, KW] -> [B, C_out, H_out, W_out]（供 CV/ViT/ONNX 使用）。"""
+    if x.type.rank != 4 or weight.type.rank != 4:
+        raise ValueError("conv2d requires rank-4 input [B, C, H, W] and weight [C_out, C_in/g, KH, KW]")
+    b_dim, _, h_dim, w_dim = x.type.shape
+    c_out, _, kh_dim, kw_dim = weight.type.shape
+    h_out = _conv_out_dim(h_dim, kh_dim, stride[0], padding[0], dilation[0])
+    w_out = _conv_out_dim(w_dim, kw_dim, stride[1], padding[1], dilation[1])
+    out_ty = TensorType(x.type.dtype, (b_dim, c_out, h_out, w_out), device=x.type.device)
+    operands: list[Value] = [x, weight] if bias is None else [x, weight, bias]
+    return Graph.current().emit_op(
+        "aether.conv2d",
+        operands,
+        [out_ty],
+        attrs={
+            "stride": list(stride),
+            "padding": list(padding),
+            "dilation": list(dilation),
+            "groups": groups,
+            "has_bias": bias is not None,
+        },
     )[0]  # type: ignore[return-value]
 
 

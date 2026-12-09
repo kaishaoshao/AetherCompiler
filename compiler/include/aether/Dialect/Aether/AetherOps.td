@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-// Layer 1: Aether Core Strict Graph Operations (Phase 1 LLM-ready core set)
+// Layer 1: Aether Core Strict Graph Operations (LLM + Audio + CV core set)
 // Strictly typed, zero implicit broadcasting, explicit weights & effect chains.
 //===----------------------------------------------------------------------===//
 
@@ -65,9 +65,33 @@ def Aether_MulOp : Aether_Op<"mul", [Pure, SameOperandsAndResultType]> {
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
 }
 
+def Aether_ScaleOp : Aether_Op<"scale", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise constant scalar scaling: x * factor";
+  let arguments = (ins Aether_TensorType:$input, F32Attr:$factor);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
 def Aether_SiluOp : Aether_Op<"silu", [Pure, SameOperandsAndResultType]> {
   let summary = "Elementwise SiLU activation: x * sigmoid(x)";
   let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_ReluOp : Aether_Op<"relu", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise ReLU activation: max(x, 0)";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_GeluOp : Aether_Op<"gelu", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise GELU activation (exact or tanh approximation)";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    DefaultValuedStrAttr<StrAttr, "none">:$approximate
+  );
   let results = (outs Aether_TensorType:$result);
   let assemblyFormat = "$input attr-dict `:` type($result)";
 }
@@ -80,7 +104,7 @@ def Aether_CastOp : Aether_Op<"cast", [Pure]> {
   let hasVerifier = 1;
 }
 
-// 4. 核心矩阵与标准 LLM 数值复合算子
+// 4. 核心矩阵、归一化与跨模态卷积算子
 def Aether_MatmulOp : Aether_Op<"matmul", [Pure]> {
   let summary = "Strict matrix multiplication (lhs[..., M, K] x rhs[..., K, N])";
   let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
@@ -94,6 +118,49 @@ def Aether_RMSNormOp : Aether_Op<"rms_norm", [Pure]> {
   let arguments = (ins Aether_TensorType:$input, Aether_TensorType:$weight, F32Attr:$eps);
   let results = (outs Aether_TensorType:$result);
   let assemblyFormat = "$input `,` $weight attr-dict `:` `(` type($input) `,` type($weight) `)` `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_LayerNormOp : Aether_Op<"layer_norm", [Pure]> {
+  let summary = "Standard LayerNorm over the last axis with explicit weight & bias";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    Aether_TensorType:$weight,
+    Aether_TensorType:$bias,
+    F32Attr:$eps
+  );
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input `,` $weight `,` $bias attr-dict `:` `(` type($input) `,` type($weight) `,` type($bias) `)` `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_Conv1dOp : Aether_Op<"conv1d", [Pure]> {
+  let summary = "1D convolution in NCHW/NCL layout: [B, C_in, L] * [C_out, C_in/G, K]";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    Aether_TensorType:$weight,
+    Optional<Aether_TensorType>:$bias,
+    DefaultValuedAttr<I64Attr, "1">:$stride,
+    DefaultValuedAttr<I64Attr, "0">:$padding,
+    DefaultValuedAttr<I64Attr, "1">:$dilation,
+    DefaultValuedAttr<I64Attr, "1">:$groups
+  );
+  let results = (outs Aether_TensorType:$result);
+  let hasVerifier = 1;
+}
+
+def Aether_Conv2dOp : Aether_Op<"conv2d", [Pure]> {
+  let summary = "2D convolution in NCHW layout: [B, C_in, H, W] * [C_out, C_in/G, KH, KW]";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    Aether_TensorType:$weight,
+    Optional<Aether_TensorType>:$bias,
+    DenseI64ArrayAttr:$stride,
+    DenseI64ArrayAttr:$padding,
+    DenseI64ArrayAttr:$dilation,
+    DefaultValuedAttr<I64Attr, "1">:$groups
+  );
+  let results = (outs Aether_TensorType:$result);
   let hasVerifier = 1;
 }
 
@@ -164,7 +231,7 @@ def Aether_TransferOp : Aether_Op<"transfer", [Pure]> {
 }
 
 def Aether_CustomOp : Aether_Op<"custom"> {
-  let summary = "First-class custom operation hook (FlashAttention / RoPE / future NPU kernels)";
+  let summary = "First-class custom operation hook (FlashAttention / RoPE / MoE / future NPU kernels)";
   let arguments = (ins
     StrAttr:$symbol,
     Variadic<AnyType>:$operands,

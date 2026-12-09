@@ -85,6 +85,53 @@ LogicalResult RMSNormOp::verify() {
   return success();
 }
 
+LogicalResult LayerNormOp::verify() {
+  auto inTy = cast<TensorType>(getInput().getType());
+  auto wTy = cast<TensorType>(getWeight().getType());
+  auto bTy = cast<TensorType>(getBias().getType());
+  auto resTy = cast<TensorType>(getResult().getType());
+
+  if (inTy != resTy)
+    return emitOpError("aether.layer_norm requires input and result types to match");
+  if (wTy.getShape().getRank() != 1 || bTy.getShape().getRank() != 1)
+    return emitOpError("aether.layer_norm weight and bias must be rank-1");
+  auto inDims = inTy.getShape().getDims();
+  if (inDims.empty() || inDims.back() != wTy.getShape().getDims()[0] ||
+      inDims.back() != bTy.getShape().getDims()[0])
+    return emitOpError("aether.layer_norm weight/bias size must match input last dimension");
+  return success();
+}
+
+LogicalResult Conv1dOp::verify() {
+  auto inTy = cast<TensorType>(getInput().getType());
+  auto wTy = cast<TensorType>(getWeight().getType());
+  auto resTy = cast<TensorType>(getResult().getType());
+  if (inTy.getShape().getRank() != 3 || wTy.getShape().getRank() != 3 ||
+      resTy.getShape().getRank() != 3)
+    return emitOpError("aether.conv1d requires rank-3 [B, C, L] input/result and [C_out, C_in/G, K] weight");
+  if (inTy.getDevice() != wTy.getDevice() || inTy.getDevice() != resTy.getDevice())
+    return emitOpError("aether.conv1d operands and result must reside on the same device");
+  if (getStride() <= 0 || getDilation() <= 0 || getGroups() <= 0)
+    return emitOpError("aether.conv1d stride, dilation, and groups must be positive");
+  return success();
+}
+
+LogicalResult Conv2dOp::verify() {
+  auto inTy = cast<TensorType>(getInput().getType());
+  auto wTy = cast<TensorType>(getWeight().getType());
+  auto resTy = cast<TensorType>(getResult().getType());
+  if (inTy.getShape().getRank() != 4 || wTy.getShape().getRank() != 4 ||
+      resTy.getShape().getRank() != 4)
+    return emitOpError("aether.conv2d requires rank-4 [B, C, H, W] input/result and [C_out, C_in/G, KH, KW] weight");
+  if (inTy.getDevice() != wTy.getDevice() || inTy.getDevice() != resTy.getDevice())
+    return emitOpError("aether.conv2d operands and result must reside on the same device");
+  if (getStride().size() != 2 || getPadding().size() != 2 || getDilation().size() != 2)
+    return emitOpError("aether.conv2d stride, padding, and dilation must be 2-element arrays");
+  if (getGroups() <= 0)
+    return emitOpError("aether.conv2d groups must be positive");
+  return success();
+}
+
 LogicalResult SoftmaxOp::verify() {
   auto inTy = cast<TensorType>(getInput().getType());
   int64_t axis = getAxis();

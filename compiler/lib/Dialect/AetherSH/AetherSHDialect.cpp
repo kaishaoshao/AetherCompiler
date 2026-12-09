@@ -22,6 +22,28 @@ static bool isCommutativeOp(StringRef kind) {
   return kind == "add" || kind == "mul" || kind == "min" || kind == "max";
 }
 
+static Attribute tryCancelFactor(MLIRContext *ctx, Attribute expr,
+                                 Attribute divisor) {
+  if (expr == divisor)
+    return ConstDimAttr::get(ctx, 1);
+  if (auto cExpr = dyn_cast<ConstDimAttr>(expr)) {
+    if (auto cDiv = dyn_cast<ConstDimAttr>(divisor)) {
+      if (cDiv.getValue() != 0 && (cExpr.getValue() % cDiv.getValue() == 0))
+        return ConstDimAttr::get(ctx, cExpr.getValue() / cDiv.getValue());
+    }
+    return nullptr;
+  }
+  if (auto e = dyn_cast<ExprDimAttr>(expr)) {
+    if (e.getKind() == "mul") {
+      if (Attribute left = tryCancelFactor(ctx, e.getLhs(), divisor))
+        return ExprDimAttr::getCanonical(ctx, "mul", left, e.getRhs());
+      if (Attribute right = tryCancelFactor(ctx, e.getRhs(), divisor))
+        return ExprDimAttr::getCanonical(ctx, "mul", e.getLhs(), right);
+    }
+  }
+  return nullptr;
+}
+
 Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
                                     Attribute lhs, Attribute rhs) {
   auto cLhs = dyn_cast<ConstDimAttr>(lhs);
@@ -60,6 +82,41 @@ Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
     if (kind == "mul" && b == 1) return lhs;
     if (kind == "mul" && b == 0) return ConstDimAttr::get(ctx, 0);
     if ((kind == "floordiv" || kind == "ceildiv") && b == 1) return lhs;
+  }
+
+  // 4. 结合律常量合并：mul(mul(x, c1), c2) -> mul(x, c1 * c2)
+  if (kind == "mul") {
+    if (auto eLhs = dyn_cast<ExprDimAttr>(lhs)) {
+      if (eLhs.getKind() == "mul") {
+        if (auto cInner = dyn_cast<ConstDimAttr>(eLhs.getRhs())) {
+          if (cRhs) {
+            return ExprDimAttr::getCanonical(
+                ctx, "mul", eLhs.getLhs(),
+                ConstDimAttr::get(ctx, cInner.getValue() * cRhs.getValue()));
+          }
+          Attribute innerMul =
+              ExprDimAttr::getCanonical(ctx, "mul", eLhs.getLhs(), rhs);
+          return ExprDimAttr::getCanonical(ctx, "mul", innerMul, cInner);
+        }
+      }
+    }
+  }
+  if (kind == "add" && cRhs) {
+    if (auto eLhs = dyn_cast<ExprDimAttr>(lhs)) {
+      if (eLhs.getKind() == "add") {
+        if (auto cInner = dyn_cast<ConstDimAttr>(eLhs.getRhs())) {
+          return ExprDimAttr::getCanonical(
+              ctx, "add", eLhs.getLhs(),
+              ConstDimAttr::get(ctx, cInner.getValue() + cRhs.getValue()));
+        }
+      }
+    }
+  }
+
+  // 5. 符号公因子消元：floordiv(mul(batch, 144), batch) -> 144
+  if (kind == "floordiv") {
+    if (Attribute cancelled = tryCancelFactor(ctx, lhs, rhs))
+      return cancelled;
   }
 
   return ExprDimAttr::get(ctx, kind, lhs, rhs);
