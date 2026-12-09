@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.27.0] - 2026-12-09
+
+### Added
+- **Real HuggingFace `Qwen/Qwen3-0.6B` End-to-End Compiler, Runtime & Multi-Core Cloud NPU Bring-Up (`compiler/backend/npu_weight_packer.py`, `compiler/backend/npu_codegen.py`, `compiler/backend/npu_multicore_codegen.py`, `runtime/npu_llm_runtime.py`, `runtime/bpe_tokenizer.py`, `scripts/run_real_qwen2_5_0_5b_npu.py`, `tests/test_cloud_npu_multicore_and_pcie_m4.py`)**:
+  - **Decoupled Explicit `head_dim` & `q_dim`**: Added first-class `head_dim = config.get("head_dim", hidden // num_heads)` across HBM layout planning, weight packing, RoPE table generation, and graph lowering (`Qwen3-0.6B`: `hidden_size=1024`, `num_heads=16`, `head_dim=128` -> `q_dim=2048`, `o_proj=[2048, 1024]`).
+  - **Zero-ISA-Change Per-Head `Q-Norm` & `K-Norm`**: Generalized `rmsnorm` lowering in both `CloudNpuCodegen` (single-core SRAM-resident) and `MultiCoreNpuCodegen` (head-parallel across cores) with optional `head_dim` reshaping (`M_eff = S * H, D_eff = head_dim`), emitting native `VEC_RMSNORM` before RoPE and `fused_rope_paged_kv_append` (verified vs FP64 golden `err = 2.66e-7` and 1-core vs 4-core bit-exactness).
+  - **Optional `attention_bias` & Tied `lm_head` Deduplication**: Skips Q/K/V bias packing & vector add ops when `attention_bias=False` and deduplicates bit-identical `lm_head.weight` copies when `tie_word_embeddings=True` (reclaiming `311 MB` HBM on `Qwen3-0.6B`).
+  - **Atomic Non-Special `added_tokens` & Qwen3 Thinking Template**: Fixed `ByteLevelBPETokenizer` to match all `added_tokens` (including `special=False` tags such as `<think>`=`151667` / `</think>`=`151668`) atomically before BPE splitting, added `enable_thinking` support in `format_chat_prompt()`, and added `QWEN3_0_6B_CONFIG` + `config["eos_token_id"]` handling.
+  - **Verified Live on Real `Qwen/Qwen3-0.6B` (28 Layers, `1.50 GB` `model.safetensors`)**:
+    - **BF16 (1-Core)**: `TTFT = 12.61 ms`, `TPOT = 10.97 ms` (**`91.2 tok/s`**)
+    - **W8A8 (1-Core)**: `TTFT = 9.79 ms`, `TPOT = 6.91 ms` (**`144.8 tok/s`**, `1.59×`)
+    - **W4A8 (1-Core)**: `TTFT = 9.41 ms`, `TPOT = 6.53 ms` (**`153.1 tok/s`**, `1.68×`)
+    - **W4A8 (4-Core)**: `TTFT = 2.91 ms`, `TPOT = 1.77 ms` (**`566.2 tok/s`**, **`3.70×`** — `92.5%` efficiency)
+    - **W4A8 (8-Core)**: `TTFT = 1.92 ms`, `TPOT = 0.96 ms` (**`1,037.3 tok/s`**, **`6.77×`** under 1.0 TB/s shared HBM, character-for-character identical to 4-core).
+  - Added automated Qwen3 unit test `test_5_qwen3_architecture_qk_norm_explicit_head_dim_and_multicore` covering per-head RMSNorm FP64 accuracy, decoupled `head_dim`, `attention_bias=False`, 1c/4c parity across `fp32/bf16/w4a8`, and atomic `<think>`/`</think>` tokenization.
+
+---
+
 ## [0.26.0] - 2026-12-08
 
 ### Added

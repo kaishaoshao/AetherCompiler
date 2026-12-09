@@ -631,6 +631,12 @@ class MultiCoreNpuCodegen:
                 res_out = node.outputs[0] if is_fused else None
                 norm_out = node.outputs[1] if is_fused else node.outputs[0]
                 M, D = int(x_t.shape[0]), int(x_t.shape[1])
+                hd_attr = int(node.attrs.get("head_dim", 0) or 0)
+                if (not is_fused) and hd_attr > 0 and hd_attr < D:
+                    if D % hd_attr != 0:
+                        raise ValueError(f"Per-head rmsnorm width {D} not divisible by head_dim {hd_attr}")
+                    M = M * (D // hd_attr)
+                    D = hd_attr
                 eps = float(node.attrs.get("eps", 1e-5))
                 dt = _tensor_npu_dtype(x_t)
                 row_b = elem_storage_bytes(D, dt)

@@ -935,6 +935,12 @@ class CloudNpuCodegen:
                 x_t, w_t = node.inputs[0], node.inputs[1]
                 out_t = node.outputs[0]
                 M, D = int(x_t.shape[0]), int(x_t.shape[1])
+                hd_attr = int(node.attrs.get("head_dim", 0) or 0)
+                if hd_attr > 0 and hd_attr < D:
+                    if D % hd_attr != 0:
+                        raise ValueError(f"Per-head rmsnorm width {D} not divisible by head_dim {hd_attr}")
+                    M = M * (D // hd_attr)
+                    D = hd_attr
                 eps = float(node.attrs.get("eps", 1e-5))
                 dt = _tensor_npu_dtype(x_t)
                 x_sram, _ = self._stage_tensor_to_sram(prog, x_t, arena, NpuEngine.VECTOR, event_id=0)

@@ -246,9 +246,128 @@ def test_4_multicore_reload_package_from_disk():
         print(f"\n[M4-Test4] 4-Core .aether_npu Package Zero-Recompile Reload Verified! Tokens={res2.generated_token_ids}")
 
 
+def test_5_qwen3_architecture_qk_norm_explicit_head_dim_and_multicore():
+    """
+    Verifies full Qwen3 architecture support across single-core & multi-core Cloud NPU:
+      1. Explicit `head_dim=64` decoupled from `hidden_size // num_heads` (`128 // 4 = 32`),
+         making `q_dim = 4*64 = 256 != hidden_size (128)` and `o_proj = [256, 128]`.
+      2. Per-head `Q-Norm` & `K-Norm` (`VEC_RMSNORM` before RoPE, zero new ISA opcodes)
+         verified numerically against pure-Python FP64 Golden (`err < 1e-5`).
+      3. `attention_bias=False` (no wasted bias DMA/add ops).
+      4. 1-core vs 4-core bit-exact token parity in both `fp32` and `w4a8`.
+      5. Non-special `added_tokens` (`<think>`, `</think>`) tokenized atomically before BPE.
+    """
+    from compiler.backend.npu_codegen import CloudNpuCodegen
+    from compiler.backend.npu_multicore_codegen import MultiCoreNpuCodegen
+    from compiler.frontend import Graph, OpNode, Tensor
+    from runtime.bpe_tokenizer import ByteLevelBPETokenizer
+    from runtime.npu_multicore_sim import MultiCoreNpuSimulator
+    from runtime.npu_simulator import AetherNpuSimulator
+
+    # Part A: Verify per-head RMSNorm (`head_dim=64` on `[S=4, D=256]`) vs FP64 Golden on 1-core & 4-core
+    S, H, HD = 4, 4, 64
+    D = H * HD
+    eps = 1e-6
+    rng = random.Random(303)
+    X = [rng.uniform(-1.5, 1.5) for _ in range(S * D)]
+    W = [rng.uniform(0.5, 1.5) for _ in range(HD)]
+    # Pure-Python FP64 Golden per-head RMSNorm
+    Y_gold = [0.0] * (S * D)
+    for row in range(S * H):
+        base = row * HD
+        ms = sum(X[base + i] * X[base + i] for i in range(HD)) / HD
+        inv = 1.0 / math.sqrt(ms + eps)
+        for i in range(HD):
+            Y_gold[base + i] = X[base + i] * inv * W[i]
+
+    g = Graph("qwen3_per_head_rmsnorm")
+    tx = Tensor("q", (S, D), dtype="float32")
+    tw = Tensor("q_norm_w", (HD,), dtype="float32")
+    ty = Tensor("q_normed", (S, D), dtype="float32")
+    tx.allocated_offset = 0
+    tw.allocated_offset = S * D * 4
+    ty.allocated_offset = S * D * 4 + HD * 4
+    g.add_input(tx); g.add_input(tw)
+    g.add_node(OpNode("rmsnorm", [tx, tw], [ty], name="q_norm", attrs={"eps": eps, "head_dim": HD}))
+    g.set_outputs([ty])
+    total_b = ty.allocated_offset + S * D * 4 + 256
+
+    art1 = CloudNpuCodegen(CloudNpuProfile(num_cores=1)).emit_graph(g)
+    sim1 = AetherNpuSimulator(CloudNpuProfile(num_cores=1), hbm_sim_bytes=total_b)
+    sim1.write_hbm_f32(tx.allocated_offset, X)
+    sim1.write_hbm_f32(tw.allocated_offset, W)
+    sim1.run_binary(art1.binary)
+    y1 = sim1.read_hbm_f32(ty.allocated_offset, S * D)
+    err1 = max(abs(a - b) for a, b in zip(y1, Y_gold))
+    assert err1 < 1e-5, f"1-core per-head RMSNorm error vs FP64 golden: {err1}"
+
+    art4 = MultiCoreNpuCodegen(CloudNpuProfile(num_cores=4)).emit_graph(g)
+    sim4 = MultiCoreNpuSimulator(CloudNpuProfile(num_cores=4), hbm_sim_bytes=total_b)
+    sim4.write_hbm_f32(tx.allocated_offset, X)
+    sim4.write_hbm_f32(tw.allocated_offset, W)
+    sim4.run_binaries(art4.core_binaries)
+    y4 = sim4.read_hbm_f32(ty.allocated_offset, S * D)
+    assert y1 == y4, "4-core per-head RMSNorm must be bit-exact with 1-core!"
+
+    # Part B: Full Qwen3-style multi-layer model (explicit head_dim=64, q_dim=256 != hidden=128, Q/K-Norm, no attn bias)
+    qwen3_mini = {
+        "model_type": "qwen3",
+        "vocab_size": 300,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "attention_bias": False,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "tie_word_embeddings": True,
+    }
+    with tempfile.TemporaryDirectory() as td:
+        for prec in ("fp32", "bf16", "w4a8"):
+            p1 = os.path.join(td, f"q3_{prec}_c1.aether_npu")
+            p4 = os.path.join(td, f"q3_{prec}_c4.aether_npu")
+            # For W4A8, disable SRAM-fusion on 1-core so both 1-core & 4-core use identical BK dynamic-quant tiles
+            use_fus = (prec != "w4a8")
+            rt1 = CloudNpuLLMRuntime.compile_and_package(
+                p1, qwen3_mini, precision=prec, prefill_buckets=(8,), max_seq_len=32, block_size=8,
+                profile=CloudNpuProfile(num_cores=1), synthetic_seed=99, enable_sram_fusion=use_fus,
+            )
+            rt4 = CloudNpuLLMRuntime.compile_and_package(
+                p4, qwen3_mini, precision=prec, prefill_buckets=(8,), max_seq_len=32, block_size=8,
+                profile=CloudNpuProfile(num_cores=4), synthetic_seed=99,
+            )
+            entries = rt1.manifest["weight_manifest"]["entries"]
+            assert "layer_0_attn_q_norm_weight" in entries and entries["layer_0_attn_q_norm_weight"]["shape"] == [64]
+            assert "layer_0_attn_k_norm_weight" in entries and entries["layer_0_attn_k_norm_weight"]["shape"] == [64]
+            assert "layer_0_attn_q_bias" not in entries, "attention_bias=False must omit Q/K/V biases!"
+            assert entries["layer_0_attn_q_weight"]["shape"] == [128, 256]
+            assert entries["layer_0_attn_out_weight"]["shape"] == [256, 128]
+
+            r1 = rt1.generate("Qwen3!", max_new_tokens=4, temperature=0.0, stop_on_eos=False)
+            r4 = rt4.generate("Qwen3!", max_new_tokens=4, temperature=0.0, stop_on_eos=False)
+            assert r1.generated_token_ids == r4.generated_token_ids, (
+                f"Qwen3 {prec} 1-core vs 4-core mismatch: {r1.generated_token_ids} vs {r4.generated_token_ids}"
+            )
+
+    # Part C: Verify non-special added tokens (`<think>`, `</think>`) encode atomically & decode cleanly
+    tok = ByteLevelBPETokenizer(
+        vocab={"<": 1, "think": 2, ">": 3, "/": 4, "hi": 5},
+        special_tokens={"<|im_start|>": 100, "<|im_end|>": 101},
+        added_tokens={"<think>": 200, "</think>": 201},
+    )
+    assert tok.encode("<think></think>") == [200, 201]
+    assert tok.decode([100, 200, 201, 101], skip_special_tokens=True) == "<think></think>"
+    cp = tok.format_chat_prompt("hi", enable_thinking=False)
+    assert cp.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    print(f"\n[M4-Test5] Qwen3 Architecture (head_dim!=hidden/H, Q/K-Norm err={err1:.2e}, 1c==4c, <think> atomic) PASSED!")
+
+
 if __name__ == "__main__":
     test_1_multicore_spmd_bit_exact_and_scaling_1_2_4_8_cores()
     test_2_full_24_layer_qwen2_5_0_5b_multicore_scaling_1_vs_4_vs_8_cores()
     test_3_2card_pcie_tp_bit_exact_and_chunked_comm_overlap_speedup()
     test_4_multicore_reload_package_from_disk()
+    test_5_qwen3_architecture_qk_norm_explicit_head_dim_and_multicore()
     print("\nALL M4 MULTI-CORE & MULTI-CARD PCIE TESTS PASSED!")

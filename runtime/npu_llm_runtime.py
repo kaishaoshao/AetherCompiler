@@ -69,6 +69,25 @@ QWEN2_5_0_5B_CONFIG: Dict[str, Any] = {
     "tie_word_embeddings": True,
 }
 
+# Official HuggingFace Qwen/Qwen3-0.6B architecture geometry
+# Note: explicit `head_dim=128` decouples `q_dim = 16*128 = 2048` from `hidden_size = 1024`,
+# adds per-head Q-Norm & K-Norm before RoPE, and disables attention biases (`attention_bias=False`).
+QWEN3_0_6B_CONFIG: Dict[str, Any] = {
+    "model_type": "qwen3",
+    "vocab_size": 151936,
+    "hidden_size": 1024,
+    "intermediate_size": 3072,
+    "num_hidden_layers": 28,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "attention_bias": False,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 1000000.0,
+    "max_position_embeddings": 40960,
+    "tie_word_embeddings": True,
+}
+
 
 def _dtype_to_ir_str(dt: str) -> str:
     d = dt.lower()
@@ -163,7 +182,8 @@ def _plan_unified_hbm_layout(
     num_layers = int(config["num_hidden_layers"])
     n_heads = int(config["num_attention_heads"])
     n_kv = int(config["num_key_value_heads"])
-    hd = hidden // n_heads
+    hd = int(config.get("head_dim", hidden // n_heads))
+    q_dim = n_heads * hd
     kv_dim = n_kv * hd
     num_blocks = (max_seq_len + block_size - 1) // block_size
     cache_slots = num_blocks * block_size
@@ -200,7 +220,7 @@ def _plan_unified_hbm_layout(
 
     # Region 3: HBM Activation Scratchpad (16 slots guarantees zero liveness aliasing in multi-core mode!)
     scratch_base = cursor
-    max_inter_bytes = align_up(_ir_tensor_bytes((max_prefill_bucket, max(hidden, inter)), act_ir), alignment)
+    max_inter_bytes = align_up(_ir_tensor_bytes((max_prefill_bucket, max(hidden, q_dim, inter)), act_ir), alignment)
     scratch_bytes = max(128 * 1024, 16 * max_inter_bytes)
     total_hbm = align_up(scratch_base + scratch_bytes, 4096)
 
@@ -240,15 +260,17 @@ def _build_qwen2_npu_graph_and_assign_hbm(
     num_layers = int(config["num_hidden_layers"])
     n_heads = int(config["num_attention_heads"])
     n_kv = int(config["num_key_value_heads"])
-    hd = hidden // n_heads
+    hd = int(config.get("head_dim", hidden // n_heads))
+    q_dim = n_heads * hd
     kv_dim = n_kv * hd
     eps = float(config.get("rms_norm_eps", 1e-6))
     blk_sz = hbm_layout.block_size
     num_blocks = (hbm_layout.max_seq_len + blk_sz - 1) // blk_sz
     cache_slots = num_blocks * blk_sz
     act_ir = hbm_layout.act_dtype
+    model_tag = str(config.get("model_type", "qwen2")).upper()
 
-    graph = Graph(f"Qwen2_NPU_{mode}_S{seq_len}_{precision}")
+    graph = Graph(f"{model_tag}_NPU_{mode}_S{seq_len}_{precision}")
 
     def _make_weight_tensor(name: str) -> Tuple[Tensor, Optional[Tensor], PackedWeightEntry]:
         ent = weight_manifest.entries[name]
@@ -352,15 +374,35 @@ def _build_qwen2_npu_graph_and_assign_hbm(
         norm1 = Tensor(f"{p}_input_norm_out", (seq_len, hidden), dtype=act_ir)
         graph.add_node(OpNode("rmsnorm", [h, w_in_rms], [norm1], name=f"{p}_input_norm", attrs={"eps": eps, "region": reg}))
 
-        # Q, K, V projections
-        q = _emit_linear(norm1, f"{p}_attn_q_weight", hidden, f"{p}_attn_q", bias_name=f"{p}_attn_q_bias")
+        # Q, K, V projections (`q_dim = n_heads * head_dim`, decoupled from `hidden` in Qwen3!)
+        q = _emit_linear(norm1, f"{p}_attn_q_weight", q_dim, f"{p}_attn_q", bias_name=f"{p}_attn_q_bias")
         k = _emit_linear(norm1, f"{p}_attn_k_weight", kv_dim, f"{p}_attn_k", bias_name=f"{p}_attn_k_bias")
         v = _emit_linear(norm1, f"{p}_attn_v_weight", kv_dim, f"{p}_attn_v", bias_name=f"{p}_attn_v_bias")
         for n in graph.nodes[-3:]:
             n.attrs["region"] = reg
 
+        # Optional per-head Q-Norm & K-Norm BEFORE RoPE (Qwen3 / Gemma2/3 architecture!)
+        q_norm_key = f"{p}_attn_q_norm_weight"
+        k_norm_key = f"{p}_attn_k_norm_weight"
+        if q_norm_key in weight_manifest.entries:
+            w_q_rms, _, _ = _make_weight_tensor(q_norm_key)
+            q_normed = Tensor(f"{p}_attn_q_norm_out", (seq_len, q_dim), dtype=act_ir)
+            graph.add_node(OpNode(
+                "rmsnorm", [q, w_q_rms], [q_normed],
+                name=f"{p}_attn_q_norm", attrs={"eps": eps, "head_dim": hd, "region": reg},
+            ))
+            q = q_normed
+        if k_norm_key in weight_manifest.entries:
+            w_k_rms, _, _ = _make_weight_tensor(k_norm_key)
+            k_normed = Tensor(f"{p}_attn_k_norm_out", (seq_len, kv_dim), dtype=act_ir)
+            graph.add_node(OpNode(
+                "rmsnorm", [k, w_k_rms], [k_normed],
+                name=f"{p}_attn_k_norm", attrs={"eps": eps, "head_dim": hd, "region": reg},
+            ))
+            k = k_normed
+
         # Q RoPE
-        q_rot = Tensor(f"{p}_attn_q_rope_out", (seq_len, hidden), dtype=act_ir)
+        q_rot = Tensor(f"{p}_attn_q_rope_out", (seq_len, q_dim), dtype=act_ir)
         graph.add_node(OpNode("rope", [q, cos_tab, sin_tab], [q_rot], name=f"{p}_attn_q_rope", attrs={"head_dim": hd, "region": reg}))
 
         # K RoPE + In-Place Paged KV Append
@@ -385,7 +427,7 @@ def _build_qwen2_npu_graph_and_assign_hbm(
                 name=f"{p}_v_append",
                 attrs={"region": reg},
             ))
-            ctx_out = Tensor(f"{p}_paged_attn_out", (seq_len, hidden), dtype=act_ir)
+            ctx_out = Tensor(f"{p}_paged_attn_out", (seq_len, q_dim), dtype=act_ir)
             graph.add_node(OpNode(
                 "paged_attention",
                 [q_rot, kc_out, vc_out, block_table, context_len_t],
@@ -405,7 +447,7 @@ def _build_qwen2_npu_graph_and_assign_hbm(
             graph.add_node(OpNode("rope", [k, cos_tab, sin_tab], [k_rot], name=f"{p}_attn_k_rope", attrs={"head_dim": hd, "region": reg}))
             graph.add_node(OpNode("paged_kv_append", [kc_in, k_rot, slot_mapping], [kc_out], name=f"{p}_k_append", attrs={"region": reg}))
             graph.add_node(OpNode("paged_kv_append", [vc_in, v, slot_mapping], [vc_out], name=f"{p}_v_append", attrs={"region": reg}))
-            ctx_out = Tensor(f"{p}_attn_sdpa_out", (seq_len, hidden), dtype=act_ir)
+            ctx_out = Tensor(f"{p}_attn_sdpa_out", (seq_len, q_dim), dtype=act_ir)
             graph.add_node(OpNode(
                 "attention",
                 [q_rot, k_rot, v],
@@ -454,8 +496,8 @@ def _build_qwen2_npu_graph_and_assign_hbm(
 
     graph.set_outputs([logits] + kv_outputs)
 
-    # Assign rotating 16-slot HBM scratch offsets (zero liveness conflict across all Qwen2 layers!)
-    slot_stride = align_up(_ir_tensor_bytes((hbm_layout.max_prefill_bucket, max(hidden, inter)), act_ir), 64)
+    # Assign rotating 16-slot HBM scratch offsets (zero liveness conflict across all Qwen2/Qwen3 layers!)
+    slot_stride = align_up(_ir_tensor_bytes((hbm_layout.max_prefill_bucket, max(hidden, q_dim, inter)), act_ir), 64)
     scratch_idx = 0
     for t in graph.get_all_tensors():
         if getattr(t, "allocated_offset", None) is None:
@@ -695,7 +737,7 @@ class CloudNpuLLMRuntime:
             k: (int(v[0]), int(v[1])) for k, v in manifest.get("decode_pc_regions", {}).items()
         }
 
-        head_dim = int(self.config["hidden_size"]) // int(self.config["num_attention_heads"])
+        head_dim = int(self.config.get("head_dim", int(self.config["hidden_size"]) // int(self.config["num_attention_heads"])))
         theta = float(self.config.get("rope_theta", 1000000.0))
         self._cos_tab, self._sin_tab = _build_rope_tables(hbm_layout.max_seq_len, head_dim, theta=theta)
 
@@ -1026,6 +1068,12 @@ class CloudNpuLLMRuntime:
         self.sim.write_hbm_f32(io["block_table"], [float(b) for b in range(num_blocks)])
 
         stop_ids = {self.tokenizer.eos_id}
+        cfg_eos = self.config.get("eos_token_id")
+        if isinstance(cfg_eos, int):
+            stop_ids.add(cfg_eos)
+        elif isinstance(cfg_eos, list):
+            for eid in cfg_eos:
+                stop_ids.add(int(eid))
         for sp_eos in ("<|im_end|>", "<|endoftext|>", "</s>"):
             if sp_eos in self.tokenizer.vocab:
                 stop_ids.add(int(self.tokenizer.vocab[sp_eos]))

@@ -58,12 +58,17 @@ class ByteLevelBPETokenizer:
         vocab: Dict[str, int],
         merges: Optional[Sequence[Tuple[str, str]]] = None,
         special_tokens: Optional[Dict[str, int]] = None,
+        added_tokens: Optional[Dict[str, int]] = None,
         eos_token: str = "<|endoftext|>",
         bos_token: str = "<|im_start|>",
     ):
         self.vocab: Dict[str, int] = dict(vocab)
         self.special_tokens: Dict[str, int] = dict(special_tokens or {})
+        self.added_tokens: Dict[str, int] = dict(added_tokens or {})
+        # All special tokens are also atomic added tokens during encode()
         for tok, tid in self.special_tokens.items():
+            self.added_tokens[tok] = int(tid)
+        for tok, tid in self.added_tokens.items():
             self.vocab[tok] = int(tid)
         self.id_to_token: Dict[int, str] = {int(v): k for k, v in self.vocab.items()}
         self.special_token_ids: Set[int] = {int(tid) for tid in self.special_tokens.values()}
@@ -89,9 +94,10 @@ class ByteLevelBPETokenizer:
         )
         self.unk_id: int = int(self.vocab.get("<unk>", 0))
 
-        # Precompile regex matching longest special tokens first
-        if self.special_tokens:
-            ordered = sorted(self.special_tokens.keys(), key=len, reverse=True)
+        # Precompile regex matching longest added tokens (both special=True and special=False,
+        # e.g. Qwen3 `<think>` / `</think>` / `<tool_call>`) atomically before BPE splitting!
+        if self.added_tokens:
+            ordered = sorted(self.added_tokens.keys(), key=len, reverse=True)
             self._special_re: Optional[re.Pattern] = re.compile(
                 "(" + "|".join(re.escape(t) for t in ordered) + ")"
             )
@@ -122,15 +128,17 @@ class ByteLevelBPETokenizer:
                 merges.append((str(item[0]), str(item[1])))
 
         special_tokens: Dict[str, int] = {}
+        added_tokens: Dict[str, int] = {}
         for entry in data.get("added_tokens", []):
             content = entry.get("content")
             tid = entry.get("id")
             if content is not None and tid is not None:
                 vocab[content] = int(tid)
+                added_tokens[content] = int(tid)
                 if entry.get("special", False):
                     special_tokens[content] = int(tid)
 
-        return cls(vocab=vocab, merges=merges, special_tokens=special_tokens)
+        return cls(vocab=vocab, merges=merges, special_tokens=special_tokens, added_tokens=added_tokens)
 
     @classmethod
     def from_pretrained(cls, model_dir: str, fallback_vocab_size: int = 151936) -> "ByteLevelBPETokenizer":
@@ -205,8 +213,8 @@ class ByteLevelBPETokenizer:
         for seg in segments:
             if not seg:
                 continue
-            if seg in self.special_tokens:
-                ids.append(self.special_tokens[seg])
+            if seg in self.added_tokens:
+                ids.append(self.added_tokens[seg])
                 continue
             for piece in _PRETOKEN_RE.findall(seg):
                 raw_bytes = piece.encode("utf-8")
@@ -255,13 +263,21 @@ class ByteLevelBPETokenizer:
         self,
         user_message: str,
         system_message: str = "You are a helpful AI assistant running on Aether Cloud NPU.",
+        enable_thinking: Optional[bool] = None,
     ) -> str:
-        """Formats a prompt using Qwen2.5 ChatML template."""
-        return (
+        """
+        Formats a prompt using Qwen2.5 / Qwen3 ChatML template.
+        For Qwen3, passing `enable_thinking=False` appends `<think>\\n\\n</think>\\n\\n`
+        per the official Qwen3 chat_template to skip internal reasoning tokens.
+        """
+        prompt = (
             f"<|im_start|>system\n{system_message}<|im_end|>\n"
             f"<|im_start|>user\n{user_message}<|im_end|>\n"
             f"<|im_start|>assistant\n"
         )
+        if enable_thinking is False:
+            prompt += "<think>\n\n</think>\n\n"
+        return prompt
 
     def save_tokenizer_json(self, path: str) -> None:
         """Serializes this tokenizer in standard HuggingFace `tokenizer.json` format."""

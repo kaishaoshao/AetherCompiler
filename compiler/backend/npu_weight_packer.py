@@ -633,9 +633,22 @@ def pack_qwen2_weights_to_hbm_bin(
     num_layers = int(config["num_hidden_layers"])
     num_heads = int(config["num_attention_heads"])
     num_kv_heads = int(config["num_key_value_heads"])
-    head_dim = hidden_size // num_heads
+    head_dim = int(config.get("head_dim", hidden_size // num_heads))
+    q_dim = num_heads * head_dim
     kv_dim = num_kv_heads * head_dim
     tie_emb = bool(config.get("tie_word_embeddings", True))
+    model_type = str(config.get("model_type", "qwen2")).lower()
+    has_attn_bias = bool(config.get("attention_bias", model_type == "qwen2"))
+    if safetensors_reader is not None:
+        # Respect actual checkpoint tensors for attention bias & Q/K-Norm
+        if not has_attn_bias and safetensors_reader.has_tensor("model.layers.0.self_attn.q_proj.bias"):
+            has_attn_bias = True
+        has_qk_norm = (
+            safetensors_reader.has_tensor("model.layers.0.self_attn.q_norm.weight")
+            and safetensors_reader.has_tensor("model.layers.0.self_attn.k_norm.weight")
+        )
+    else:
+        has_qk_norm = bool(config.get("qk_norm", model_type == "qwen3"))
 
     entries: Dict[str, PackedWeightEntry] = {}
     cursor = 0
@@ -729,13 +742,19 @@ def pack_qwen2_weights_to_hbm_bin(
             p = f"layer_{l}"
             hf_p = f"model.layers.{l}"
             _pack_one(f"{p}_input_norm_weight", [f"{hf_p}.input_layernorm.weight", f"{p}_input_norm_weight"], (hidden_size,), act_dtype, is_norm=True)
-            _pack_one(f"{p}_attn_q_weight", [f"{hf_p}.self_attn.q_proj.weight", f"{p}_attn_q_weight"], (hidden_size, hidden_size), lin_w_dtype, transpose_hf=True)
-            _pack_one(f"{p}_attn_q_bias", [f"{hf_p}.self_attn.q_proj.bias", f"{p}_attn_q_bias"], (hidden_size,), act_dtype, is_bias=True)
+            _pack_one(f"{p}_attn_q_weight", [f"{hf_p}.self_attn.q_proj.weight", f"{p}_attn_q_weight"], (hidden_size, q_dim), lin_w_dtype, transpose_hf=True)
+            if has_attn_bias:
+                _pack_one(f"{p}_attn_q_bias", [f"{hf_p}.self_attn.q_proj.bias", f"{p}_attn_q_bias"], (q_dim,), act_dtype, is_bias=True)
             _pack_one(f"{p}_attn_k_weight", [f"{hf_p}.self_attn.k_proj.weight", f"{p}_attn_k_weight"], (hidden_size, kv_dim), lin_w_dtype, transpose_hf=True)
-            _pack_one(f"{p}_attn_k_bias", [f"{hf_p}.self_attn.k_proj.bias", f"{p}_attn_k_bias"], (kv_dim,), act_dtype, is_bias=True)
+            if has_attn_bias:
+                _pack_one(f"{p}_attn_k_bias", [f"{hf_p}.self_attn.k_proj.bias", f"{p}_attn_k_bias"], (kv_dim,), act_dtype, is_bias=True)
             _pack_one(f"{p}_attn_v_weight", [f"{hf_p}.self_attn.v_proj.weight", f"{p}_attn_v_weight"], (hidden_size, kv_dim), lin_w_dtype, transpose_hf=True)
-            _pack_one(f"{p}_attn_v_bias", [f"{hf_p}.self_attn.v_proj.bias", f"{p}_attn_v_bias"], (kv_dim,), act_dtype, is_bias=True)
-            _pack_one(f"{p}_attn_out_weight", [f"{hf_p}.self_attn.o_proj.weight", f"{p}_attn_out_weight"], (hidden_size, hidden_size), lin_w_dtype, transpose_hf=True)
+            if has_attn_bias:
+                _pack_one(f"{p}_attn_v_bias", [f"{hf_p}.self_attn.v_proj.bias", f"{p}_attn_v_bias"], (kv_dim,), act_dtype, is_bias=True)
+            if has_qk_norm:
+                _pack_one(f"{p}_attn_q_norm_weight", [f"{hf_p}.self_attn.q_norm.weight", f"{p}_attn_q_norm_weight"], (head_dim,), act_dtype, is_norm=True)
+                _pack_one(f"{p}_attn_k_norm_weight", [f"{hf_p}.self_attn.k_norm.weight", f"{p}_attn_k_norm_weight"], (head_dim,), act_dtype, is_norm=True)
+            _pack_one(f"{p}_attn_out_weight", [f"{hf_p}.self_attn.o_proj.weight", f"{p}_attn_out_weight"], (q_dim, hidden_size), lin_w_dtype, transpose_hf=True)
             _pack_one(f"{p}_post_norm_weight", [f"{hf_p}.post_attention_layernorm.weight", f"{p}_post_norm_weight"], (hidden_size,), act_dtype, is_norm=True)
             _pack_one(f"{p}_mlp_gate_weight", [f"{hf_p}.mlp.gate_proj.weight", f"{p}_mlp_gate_weight"], (hidden_size, intermediate_size), lin_w_dtype, transpose_hf=True)
             _pack_one(f"{p}_mlp_up_weight", [f"{hf_p}.mlp.up_proj.weight", f"{p}_mlp_up_weight"], (hidden_size, intermediate_size), lin_w_dtype, transpose_hf=True)
@@ -744,9 +763,30 @@ def pack_qwen2_weights_to_hbm_bin(
         # 3. Final RMSNorm & LM Head
         _pack_one("norm_weight", ["model.norm.weight", "norm.weight", "norm_weight"], (hidden_size,), act_dtype, is_norm=True)
 
-        has_separate_lm = safetensors_reader is not None and (
-            safetensors_reader.has_tensor("lm_head.weight") or safetensors_reader.has_tensor("lm_head_weight")
-        )
+        has_separate_lm = False
+        if safetensors_reader is not None:
+            lm_cand = (
+                "lm_head.weight"
+                if safetensors_reader.has_tensor("lm_head.weight")
+                else ("lm_head_weight" if safetensors_reader.has_tensor("lm_head_weight") else None)
+            )
+            if lm_cand is not None:
+                if tie_emb:
+                    # Some HF checkpoints (e.g. Qwen3-0.6B) physically duplicate `lm_head.weight`
+                    # even when `tie_word_embeddings=True`. Deduplicate when bit-identical to save HBM!
+                    emb_cand = next(
+                        (c for c in ("model.embed_tokens.weight", "embed_tokens.weight", "embed_tokens_weight")
+                         if safetensors_reader.has_tensor(c)),
+                        None,
+                    )
+                    if emb_cand is not None:
+                        emb_raw, _, _ = safetensors_reader.read_raw_bytes(emb_cand)
+                        lm_raw, _, _ = safetensors_reader.read_raw_bytes(lm_cand)
+                        has_separate_lm = (emb_raw != lm_raw)
+                    else:
+                        has_separate_lm = True
+                else:
+                    has_separate_lm = True
         if tie_emb and not has_separate_lm:
             # Zero-copy weight tying! lm_head aliases embed_tokens [vocab, hidden] with transpose_b=True!
             entries["lm_head_weight"] = PackedWeightEntry(

@@ -50,7 +50,10 @@ def load_or_compile_real_qwen(
     with open(cfg_path, "r", encoding="utf-8") as f:
         config = json.load(f)
 
-    pkg_dir = os.path.join(package_root, f"qwen2_5_0_5b_{precision}_c{num_cores}.aether_npu")
+    model_slug = os.path.basename(os.path.normpath(model_dir)).lower().replace(".", "_").replace("-", "_")
+    if model_slug == "qwen2_5_0_5b_instruct":
+        model_slug = "qwen2_5_0_5b"  # Preserve cached Qwen2.5-0.5B packages
+    pkg_dir = os.path.join(package_root, f"{model_slug}_{precision}_c{num_cores}.aether_npu")
     manifest_path = os.path.join(pkg_dir, "manifest.json")
     if os.path.exists(manifest_path) and not force_recompile:
         t0 = time.perf_counter()
@@ -59,7 +62,8 @@ def load_or_compile_real_qwen(
         return rt
 
     profile = CloudNpuProfile(num_cores=num_cores)
-    print(f"[Compile] Compiling real Qwen2.5-0.5B-Instruct -> {pkg_dir} ({precision}, {num_cores}-core)...")
+    model_name = os.path.basename(os.path.normpath(model_dir))
+    print(f"[Compile] Compiling real {model_name} -> {pkg_dir} ({precision}, {num_cores}-core)...")
     t0 = time.perf_counter()
     rt = CloudNpuLLMRuntime.compile_and_package(
         output_package_dir=pkg_dir,
@@ -79,13 +83,22 @@ def load_or_compile_real_qwen(
     return rt
 
 
+def _format_prompt_for_model(rt: CloudNpuLLMRuntime, user_msg: str, enable_thinking: bool) -> str:
+    is_qwen3 = str(rt.config.get("model_type", "")).lower() == "qwen3"
+    return rt.tokenizer.format_chat_prompt(
+        user_msg,
+        enable_thinking=(enable_thinking if is_qwen3 else None),
+    )
+
+
 def run_single(args: argparse.Namespace) -> None:
     rt = load_or_compile_real_qwen(
         args.model_dir, args.package_dir, args.precision, args.cores,
         max_seq_len=args.max_seq_len, force_recompile=args.recompile,
     )
+    model_name = os.path.basename(os.path.normpath(args.model_dir))
     if args.interactive:
-        print("\n=== Interactive Chat on Aether Cloud NPU Simulator (type 'exit' to quit) ===")
+        print(f"\n=== Interactive Chat ({model_name}) on Aether Cloud NPU Simulator (type 'exit' to quit) ===")
         while True:
             try:
                 user_msg = input("\nUser> ").strip()
@@ -93,7 +106,7 @@ def run_single(args: argparse.Namespace) -> None:
                 break
             if not user_msg or user_msg.lower() in ("exit", "quit"):
                 break
-            chat_prompt = rt.tokenizer.format_chat_prompt(user_msg)
+            chat_prompt = _format_prompt_for_model(rt, user_msg, args.enable_thinking)
             res = rt.generate(
                 chat_prompt,
                 max_new_tokens=args.max_new_tokens,
@@ -102,11 +115,11 @@ def run_single(args: argparse.Namespace) -> None:
                 top_p=args.top_p,
                 repetition_penalty=args.repetition_penalty,
             )
-            print(f"Qwen2.5-0.5B ({args.precision}, {args.cores}c)> {res.generated_text}")
+            print(f"{model_name} ({args.precision}, {args.cores}c)> {res.generated_text}")
             print(f"  [NPU Sim] TTFT={res.sim_ttft_ms:.2f}ms | Decode={res.sim_avg_tpot_ms:.2f}ms/tok ({res.sim_decode_tok_s:.1f} tok/s)")
         return
 
-    chat_prompt = rt.tokenizer.format_chat_prompt(args.prompt)
+    chat_prompt = _format_prompt_for_model(rt, args.prompt, args.enable_thinking)
     res = rt.generate(
         chat_prompt,
         max_new_tokens=args.max_new_tokens,
@@ -117,7 +130,7 @@ def run_single(args: argparse.Namespace) -> None:
         save_decode_trace_path=args.trace_out,
     )
     print("\n" + "=" * 78)
-    print(f"Prompt ({len(res.prompt_token_ids)} tokens): {args.prompt}")
+    print(f"Model: {model_name} | Prompt ({len(res.prompt_token_ids)} tokens): {args.prompt}")
     print("-" * 78)
     print(f"Response ({len(res.generated_token_ids)} tokens):\n{res.generated_text}")
     print("-" * 78)
@@ -139,8 +152,9 @@ def run_compare(args: argparse.Namespace) -> None:
         ("w4a8", 4),
         ("w4a8", 8),
     ]
+    model_name = os.path.basename(os.path.normpath(args.model_dir))
     print("=" * 88)
-    print(" REAL HuggingFace Qwen/Qwen2.5-0.5B-Instruct on Aether Cloud NPU (64x64 MAC / 32MB SRAM)")
+    print(f" REAL HuggingFace {model_name} on Aether Cloud NPU (64x64 MAC / 32MB SRAM)")
     print("=" * 88)
     summary_rows = []
     for prec, nc in matrix:
@@ -150,7 +164,7 @@ def run_compare(args: argparse.Namespace) -> None:
         )
         w_mb = os.path.getsize(os.path.join(rt.package_dir, "weights.bin")) / (1024 * 1024)
         for tag, ptxt in prompts:
-            chat_p = rt.tokenizer.format_chat_prompt(ptxt)
+            chat_p = _format_prompt_for_model(rt, ptxt, args.enable_thinking)
             res = rt.generate(chat_p, max_new_tokens=args.max_new_tokens, temperature=0.0)
             print(f"\n[{prec.upper()} | {nc}-Core | {tag}] TTFT={res.sim_ttft_ms:.2f}ms | TPOT={res.sim_avg_tpot_ms:.2f}ms ({res.sim_decode_tok_s:.1f} tok/s)")
             print(f"  Answer: {res.generated_text.strip()}")
@@ -179,6 +193,7 @@ def main() -> None:
     ap.add_argument("--top-p", type=float, default=0.9)
     ap.add_argument("--repetition-penalty", type=float, default=1.05)
     ap.add_argument("--trace-out", default=None)
+    ap.add_argument("--enable-thinking", action="store_true", help="Enable Qwen3 <think>...</think> reasoning mode")
     ap.add_argument("--recompile", action="store_true")
     ap.add_argument("--compare", action="store_true")
     ap.add_argument("--interactive", action="store_true")
