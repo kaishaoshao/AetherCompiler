@@ -3,7 +3,8 @@
 #include "aether/Dialect/AetherR/AetherRDialect.h"
 #include "aether/Dialect/AetherSH/AetherSHDialect.h"
 
-#include "mlir/Transforms/DialectConversion.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 namespace aether {
 #define GEN_PASS_DEF_LEGALIZERELAXEDOPS
@@ -107,7 +108,8 @@ struct LegalizeMatmulPattern : public OpRewritePattern<r::MatmulOp> {
   }
 };
 
-/// 将 aether_r.reshape 中的 -1 推导维度解析为精确的 aether_sh 代数表达式。
+/// 将 aether_r.reshape 中的 -1 推导维度解析为精确的 aether_sh 代数表达式，
+/// 并原地传播精确类型到所有下游使用者（无需 unrealized_conversion_cast）。
 struct LegalizeReshapePattern : public OpRewritePattern<r::ReshapeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -170,13 +172,8 @@ struct LegalizeTransposePattern : public OpRewritePattern<r::TransposeOp> {
 };
 
 struct LegalizeRelaxedOpsPass
-    : public impl::LegalizeRelaxedOpsBase<LegalizeRelaxedOpsPass> {
+    : public aether::impl::LegalizeRelaxedOpsBase<LegalizeRelaxedOpsPass> {
   void runOnOperation() override {
-    ConversionTarget target(getContext());
-    target.addLegalDialect<AetherDialect, sh::AetherSHDialect>();
-    // 强制约束：本 Pass 结束后 IR 中不得残留任何 aether_r 算子
-    target.addIllegalDialect<r::AetherRDialect>();
-
     RewritePatternSet patterns(&getContext());
     patterns.add<LegalizeBinaryBroadcastPattern<r::AddOp, aether::AddOp>,
                  LegalizeBinaryBroadcastPattern<r::MulOp, aether::MulOp>,
@@ -184,7 +181,36 @@ struct LegalizeRelaxedOpsPass
                  LegalizeReshapePattern,
                  LegalizeTransposePattern>(&getContext());
 
-    if (failed(applyPartialConversion(getOperation(), target, std::move(patterns))))
+    if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns)))) {
+      signalPassFailure();
+      return;
+    }
+
+    // 刷新 aether.graph 的 function_type（若 -1 reshape 产物直接作为图输出）
+    Builder b(&getContext());
+    getOperation().walk([&](aether::GraphOp graphOp) {
+      if (graphOp.getBody().empty())
+        return;
+      Block &entry = graphOp.getBody().front();
+      if (auto outOp = dyn_cast_or_null<aether::OutputOp>(entry.getTerminator())) {
+        SmallVector<Type> inTypes(entry.getArgumentTypes().begin(),
+                                  entry.getArgumentTypes().end());
+        SmallVector<Type> outTypes(outOp.getOperandTypes().begin(),
+                                   outOp.getOperandTypes().end());
+        graphOp.setFunctionTypeAttr(
+            TypeAttr::get(b.getFunctionType(inTypes, outTypes)));
+      }
+    });
+
+    // 强制约束：本 Pass 结束后 IR 中不得残留任何 aether_r 算子
+    bool hasIllegal = false;
+    getOperation().walk([&](Operation *op) {
+      if (op->getDialect() && op->getDialect()->getNamespace() == "aether_r") {
+        op->emitOpError("unlegalized aether_r operation remains after LegalizeRelaxedOps");
+        hasIllegal = true;
+      }
+    });
+    if (hasIllegal)
       signalPassFailure();
   }
 };

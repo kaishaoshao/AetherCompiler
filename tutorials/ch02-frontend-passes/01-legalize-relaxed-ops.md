@@ -285,3 +285,14 @@ ctest --test-dir build -R "mlir_pos_legalize" --output-on-failure
 # Python 镜像端到端验证（包含 reshape(-1) 串联 transpose(-1) 类型传播验证）
 PYTHONPATH=python python3 -m pytest -v tests/python/test_frontend_end_to_end.py -k "legalize"
 ```
+
+---
+
+## MLIR-19 实测踩坑与验证记录 `[已验证]`
+
+在 Clang 19.1.7 + `libmlir-19-dev` 真实编译并运行 `tests/mlir/legalize_reshape_transpose.mlir` 时，有一个极具价值的 MLIR 工程坑点：
+
+- **坑点：`DialectConversion` 拒绝 `aether_r.reshape(-1)` 更改 SSA 返回值类型**
+  当 `aether_r.reshape` 的输出类型从 `[2, -1, 2]` 精化为 `[2, 4, 2]` 且下游存在 `aether_r.transpose` 使用者时，`applyPartialConversion` 要求为类型变更注册 `TypeConverter` 与 `UnrealizedConversionCast` 才允许存活。
+- **解法**：使用 `applyPatternsAndFoldGreedily` 原地完成全部模式重写并直接将精化后的 SSA 类型传播到所有使用者，紧接着遍历更新 `aether.graph` 的 `function_type`，最后显式遍历校验零 `aether_r` 方言残留（否则 `signalPassFailure()`）。
+- **实测验证**：`ctest --test-dir build --output-on-failure` 全部 **9/9 通过（0.30s）**，包含 `mlir_pos_legalize_broadcast_add`、`mlir_pos_legalize_reshape_transpose`、`mlir_pos_idempotent_pipeline` 与 5 项负向契约测试。

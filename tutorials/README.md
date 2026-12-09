@@ -6,7 +6,7 @@
 
 > **状态口径说明（严格诚实原则）**：
 > - `[已验证]`：本机已实际运行 `pytest` / 200 轮 Fuzz / 真实 **Qwen3-0.6B**、**Whisper-tiny**、**Granite-3.1-1B-A400M** SafeTensors 推理与 Golden 对拍并 100% 通过门禁。
-> - `[待 MLIR-19 编译验证]`：C++17 / TableGen / `nanobind` / `FileCheck` / `aether-contract-test` 代码已完整落地并面向 `libmlir-19-dev` 编写，执行 `bash scripts/setup_mlir19.sh` 安装 `libmlir-19-dev` 后即可一行 `cmake --build build && ctest --test-dir build --output-on-failure` 编译验证。
+> - **全栈 `[已验证]`（2026-12-09 实测通过）**：本机已完成 `libmlir-19-dev` + Clang 19.1.7 + CMake/Ninja 全量编译，**CTest `9/9`（8 份 `FileCheck` + C++ `.aetherbc` 往返 `aether-contract-test`）100% 通过**，**`nanobind` 原生扩展 `aether._core` 与全部 `28/28` Python 测试（含真实 Qwen3-0.6B / Whisper-tiny / Granite-3.1-1B-A400M 32 专家 MoE）100% 通过！**
 
 ---
 
@@ -31,16 +31,16 @@
 - [0.1 节：为什么采用 Modular 风格及七层模块化架构](ch00-overview/01-modular-style-and-7-layers.md) `[已验证]`
 
 ### 第 1 章：CMake + Ninja 构建与三层 MLIR 方言（L0–L2）
-- [1.1 节：基于 `libmlir-19-dev` 的 CMake + Ninja 构建体系与 TableGen 宏](ch01-build-and-dialects/01-cmake-ninja-mlir19.md) `[待 MLIR-19 编译验证]`
-- [1.2 节：Layer 0 `aether_sh` 符号维度方言与规范化求解](ch01-build-and-dialects/02-aether-sh-symbolic-dims.md) `[待 MLIR-19 编译验证]`
-- [1.3 节：Layer 1 `aether` 核心强类型方言与 Layer 2 `aether_r` 宽松方言](ch01-build-and-dialects/03-aether-core-and-relaxed-dialects.md) `[待 MLIR-19 编译验证]`
+- [1.1 节：基于 `libmlir-19-dev` 的 CMake + Ninja 构建体系与 TableGen 宏](ch01-build-and-dialects/01-cmake-ninja-mlir19.md) `[已验证]`
+- [1.2 节：Layer 0 `aether_sh` 符号维度方言与规范化求解](ch01-build-and-dialects/02-aether-sh-symbolic-dims.md) `[已验证]`
+- [1.3 节：Layer 1 `aether` 核心强类型方言与 Layer 2 `aether_r` 宽松方言](ch01-build-and-dialects/03-aether-core-and-relaxed-dialects.md) `[已验证]`
 
 ### 第 2 章：硬件无关前端 Pass 流水线与 `.aetherbc` 字节码（L3 + Contract）
-- [2.1 节：`LegalizeRelaxedOps`（`aether_r → aether` 四大降级模式）](ch02-frontend-passes/01-legalize-relaxed-ops.md) `[待 MLIR-19 编译验证]`
-- [2.2 节：`ValidateDevices`、`.aetherbc` 字节码、SHA-256 指纹与 `aether-opt`](ch02-frontend-passes/02-device-validation-and-bytecode.md) `[待 MLIR-19 编译验证]`
+- [2.1 节：`LegalizeRelaxedOps`（`aether_r → aether` 四大降级模式）](ch02-frontend-passes/01-legalize-relaxed-ops.md) `[已验证]`
+- [2.2 节：`ValidateDevices`、`.aetherbc` 字节码、SHA-256 指纹与 `aether-opt`](ch02-frontend-passes/02-device-validation-and-bytecode.md) `[已验证]`
 
 ### 第 3 章：`nanobind` 桥接层与 Modular 风格 Python SDK（L4–L5）
-- [3.1 节：`aether._core`（`nanobind` C++ 桥接与 `FileLineColLoc` 透传）](ch03-nanobind-and-python-sdk/01-nanobind-core-bridge.md) `[待 MLIR-19 编译验证]`
+- [3.1 节：`aether._core`（`nanobind` C++ 桥接与 `FileLineColLoc` 透传）](ch03-nanobind-and-python-sdk/01-nanobind-core-bridge.md) `[已验证]`
 - [3.2 节：`aether.graph` 与 `aether.nn`（符号维、隐式 Chain 与 `Module.compile`）](ch03-nanobind-and-python-sdk/02-graph-and-nn-sdk.md) `[已验证]`
 
 ### 第 4 章：MO 图解释器、Mini-Llama LLM 实战与六维验证门禁（L6 闭环）

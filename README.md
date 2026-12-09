@@ -15,7 +15,7 @@
   - **真实跨模态语音模型 — `openai/whisper-tiny`**（Conv1d + LayerNorm + GELU + 双符号 `dec_len / enc_len` Cross-Attention）：Encoder + Decoder 双图 `41.0 ms` 编译，双方 `Cosine Sim = 1.000000, Max Abs Diff = 0.00e+00`。
   - **Modular MAX 风格 `RealizationContext`**：同一份 `Tensor` 代码在 `EagerContext` / `LazyContext` / `GraphCompileContext` 三态间零改动切换。
   - **双工业黑盒导入器**：`torch.export`（保留 `torch.export.Dim`）与 `ONNX (Opset 14-21)`（含 `analyze_onnx_coverage` 覆盖率诊断门禁与符号 `Reshape([0, -1])` 消元）。
-- **商业级 CMake + Ninja + `libmlir-19-dev` 构建**：自动探测 `/usr/lib/llvm-19/lib/cmake/mlir`，含 `aether-opt`、`aether-contract-test`（`.aetherbc` 往返校验）、8 份 `FileCheck` 正负向用例与 `nanobind` 扩展 `aether._core`。
+- **商业级 CMake + Ninja + `libmlir-19-dev` 构建**：自动探测 `/usr/lib/llvm-19/lib/cmake/mlir`，含 `aether-opt`、`aether-contract-test`（`.aetherbc` 往返校验）、8 份 `FileCheck` 正负向用例与 `nanobind` 扩展 `aether._core`（已实测 `ctest 9/9` + `aether._core` 全部通过）。
 - **书籍化逐行注释代码精讲教程**：[tutorials/README.md](tutorials/README.md)（`ch00` ~ `ch07`，每节内嵌完整零省略代码与难点坑点剖析）。
 
 ---
@@ -28,7 +28,7 @@
 # 无第三方依赖模式（纯核心门禁 + Mini-Llama + Granite-MoE 符号图门禁）
 PYTHONPATH=python python3 -m pytest -v tests/python/
 
-# PyTorch + ONNX + SafeTensors 完整模式（全部 26 项全量门禁）
+# PyTorch + ONNX + SafeTensors 完整模式（全部 28 项全量门禁，含原生 C++ `aether._core`）
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
   /home/kaikai/work/venv-ta/bin/python3 -m pytest -v tests/python/
 ```

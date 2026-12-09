@@ -1,4 +1,5 @@
 #include "aether/Dialect/AetherSH/AetherSHDialect.h"
+#include "mlir/IR/Builders.h"
 
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -26,14 +27,14 @@ static Attribute tryCancelFactor(MLIRContext *ctx, Attribute expr,
                                  Attribute divisor) {
   if (expr == divisor)
     return ConstDimAttr::get(ctx, 1);
-  if (auto cExpr = dyn_cast<ConstDimAttr>(expr)) {
-    if (auto cDiv = dyn_cast<ConstDimAttr>(divisor)) {
+  if (auto cExpr = llvm::dyn_cast<ConstDimAttr>(expr)) {
+    if (auto cDiv = llvm::dyn_cast<ConstDimAttr>(divisor)) {
       if (cDiv.getValue() != 0 && (cExpr.getValue() % cDiv.getValue() == 0))
         return ConstDimAttr::get(ctx, cExpr.getValue() / cDiv.getValue());
     }
     return nullptr;
   }
-  if (auto e = dyn_cast<ExprDimAttr>(expr)) {
+  if (auto e = llvm::dyn_cast<ExprDimAttr>(expr)) {
     if (e.getKind() == "mul") {
       if (Attribute left = tryCancelFactor(ctx, e.getLhs(), divisor))
         return ExprDimAttr::getCanonical(ctx, "mul", left, e.getRhs());
@@ -46,8 +47,8 @@ static Attribute tryCancelFactor(MLIRContext *ctx, Attribute expr,
 
 Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
                                     Attribute lhs, Attribute rhs) {
-  auto cLhs = dyn_cast<ConstDimAttr>(lhs);
-  auto cRhs = dyn_cast<ConstDimAttr>(rhs);
+  auto cLhs = llvm::dyn_cast<ConstDimAttr>(lhs);
+  auto cRhs = llvm::dyn_cast<ConstDimAttr>(rhs);
 
   // 1. 常量折叠：两端均为静态维度时直接求值
   if (cLhs && cRhs) {
@@ -68,8 +69,8 @@ Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
     if (cLhs && !cRhs) {
       std::swap(lhs, rhs);
       std::swap(cLhs, cRhs);
-    } else if (auto sLhs = dyn_cast<SymDimAttr>(lhs)) {
-      if (auto sRhs = dyn_cast<SymDimAttr>(rhs)) {
+    } else if (auto sLhs = llvm::dyn_cast<SymDimAttr>(lhs)) {
+      if (auto sRhs = llvm::dyn_cast<SymDimAttr>(rhs)) {
         if (sRhs.getName() < sLhs.getName()) std::swap(lhs, rhs);
       }
     }
@@ -86,9 +87,9 @@ Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
 
   // 4. 结合律常量合并：mul(mul(x, c1), c2) -> mul(x, c1 * c2)
   if (kind == "mul") {
-    if (auto eLhs = dyn_cast<ExprDimAttr>(lhs)) {
+    if (auto eLhs = llvm::dyn_cast<ExprDimAttr>(lhs)) {
       if (eLhs.getKind() == "mul") {
-        if (auto cInner = dyn_cast<ConstDimAttr>(eLhs.getRhs())) {
+        if (auto cInner = llvm::dyn_cast<ConstDimAttr>(eLhs.getRhs())) {
           if (cRhs) {
             return ExprDimAttr::getCanonical(
                 ctx, "mul", eLhs.getLhs(),
@@ -102,9 +103,9 @@ Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
     }
   }
   if (kind == "add" && cRhs) {
-    if (auto eLhs = dyn_cast<ExprDimAttr>(lhs)) {
+    if (auto eLhs = llvm::dyn_cast<ExprDimAttr>(lhs)) {
       if (eLhs.getKind() == "add") {
-        if (auto cInner = dyn_cast<ConstDimAttr>(eLhs.getRhs())) {
+        if (auto cInner = llvm::dyn_cast<ConstDimAttr>(eLhs.getRhs())) {
           return ExprDimAttr::getCanonical(
               ctx, "add", eLhs.getLhs(),
               ConstDimAttr::get(ctx, cInner.getValue() + cRhs.getValue()));
@@ -124,7 +125,7 @@ Attribute ExprDimAttr::getCanonical(MLIRContext *ctx, StringRef kind,
 
 bool ShapeAttr::isStatic() const {
   return llvm::all_of(getDims(), [](Attribute d) {
-    auto c = dyn_cast<ConstDimAttr>(d);
+    auto c = llvm::dyn_cast<ConstDimAttr>(d);
     return c && c.getValue() >= 0;
   });
 }
@@ -155,8 +156,8 @@ FailureOr<ShapeAttr> ShapeAttr::broadcastShapes(ShapeAttr lhs, ShapeAttr rhs) {
       outDims[outIdx] = ld;
       continue;
     }
-    auto lc = dyn_cast<ConstDimAttr>(ld);
-    auto rc = dyn_cast<ConstDimAttr>(rd);
+    auto lc = llvm::dyn_cast<ConstDimAttr>(ld);
+    auto rc = llvm::dyn_cast<ConstDimAttr>(rd);
     if (lc && lc.getValue() == 1) {
       outDims[outIdx] = rd;
       continue;

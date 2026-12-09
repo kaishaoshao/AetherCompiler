@@ -13,7 +13,7 @@ module {
       !aether.tensor<#aether_sh.shape<[#aether_sh.const<2>, #aether_sh.const<8>]>, f32, #aether.device<"npu", 0>> ->
       !aether.tensor<#aether_sh.shape<[#aether_sh.const<2>, #aether_sh.const<-1>, #aether_sh.const<2>]>, f32, #aether.device<"npu", 0>>
     %1 = aether_r.transpose %0 {perm = array<i64: 0, -1, 1>} :
-      !aether.tensor<#aether_sh.shape<[#aether_sh.const<2>, #aether_sh.const<4>, #aether_sh.const<2>]>, f32, #aether.device<"npu", 0>> ->
+      !aether.tensor<#aether_sh.shape<[#aether_sh.const<2>, #aether_sh.const<-1>, #aether_sh.const<2>]>, f32, #aether.device<"npu", 0>> ->
       !aether.tensor<#aether_sh.shape<[#aether_sh.const<2>, #aether_sh.const<2>, #aether_sh.const<4>]>, f32, #aether.device<"npu", 0>>
     aether.output %1 : !aether.tensor<#aether_sh.shape<[#aether_sh.const<2>, #aether_sh.const<2>, #aether_sh.const<4>]>, f32, #aether.device<"npu", 0>>
   }) {

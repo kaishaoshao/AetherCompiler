@@ -1,4 +1,5 @@
 #include "aether/Dialect/Aether/AetherDialect.h"
+#include "mlir/IR/Builders.h"
 
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"

@@ -1,4 +1,5 @@
 #include "aether/Dialect/AetherR/AetherRDialect.h"
+#include "mlir/IR/Builders.h"
 
 #include "aether/Dialect/AetherR/AetherRDialect.cpp.inc"
 

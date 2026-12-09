@@ -24,10 +24,10 @@ using namespace mlir;
 namespace {
 
 /// 持有线程隔离的 MLIRContext 并预加载 L0/L1/L2 全部方言。
-struct PyContext {
+struct AetherPyContext {
   MLIRContext ctx;
 
-  PyContext() {
+  AetherPyContext() {
     ctx.getOrLoadDialect<aether::sh::AetherSHDialect>();
     ctx.getOrLoadDialect<aether::AetherDialect>();
     ctx.getOrLoadDialect<aether::r::AetherRDialect>();
@@ -66,13 +66,13 @@ static aether::sh::ShapeAttr buildShapeAttr(MLIRContext *ctx,
 
 /// 面向 Python 构图层的轻量 MLIR Builder，直接构造 aether_r / aether IR。
 struct PyGraphBuilder {
-  PyContext *pyCtx;
+  AetherPyContext *pyCtx;
   OwningOpRef<ModuleOp> module;
   aether::GraphOp graphOp;
   OpBuilder builder;
   std::vector<Value> values;
 
-  PyGraphBuilder(PyContext *ctx, const std::string &name,
+  PyGraphBuilder(AetherPyContext *ctx, const std::string &name,
                  const std::vector<std::string> &symParams)
       : pyCtx(ctx), builder(&ctx->ctx) {
     Location loc = builder.getUnknownLoc();
@@ -177,36 +177,52 @@ struct PyGraphBuilder {
   std::string dumpIR() const {
     std::string out;
     llvm::raw_string_ostream os(out);
-    module->print(os);
+    module.get().print(os);
     return out;
   }
 
   nb::bytes toBytecode() const {
     std::string out;
     llvm::raw_string_ostream os(out);
-    if (failed(aether::contract::writeAetherBytecode(*module, os)))
+    if (failed(aether::contract::writeAetherBytecode(module.get(), os)))
       throw std::runtime_error("Failed to write .aetherbc bytecode");
     os.flush();
     return nb::bytes(out.data(), out.size());
   }
 
   std::string contentDigest() const {
-    auto digest = aether::contract::computeContentDigest(*module);
+    auto digest = aether::contract::computeContentDigest(module.get());
     if (failed(digest))
       throw std::runtime_error("Failed to compute Aether content digest");
     return *digest;
   }
 };
 
+
+static nb::tuple verifyBytecode(AetherPyContext *pyCtx, const nb::bytes &data) {
+  llvm::StringRef ref(data.c_str(), data.size());
+  auto mod = aether::contract::readAetherBytecode(&pyCtx->ctx, ref);
+  if (!mod || failed(verify(*mod)))
+    throw std::runtime_error("Invalid or corrupt .aetherbc bytecode");
+  std::string irText;
+  llvm::raw_string_ostream os(irText);
+  mod->print(os);
+  os.flush();
+  auto digest = aether::contract::computeContentDigest(*mod);
+  if (failed(digest))
+    throw std::runtime_error("Failed to compute digest for reloaded bytecode");
+  return nb::make_tuple(irText, *digest);
+}
+
 } // namespace
 
 NB_MODULE(_core, m) {
   m.doc() = "Aether Frontend C++ MLIR Core (nanobind)";
 
-  nb::class_<PyContext>(m, "Context").def(nb::init<>());
+  nb::class_<AetherPyContext>(m, "Context").def(nb::init<>());
 
   nb::class_<PyGraphBuilder>(m, "GraphBuilder")
-      .def(nb::init<PyContext *, const std::string &, const std::vector<std::string> &>(),
+      .def(nb::init<AetherPyContext *, const std::string &, const std::vector<std::string> &>(),
            nb::keep_alive<1, 2>())
       .def("add_input_tensor", &PyGraphBuilder::addInputTensor)
       .def("emit_constant_external", &PyGraphBuilder::emitConstantExternal)
@@ -217,4 +233,6 @@ NB_MODULE(_core, m) {
       .def("dump_ir", &PyGraphBuilder::dumpIR)
       .def("to_bytecode", &PyGraphBuilder::toBytecode)
       .def("content_digest", &PyGraphBuilder::contentDigest);
+
+  m.def("verify_bytecode", &verifyBytecode);
 }

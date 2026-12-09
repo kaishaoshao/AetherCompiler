@@ -1,4 +1,5 @@
 #include "aether/Transforms/Passes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "aether/Dialect/Aether/AetherDialect.h"
 
 namespace aether {
@@ -22,7 +23,7 @@ static std::optional<DeviceRefAttr> getDeviceOfType(Type ty) {
 }
 
 struct ValidateDevicesPass
-    : public impl::ValidateDevicesBase<ValidateDevicesPass> {
+    : public aether::impl::ValidateDevicesBase<ValidateDevicesPass> {
   void runOnOperation() override {
     ModuleOp module = getOperation();
     bool hasError = false;

@@ -10,6 +10,7 @@ include "aether/Dialect/Aether/AetherTypes.td"
 include "mlir/IR/OpBase.td"
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 
 class Aether_Op<string mnemonic, list<Trait> traits = []>
     : Op<Aether_Dialect, mnemonic, traits>;

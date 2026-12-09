@@ -36,6 +36,16 @@ def Aether_TensorType : TypeDef<Aether_Dialect, "Tensor"> {
     "aether::DeviceRefAttr":$device,
     DefaultValuedParameter<"mlir::DictionaryAttr", "mlir::DictionaryAttr::get($_ctxt)">:$metadata
   );
+  let builders = [
+    TypeBuilder<(ins
+      "aether::sh::ShapeAttr":$shape,
+      "mlir::Type":$elementType,
+      "aether::DeviceRefAttr":$device
+    ), [{
+      return $_get($_ctxt, shape, elementType, device,
+                   mlir::DictionaryAttr::get($_ctxt));
+    }]>
+  ];
   let assemblyFormat = "`<` $shape `,` $elementType `,` $device (`,` $metadata^)? `>`";
 }
 
@@ -49,6 +59,16 @@ def Aether_BufferType : TypeDef<Aether_Dialect, "Buffer"> {
     "aether::DeviceRefAttr":$device,
     DefaultValuedParameter<"mlir::DictionaryAttr", "mlir::DictionaryAttr::get($_ctxt)">:$metadata
   );
+  let builders = [
+    TypeBuilder<(ins
+      "aether::sh::ShapeAttr":$shape,
+      "mlir::Type":$elementType,
+      "aether::DeviceRefAttr":$device
+    ), [{
+      return $_get($_ctxt, shape, elementType, device,
+                   mlir::DictionaryAttr::get($_ctxt));
+    }]>
+  ];
   let assemblyFormat = "`<` $shape `,` $elementType `,` $device (`,` $metadata^)? `>`";
 }
 

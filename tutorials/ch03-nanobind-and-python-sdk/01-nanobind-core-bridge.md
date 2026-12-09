@@ -296,3 +296,13 @@ NB_MODULE(_core, m) {
    - `std::strtoll("2d_dim", &endPtr, 10)` 会返回 `2` 并且把 `endPtr` 指向 `'d'`。因此**必须检查 `endPtr && *endPtr == '\0' && !d.empty()`**，才不会把数字开头的合法符号名错误解析为静态整数！
 4. **Phase 2 自动代码生成演进**：
    - 当前 Phase 1 手写 5 个 `emit_*` 方便读者看清原理；进入 Phase 2（100+ 算子）时，按 [docs/frontend/03_NANOBIND_AND_PYTHON_SDK.md](../../docs/frontend/03_NANOBIND_AND_PYTHON_SDK.md) 在构建期运行 `mlir-tblgen --dump-json` 自动生成全部 `emit_*` 绑定与 `.pyi` 类型存根。
+
+---
+
+## MLIR-19 + `nanobind` 实测踩坑与验证记录 `[已验证]`
+
+在 Clang 19.1.7 + Python 3.10 + `nanobind` 实际编译 `bindings/src/aether_core.cpp` 时需注意两个实战细节：
+
+1. **避免与 CPython 头文件符号冲突**：Python 3.10 标准头文件 `<context.h>` 定义了 `typedef struct _pycontextobject PyContext;`，因此本仓库将 C++ 上下文类命名为 `AetherPyContext`（暴露给 Python 仍为 `aether._core.Context`）。
+2. **闭环验证 `.aetherbc` 往返**：扩展模块额外暴露了 `verify_bytecode(ctx, data: bytes) -> (ir_text, sha256_digest)`，使 Python 侧可直接验证 C++ `readAetherBytecode + mlir::verify` 往返一致。
+3. **实测结果**：`tests/python/test_native_mlir_core.py` 2/2 通过（`0.04s`），验证了 `ML\xefR` 魔数、64 位 SHA-256 指纹幂等性与跨设备负向拒绝。
