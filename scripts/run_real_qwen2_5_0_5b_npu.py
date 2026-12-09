@@ -167,8 +167,8 @@ def run_compare(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run real Qwen2.5-0.5B-Instruct on Aether Cloud NPU Simulator")
-    ap.add_argument("--model-dir", default="/home/kaikai/models/Qwen2.5-0.5B-Instruct")
-    ap.add_argument("--package-dir", default="/home/kaikai/models/aether_npu_pkgs")
+    ap.add_argument("--model-dir", default="/home/kaikai/learn/models/Qwen2.5-0.5B-Instruct")
+    ap.add_argument("--package-dir", default="/home/kaikai/learn/models/aether_npu_pkgs")
     ap.add_argument("--precision", default="w4a8", choices=["bf16", "fp16", "w8a8", "w4a8", "w4a16"])
     ap.add_argument("--cores", type=int, default=4)
     ap.add_argument("--prompt", default="请用两句话介绍一下AI编译器和脉动阵列。")
