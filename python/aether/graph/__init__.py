@@ -1,10 +1,9 @@
-"""Layer 5 explicit Graph API."""
-
-from aether.graph.dim import AlgebraicDim, Dim, StaticDim, SymbolicDim, broadcast_shapes
+from aether.graph import ops
+from aether.graph.dim import AlgebraicDim, Dim, DimLike, StaticDim, SymbolicDim, broadcast_shapes
 from aether.graph.graph import BufferValue, ChainValue, Graph, TensorValue, Value
 from aether.graph.ir import GraphModuleIR, OpRecord
+from aether.graph.native_bridge import NativeMLIRArtifact, lower_ir_to_native_mlir
 from aether.graph.types import BufferType, ChainType, TensorType, Weight
-from aether.graph import ops
 
 __all__ = [
     "AlgebraicDim",
@@ -13,8 +12,10 @@ __all__ = [
     "ChainType",
     "ChainValue",
     "Dim",
+    "DimLike",
     "Graph",
     "GraphModuleIR",
+    "NativeMLIRArtifact",
     "OpRecord",
     "StaticDim",
     "SymbolicDim",
@@ -23,5 +24,6 @@ __all__ = [
     "Value",
     "Weight",
     "broadcast_shapes",
+    "lower_ir_to_native_mlir",
     "ops",
 ]

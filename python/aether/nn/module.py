@@ -1,15 +1,17 @@
-"""Layer 6 neural network Module framework (extended with LayerNorm, Conv1d, Conv2d)."""
+"""Layer 6 neural network Module framework (with native C++ MLIR-19 `.aetherbc` export & Conv2d)."""
 
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Mapping
 
 from aether.dtype import DType, DeviceRef
 from aether.graph import BufferType, Graph, GraphModuleIR, TensorType, TensorValue, Weight, ops
+from aether.graph.native_bridge import NativeMLIRArtifact, lower_ir_to_native_mlir
 
 
 class CompiledModel:
-    """前端编译产物封装：持有标准 Layer 1 `aether` IR，可导出文本/摘要或送入解释器。"""
+    """前端编译产物封装：持有标准 Layer 1 `aether` IR，支持一键导出原生 C++ MLIR-19 `.aetherbc` 字节码。"""
 
     def __init__(self, ir: GraphModuleIR):
         if not ir.is_legalized:
@@ -21,6 +23,32 @@ class CompiledModel:
 
     def content_digest(self) -> str:
         return self.ir.content_digest()
+
+    def export_native_mlir(
+        self,
+        *,
+        run_pipeline: bool = True,
+        specialize: Mapping[str, int] | None = None,
+        verify_roundtrip: bool = True,
+    ) -> NativeMLIRArtifact:
+        """经由原生 C++ MLIR-19 (`aether._core`) 编译、验证、可选符号特化并产出 `.aetherbc` 字节码。"""
+        return lower_ir_to_native_mlir(
+            self.ir,
+            run_pipeline=run_pipeline,
+            specialize=specialize,
+            verify_roundtrip=verify_roundtrip,
+        )
+
+    def export_aetherbc(
+        self,
+        output_path: str | Path,
+        *,
+        specialize: Mapping[str, int] | None = None,
+    ) -> NativeMLIRArtifact:
+        """将当前模型直接固化为交付给未来 NPU 中后端的 `.aetherbc` 二进制契约文件。"""
+        artifact = self.export_native_mlir(run_pipeline=True, specialize=specialize, verify_roundtrip=True)
+        artifact.save_bytecode(output_path)
+        return artifact
 
     def load_interpreter(self, weights: dict[str, Any]):
         from aether.interpreter import AetherInterpreter
@@ -144,6 +172,39 @@ class Conv1d(Module):
         w = ops.constant_external(self.weight)
         b = ops.constant_external(self.bias) if self.bias is not None else None
         return ops.conv1d(
+            x, w, b, stride=self.stride, padding=self.padding, dilation=self.dilation, groups=self.groups
+        )
+
+
+class Conv2d(Module):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int | tuple[int, int],
+        weight_name: str,
+        bias_name: str | None = None,
+        *,
+        stride: int | tuple[int, int] = 1,
+        padding: int | tuple[int, int] = 0,
+        dilation: int | tuple[int, int] = 1,
+        groups: int = 1,
+        dtype: DType = DType.f32,
+        device: DeviceRef | None = None,
+    ):
+        dev = device or DeviceRef.NPU(0)
+        kh, kw = (kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
+        self.stride = (stride, stride) if isinstance(stride, int) else stride
+        self.padding = (padding, padding) if isinstance(padding, int) else padding
+        self.dilation = (dilation, dilation) if isinstance(dilation, int) else dilation
+        self.groups = groups
+        self.weight = Weight(weight_name, dtype, (out_channels, in_channels // groups, kh, kw), device=dev)
+        self.bias = Weight(bias_name, dtype, (out_channels,), device=dev) if bias_name else None
+
+    def forward(self, x: TensorValue) -> TensorValue:
+        w = ops.constant_external(self.weight)
+        b = ops.constant_external(self.bias) if self.bias is not None else None
+        return ops.conv2d(
             x, w, b, stride=self.stride, padding=self.padding, dilation=self.dilation, groups=self.groups
         )
 

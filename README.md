@@ -2,61 +2,60 @@
 
 **面向未知 NPU 中后端的商业级、教程化、高度模块化 AI 编译器前端（Modular / MAX 架构风格）**
 
-`dev/frontend` 从零独立构建，专注于将各类白盒模型（**Qwen3**、**Granite-3.1 32-Expert MoE**、**Whisper**、**DeepSeek-MoE**、Mini-Llama）与黑盒生态（**`torch.export`**、**`ONNX (Opset 14-21)`**）统一下降到一个**强类型、符号化、硬件无关的标准图 IR 契约层（`aether` 方言 / `.aetherbc` MLIR Bytecode）**，并在芯片中后端尚未定型阶段，通过内置 `AetherInterpreter` / `AetherTorchInterpreter` 完成真实多模态与大规模 MoE 推理及六维正确性验证。
+`dev/frontend` 从零独立构建，将 **6 套真实开源模型权重（稠密 LLM / FP8 块量化 / W4A16 AWQ INT4 / 32 专家稀疏 MoE / 音频 Encoder-Decoder / 视觉 ViT）** 与 **双黑盒工业生态（`torch.export` / `ONNX Opset 14–21`）** 统一下降到由 **原生 C++17 MLIR-19** 校验并导出的唯一硬件无关契约层（`aether` 方言 / `.aetherbc` MLIR Bytecode）。
 
 ---
 
-## 核心特性
+## 核心特性与实测验证矩阵
 
-- **严格七层模块化架构**：`aether_sh`（L0 符号形状与结合律/公因子消元） → `aether` + `.aetherbc`（L1 强类型前后端唯一契约） → `aether_r`（L2 宽松接收层） → `Transforms`（L3 硬件无关 Pass） → `nanobind`（L4 自动绑定） → `aether.graph/nn/tensor`（L5 构图、模块库与三态 `RealizationContext`） → `models/importers/weights/interpreter/target`（L6 可插拔生态与验证层）。
-- **已实测通过的 3 套真实开源模型权重 + 2 套黑盒导入器**：
-  - **真实稠密 LLM — `Qwen/Qwen3-0.6B`**（28 层，QK-Norm + NeoX RoPE + GQA + KV Cache）：`104.5 ms` 编译，`Prefill & Decode Cosine Sim = 1.000000, Max Abs Diff = 0.00e+00`，真实续写 `'The capital of France is' -> ' Paris. ...'`。
-  - **真实 32 专家稀疏 MoE — `ibm-granite/granite-3.1-1b-a400m-instruct`**（24 层 × 32 专家 Top-8 + MuP Scaling + 融合 3D 专家权重）：仅 `657 ops / 219 外部权重`，`99.2 ms` 编译，`Prefill & Decode Cosine Sim = 1.000000 (Max Abs Diff = 1.91e-06)`，真实续写 `'The capital of France is' -> ' Paris.\nParagraph 0 states'`。
-  - **真实跨模态语音模型 — `openai/whisper-tiny`**（Conv1d + LayerNorm + GELU + 双符号 `dec_len / enc_len` Cross-Attention）：Encoder + Decoder 双图 `41.0 ms` 编译，双方 `Cosine Sim = 1.000000, Max Abs Diff = 0.00e+00`。
-  - **Modular MAX 风格 `RealizationContext`**：同一份 `Tensor` 代码在 `EagerContext` / `LazyContext` / `GraphCompileContext` 三态间零改动切换。
-  - **双工业黑盒导入器**：`torch.export`（保留 `torch.export.Dim`）与 `ONNX (Opset 14-21)`（含 `analyze_onnx_coverage` 覆盖率诊断门禁与符号 `Reshape([0, -1])` 消元）。
-- **商业级 CMake + Ninja + `libmlir-19-dev` 构建**：自动探测 `/usr/lib/llvm-19/lib/cmake/mlir`，含 `aether-opt`、`aether-contract-test`（`.aetherbc` 往返校验）、8 份 `FileCheck` 正负向用例与 `nanobind` 扩展 `aether._core`（已实测 `ctest 9/9` + `aether._core` 全部通过）。
-- **书籍化逐行注释代码精讲教程**：[tutorials/README.md](tutorials/README.md)（`ch00` ~ `ch07`，每节内嵌完整零省略代码与难点坑点剖析）。
+### 1. 严格七层模块化架构 + 原生 C++ MLIR-19 Single Source of Truth
+- **L0 `aether_sh`**：命名符号维、结合律常量合并、递归 `floordiv` 消元与 Rank-0 标量形状解析。
+- **L1 `aether` + `.aetherbc`**：强类型无隐式广播、显式设备与副作用 Chain、原生 `f8E4M3FN` 与 `aether.quant.dequantize` 量化契约。
+- **L2 `aether_r` → L3 `Transforms`**：`LegalizeRelaxedOps` + `EliminateIdentityOps`（含连续 `transpose` 融合）+ `SpecializeShapes`（`batch=1,seq_len=1` 静态特化）+ `ValidateDevices`。
+- **L4 `nanobind` (`aether._core`) → L5 `native_bridge` + `RealizationContext`**：Python SDK 构图一键下沉 C++ MLIR-19 产出无损往返 `.aetherbc`（`ML\xefR`）与 64 位 SHA-256 指纹。
+
+### 2. 已实测通过的 6 套真实开源模型 + 双黑盒导入器
+
+| 模型 / 模态 | 真实验证权重 | 原生 `.aetherbc` | Golden 精度对拍 / 实测输出 |
+| :--- | :--- | :---: | :--- |
+| **稠密 LLM** | `Qwen/Qwen3-0.6B` (28 层, QK-Norm) | 支持导出 | `CosSim=1.000000, MaxDiff=0.00e+00`, `'The capital of France is' -> ' Paris. ...'` |
+| **FP8 块量化 LLM** | `Qwen/Qwen3-0.6B-FP8` (F8_E4M3 128×128) | `41.5 KB` | `CosSim=1.000000, MaxDiff=0.00e+00`, `'The capital of France is' -> ' Paris. The capital of'` |
+| **W4A16 INT4 AWQ** | `Qwen/Qwen2.5-0.5B-Instruct-AWQ` (g=128) | `44.3 KB` | `CosSim=1.000000, MaxDiff=0.00e+00`, `'The capital of France is' -> ' Paris. The capital of'` |
+| **32 专家稀疏 MoE** | `ibm-granite/granite-3.1-1b-a400m-instruct` | 支持导出+特化 | `CosSim=1.000000, MaxDiff=1.91e-06`, `'The capital of France is' -> ' Paris.\nParagraph 0 states'` |
+| **语音 Encoder-Decoder** | `openai/whisper-tiny` (Conv1d + Cross-Attn) | 支持导出 | Encoder & Decoder 均 `CosSim=1.000000, MaxDiff=0.00e+00` |
+| **视觉 ViT** | `WinKawaks/vit-tiny-patch16-224` (Conv2d + Concat/Slice) | `17.7 KB` | Batch=1 `MaxDiff=0.00e+00`, Batch=2 `CosSim=1.000000` |
+| **黑盒生态导入** | `torch.export` + `ONNX` (Conv/BN 折叠/Concat/Slice/Gemm) | 支持导出 | 覆盖率门禁 + 多 Batch 动态形状 `CosSim=1.000000` |
 
 ---
 
-## 快速验证
+## 快速构建与全量验证
 
-### 1. 运行全量 Python 六维验证门禁（含 200 轮 Fuzz、Qwen3、Whisper、Granite-MoE、`torch.export` 与 `ONNX`）
+### 1. CMake + Ninja 编译 C++ MLIR-19 全栈并运行 `CTest`（11/11 通过）
 
 ```bash
-# 无第三方依赖模式（纯核心门禁 + Mini-Llama + Granite-MoE 符号图门禁）
-PYTHONPATH=python python3 -m pytest -v tests/python/
+bash scripts/setup_mlir19.sh
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir -DPython_EXECUTABLE=$(pwd)/.venv/bin/python3
+cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure
+```
 
-# PyTorch + ONNX + SafeTensors 完整模式（全部 28 项全量门禁，含原生 C++ `aether._core`）
+### 2. 运行全量 Python 验证门禁（33/33 通过，含 6 套真实权重 + 200 轮 Fuzz + 原生 `aether._core`）
+
+```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
   /home/kaikai/work/venv-ta/bin/python3 -m pytest -v tests/python/
 ```
 
-### 2. 运行三大真实开源模型端到端演示脚本
+### 3. 一键商业打包 CLI（产出 `.aetherbc` + `.mlir` + `.manifest.json`）
 
 ```bash
-# Qwen3-0.6B (Dense LLM)
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch05-real-models/run_qwen3_0_6b.py
-
-# Whisper-tiny (Audio Encoder + Text Decoder Cross-Attention)
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch06-cross-modal-and-onnx/run_whisper_tiny.py
-
-# Granite-3.1-1B-A400M-Instruct (24-Layer x 32-Expert Top-8 Sparse MoE)
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch07-real-moe/run_granite_moe.py
-```
-
-### 3. 安装 `libmlir-19-dev` 并用 CMake + Ninja 编译全部 C++ 方言、`aether-opt` 与 `aether._core`
-
-```bash
-bash scripts/setup_mlir19.sh
-source .venv/bin/activate
-cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPython_EXECUTABLE=$(which python3)
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
+PYTHONPATH=python .venv/bin/python3 -m aether.cli \
+  --model vit \
+  --model-dir /home/kaikai/learn/models/vit-tiny-patch16-224 \
+  --out-dir /tmp/aether_bundle \
+  --specialize batch=1
 ```
 
 ---
@@ -64,7 +63,7 @@ ctest --test-dir build --output-on-failure
 ## 文档与教程导航
 
 - **架构与模块设计规范**：[docs/frontend/](docs/frontend/)（`00_ARCHITECTURE_AND_LAYERING.md` ~ `05_ROADMAP_AND_TUTORIAL_PLAN.md`）
-- **书籍化逐行注释实战教程**：[tutorials/README.md](tutorials/README.md)（`ch00` ~ `ch07`）
+- **书籍化逐行注释实战教程**：[tutorials/README.md](tutorials/README.md)（`ch00` ~ `ch09`，全栈 `[已验证]`）
 
 ## License
 

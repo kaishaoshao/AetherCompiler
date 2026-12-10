@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-// Layer 1: Aether Core Strict Graph Operations (LLM + Audio + CV core set)
+// Layer 1: Aether Core Strict Graph Operations (LLM + MoE + Audio + Vision + Quant)
 // Strictly typed, zero implicit broadcasting, explicit weights & effect chains.
 //===----------------------------------------------------------------------===//
 
@@ -59,8 +59,22 @@ def Aether_AddOp : Aether_Op<"add", [Pure, SameOperandsAndResultType]> {
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
 }
 
+def Aether_SubOp : Aether_Op<"sub", [Pure, SameOperandsAndResultType]> {
+  let summary = "Strict elementwise subtraction (no implicit broadcasting)";
+  let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
+}
+
 def Aether_MulOp : Aether_Op<"mul", [Pure, SameOperandsAndResultType]> {
   let summary = "Strict elementwise multiplication (no implicit broadcasting)";
+  let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
+}
+
+def Aether_DivOp : Aether_Op<"div", [Pure, SameOperandsAndResultType]> {
+  let summary = "Strict elementwise division (no implicit broadcasting)";
   let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
   let results = (outs Aether_TensorType:$result);
   let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
@@ -105,7 +119,7 @@ def Aether_CastOp : Aether_Op<"cast", [Pure]> {
   let hasVerifier = 1;
 }
 
-// 4. 核心矩阵、归一化与跨模态卷积算子
+// 4. 核心矩阵、归一化、跨模态卷积与量化反量化契约算子
 def Aether_MatmulOp : Aether_Op<"matmul", [Pure]> {
   let summary = "Strict matrix multiplication (lhs[..., M, K] x rhs[..., K, N])";
   let arguments = (ins Aether_TensorType:$lhs, Aether_TensorType:$rhs);
@@ -123,20 +137,19 @@ def Aether_RMSNormOp : Aether_Op<"rms_norm", [Pure]> {
 }
 
 def Aether_LayerNormOp : Aether_Op<"layer_norm", [Pure]> {
-  let summary = "Standard LayerNorm over the last axis with explicit weight & bias";
+  let summary = "Standard LayerNorm over the last axis with explicit weight & optional bias";
   let arguments = (ins
     Aether_TensorType:$input,
     Aether_TensorType:$weight,
-    Aether_TensorType:$bias,
+    Optional<Aether_TensorType>:$bias,
     F32Attr:$eps
   );
   let results = (outs Aether_TensorType:$result);
-  let assemblyFormat = "$input `,` $weight `,` $bias attr-dict `:` `(` type($input) `,` type($weight) `,` type($bias) `)` `->` type($result)";
   let hasVerifier = 1;
 }
 
 def Aether_Conv1dOp : Aether_Op<"conv1d", [Pure]> {
-  let summary = "1D convolution in NCHW/NCL layout: [B, C_in, L] * [C_out, C_in/G, K]";
+  let summary = "1D convolution in NCL layout: [B, C_in, L] * [C_out, C_in/G, K]";
   let arguments = (ins
     Aether_TensorType:$input,
     Aether_TensorType:$weight,
@@ -165,6 +178,20 @@ def Aether_Conv2dOp : Aether_Op<"conv2d", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Aether_QuantDequantizeOp : Aether_Op<"quant.dequantize", [Pure]> {
+  let summary = "Hardware-agnostic low-bit dequantization contract (FP8 block / AWQ INT4 / W8)";
+  let arguments = (ins
+    Aether_TensorType:$qweight,
+    Aether_TensorType:$scales,
+    Optional<Aether_TensorType>:$zeros,
+    StrAttr:$scheme,
+    I64Attr:$bits,
+    DenseI64ArrayAttr:$group_shape
+  );
+  let results = (outs Aether_TensorType:$result);
+  let hasVerifier = 1;
+}
+
 def Aether_SoftmaxOp : Aether_Op<"softmax", [Pure, SameOperandsAndResultType]> {
   let summary = "Softmax along a normalized non-negative axis";
   let arguments = (ins Aether_TensorType:$input, I64Attr:$axis);
@@ -180,7 +207,7 @@ def Aether_EmbeddingOp : Aether_Op<"embedding", [Pure]> {
   let assemblyFormat = "$indices `,` $table attr-dict `:` `(` type($indices) `,` type($table) `)` `->` type($result)";
 }
 
-// 5. 视图与显式广播
+// 5. 视图、切片、拼接与显式广播
 def Aether_BroadcastToOp : Aether_Op<"broadcast_to", [Pure]> {
   let summary = "Explicit shape broadcast to a target symbolic shape";
   let arguments = (ins Aether_TensorType:$input);
@@ -199,6 +226,26 @@ def Aether_ReshapeOp : Aether_Op<"reshape", [Pure]> {
 def Aether_TransposeOp : Aether_Op<"transpose", [Pure]> {
   let summary = "Tensor transpose with explicit non-negative permutation";
   let arguments = (ins Aether_TensorType:$input, DenseI64ArrayAttr:$perm);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_ConcatOp : Aether_Op<"concat", [Pure]> {
+  let summary = "Concatenates tensors along a normalized non-negative axis";
+  let arguments = (ins Variadic<Aether_TensorType>:$inputs, I64Attr:$axis);
+  let results = (outs Aether_TensorType:$result);
+  let hasVerifier = 1;
+}
+
+def Aether_SliceOp : Aether_Op<"slice", [Pure]> {
+  let summary = "Slices a tensor along a single normalized axis [start, end)";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    I64Attr:$axis,
+    I64Attr:$start,
+    I64Attr:$end
+  );
   let results = (outs Aether_TensorType:$result);
   let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
   let hasVerifier = 1;

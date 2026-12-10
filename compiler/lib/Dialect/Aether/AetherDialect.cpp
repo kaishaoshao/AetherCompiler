@@ -89,17 +89,20 @@ LogicalResult RMSNormOp::verify() {
 LogicalResult LayerNormOp::verify() {
   auto inTy = cast<TensorType>(getInput().getType());
   auto wTy = cast<TensorType>(getWeight().getType());
-  auto bTy = cast<TensorType>(getBias().getType());
   auto resTy = cast<TensorType>(getResult().getType());
 
   if (inTy != resTy)
     return emitOpError("aether.layer_norm requires input and result types to match");
-  if (wTy.getShape().getRank() != 1 || bTy.getShape().getRank() != 1)
-    return emitOpError("aether.layer_norm weight and bias must be rank-1");
+  if (wTy.getShape().getRank() != 1)
+    return emitOpError("aether.layer_norm weight must be rank-1");
   auto inDims = inTy.getShape().getDims();
-  if (inDims.empty() || inDims.back() != wTy.getShape().getDims()[0] ||
-      inDims.back() != bTy.getShape().getDims()[0])
-    return emitOpError("aether.layer_norm weight/bias size must match input last dimension");
+  if (inDims.empty() || inDims.back() != wTy.getShape().getDims()[0])
+    return emitOpError("aether.layer_norm weight size must match input last dimension");
+  if (Value b = getBias()) {
+    auto bTy = cast<TensorType>(b.getType());
+    if (bTy.getShape().getRank() != 1 || inDims.back() != bTy.getShape().getDims()[0])
+      return emitOpError("aether.layer_norm bias size must match input last dimension");
+  }
   return success();
 }
 
@@ -130,6 +133,24 @@ LogicalResult Conv2dOp::verify() {
     return emitOpError("aether.conv2d stride, padding, and dilation must be 2-element arrays");
   if (getGroups() <= 0)
     return emitOpError("aether.conv2d groups must be positive");
+  return success();
+}
+
+LogicalResult QuantDequantizeOp::verify() {
+  auto qwTy = cast<TensorType>(getQweight().getType());
+  auto scTy = cast<TensorType>(getScales().getType());
+  auto resTy = cast<TensorType>(getResult().getType());
+  if (qwTy.getDevice() != scTy.getDevice() || qwTy.getDevice() != resTy.getDevice())
+    return emitOpError("aether.quant.dequantize operands and result must reside on the same device");
+  if (Value z = getZeros()) {
+    if (cast<TensorType>(z.getType()).getDevice() != qwTy.getDevice())
+      return emitOpError("aether.quant.dequantize zeros must reside on the same device");
+  }
+  int64_t bits = getBits();
+  if (bits != 4 && bits != 8)
+    return emitOpError("aether.quant.dequantize supports bits in {4, 8}, got ") << bits;
+  if (getScheme().empty())
+    return emitOpError("aether.quant.dequantize requires non-empty scheme");
   return success();
 }
 
@@ -165,5 +186,34 @@ LogicalResult TransposeOp::verify() {
       return emitOpError("aether.transpose requires a valid non-negative permutation of [0, rank)");
     seen[p] = true;
   }
+  return success();
+}
+
+LogicalResult ConcatOp::verify() {
+  if (getInputs().empty())
+    return emitOpError("aether.concat requires at least one input");
+  auto firstTy = cast<TensorType>(getInputs().front().getType());
+  int64_t rank = static_cast<int64_t>(firstTy.getShape().getRank());
+  int64_t axis = getAxis();
+  if (axis < 0 || axis >= rank)
+    return emitOpError("aether.concat axis out of range [0, rank)");
+  for (Value v : getInputs()) {
+    auto ty = cast<TensorType>(v.getType());
+    if (ty.getDevice() != firstTy.getDevice())
+      return emitOpError("aether.concat inputs must reside on the same device");
+    if (static_cast<int64_t>(ty.getShape().getRank()) != rank)
+      return emitOpError("aether.concat inputs must have identical rank");
+  }
+  return success();
+}
+
+LogicalResult SliceOp::verify() {
+  auto inTy = cast<TensorType>(getInput().getType());
+  int64_t rank = static_cast<int64_t>(inTy.getShape().getRank());
+  int64_t axis = getAxis();
+  if (axis < 0 || axis >= rank)
+    return emitOpError("aether.slice axis out of range [0, rank)");
+  if (getStart() < 0 || getEnd() <= getStart())
+    return emitOpError("aether.slice requires 0 <= start < end");
   return success();
 }

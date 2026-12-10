@@ -1,5 +1,5 @@
 # ==============================================================================
-# CTest 集成：C++ Contract 往返测试 + MLIR FileCheck 正/负向测试
+# CTest 集成：C++ Contract 往返测试 + MLIR FileCheck 正/负向/优化测试
 # ==============================================================================
 add_test(
   NAME aether_cpp_contract_roundtrip
@@ -12,6 +12,7 @@ if(FILECHECK_BIN)
     legalize_broadcast_add
     legalize_reshape_transpose
     idempotent_pipeline
+    opt_elim_identity_and_transpose
   )
   foreach(_t ${_positive_mlir_tests})
     add_test(
@@ -19,6 +20,11 @@ if(FILECHECK_BIN)
       COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/${_t}.mlir --aether-frontend-pipeline | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/${_t}.mlir"
     )
   endforeach()
+
+  add_test(
+    NAME mlir_opt_specialize_shapes
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_specialize_shapes.mlir --aether-specialize-shapes='bindings=batch=1,seq_len=1' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_specialize_shapes.mlir"
+  )
 
   set(_negative_mlir_tests
     validate_device_mismatch

@@ -1,4 +1,4 @@
-"""Zero-copy SafeTensors WeightRegistry with IR contract verification."""
+"""Zero-copy SafeTensors WeightRegistry with IR contract verification & FP8/INT4 preservation."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from aether.graph.ir import GraphModuleIR
-from aether.graph.types import TensorType
 
 
 class WeightRegistry:
-    """商业级大模型外部权重注册表（与计算图严格解耦，对接 SafeTensors mmap）。"""
+    """商业级大模型外部权重注册表（与计算图严格解耦，支持 SafeTensors FP32/BF16/FP8/AWQ-INT4）。"""
 
     def __init__(self, tensors: dict[str, Any]):
         self._tensors = tensors
@@ -26,18 +25,21 @@ class WeightRegistry:
         key_transform: Callable[[str], str] | None = None,
         transpose_2d_pred: Callable[[str], bool] | None = None,
         aliases: dict[str, str] | None = None,
+        preserve_fp8: bool = True,
     ) -> WeightRegistry:
         """加载单文件或分片 HuggingFace SafeTensors 目录。
 
-        Args:
-            model_dir: 包含 model.safetensors 或 model.safetensors.index.json 的目录。
-            dtype: 可选目标 torch.dtype（如 torch.float32 / torch.bfloat16）。
-            device: 目标加载设备（默认 "cpu"）。
-            key_transform: 可选权重名映射函数。
-            transpose_2d_pred: 返回 True 时将 HF [out, in] 权重转置为 Aether Linear [in, out]。
-            aliases: 共享权重别名（如 {"lm_head.weight": "model.embed_tokens.weight"}）。
+        preserve_fp8=True（默认）保证真实 FP8 权重（float8_e4m3fn / float8_e5m2）
+        在加载期不被提前反量化为 float32，而是保留为原生 FP8 张量交由 IR 中的
+        `aether.quant.dequantize` 显式处理！
         """
         from safetensors.torch import load_file
+        import torch
+
+        fp8_dtypes = tuple(
+            dt for dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None))
+            if dt is not None
+        )
 
         root = Path(model_dir)
         index_path = root / "model.safetensors.index.json"
@@ -56,7 +58,8 @@ class WeightRegistry:
             shard = load_file(str(p), device=device)
             for k, t in shard.items():
                 mapped = key_transform(k) if key_transform else k
-                if dtype is not None and t.is_floating_point():
+                is_fp8 = t.dtype in fp8_dtypes
+                if dtype is not None and t.is_floating_point() and not (preserve_fp8 and is_fp8):
                     t = t.to(dtype=dtype)
                 if transpose_2d_pred and transpose_2d_pred(mapped) and t.ndim == 2:
                     t = t.transpose(0, 1).contiguous()

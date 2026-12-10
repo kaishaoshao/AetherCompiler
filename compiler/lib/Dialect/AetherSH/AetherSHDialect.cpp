@@ -178,3 +178,26 @@ Attribute ShapeAttr::getNumElementsExpr() const {
     acc = ExprDimAttr::getCanonical(ctx, "mul", acc, d);
   return acc;
 }
+
+Attribute ShapeAttr::parse(AsmParser &parser, Type odsType) {
+  if (parser.parseLess())
+    return {};
+  SmallVector<Attribute> dims;
+  if (parser.parseCommaSeparatedList(AsmParser::Delimiter::Square, [&]() -> ParseResult {
+        Attribute d;
+        if (parser.parseAttribute(d))
+          return failure();
+        dims.push_back(d);
+        return success();
+      }))
+    return {};
+  if (parser.parseGreater())
+    return {};
+  return ShapeAttr::get(parser.getContext(), dims);
+}
+
+void ShapeAttr::print(AsmPrinter &printer) const {
+  printer << "<[";
+  llvm::interleaveComma(getDims(), printer, [&](Attribute d) { printer.printAttribute(d); });
+  printer << "]>";
+}

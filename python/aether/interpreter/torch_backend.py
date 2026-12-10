@@ -1,4 +1,4 @@
-"""High-performance PyTorch Execution Backend for Layer 1 `aether` IR (LLM + MoE + Audio/CV)."""
+"""High-performance PyTorch Execution Backend for Layer 1 `aether` IR (LLM + MoE + Audio/Vision + Quant)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,66 @@ def torch_compare(actual: Any, golden: Any) -> tuple[float, float]:
     cos = F.cosine_similarity(a, g, dim=0).item()
     diff = (a - g).abs().max().item()
     return float(cos), float(diff)
+
+
+def dequantize_reference(
+    qweight: Any,
+    scales: Any,
+    zeros: Any | None,
+    *,
+    scheme: str,
+    bits: int,
+    group_shape: list[int],
+    out_dtype: Any = None,
+) -> Any:
+    """硬件无关低比特量化契约 `aether.quant.dequantize` 的精确 PyTorch 参考实现。
+
+    支持：
+      - `fp8_block`      : Qwen3-FP8 / DeepSeek-V3 官方 2D 块量化 FP8 E4M3FN (`weight * repeat_2d(scale_inv)`)
+      - `awq_int4`       : AutoAWQ / Qwen2.5-AWQ 官方 GEMM INT4 打包格式 (`[0, 2, 4, 6, 1, 3, 5, 7]` 交织解包)
+      - `symmetric_int8` : W8 对称按通道/分组量化 (`qweight.float() * scales`)
+      - `affine_int4`    : 通用非对称分组 INT4 量化 (`(qweight - zeros) * scales`)
+    """
+    import torch
+
+    target_dt = out_dtype or torch.float32
+
+    if scheme == "fp8_block":
+        # qweight: [out, in] float8_e4m3fn; scales: [ceil(out/bh), ceil(in/bw)]
+        bh, bw = int(group_shape[0]), int(group_shape[1])
+        out_f, in_f = qweight.shape
+        sc = scales.float().repeat_interleave(bh, dim=0).repeat_interleave(bw, dim=1)
+        sc = sc[:out_f, :in_f]
+        return (qweight.float() * sc).to(target_dt)
+
+    if scheme == "awq_int4":
+        # AutoAWQ GEMM pack order: 8 个 4-bit 打包进 1 个 int32，位序为 [0, 2, 4, 6, 1, 3, 5, 7]
+        # qweight: [in_f, out_f // 8] int32, qzeros: [in_f // g, out_f // 8] int32, scales: [in_f // g, out_f]
+        assert zeros is not None, "awq_int4 requires qzeros"
+        g = int(group_shape[0])
+        shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], device=qweight.device, dtype=torch.int32)
+        qw_unpacked = ((qweight.unsqueeze(-1) >> shifts) & 0xF).reshape(qweight.shape[0], -1)
+        qz_unpacked = ((zeros.unsqueeze(-1) >> shifts) & 0xF).reshape(zeros.shape[0], -1)
+        qz_full = qz_unpacked.repeat_interleave(g, dim=0)[: qweight.shape[0]]
+        sc_full = scales.float().repeat_interleave(g, dim=0)[: qweight.shape[0]]
+        return ((qw_unpacked.float() - qz_full.float()) * sc_full).to(target_dt)
+
+    if scheme == "symmetric_int8":
+        sc = scales.float()
+        if sc.ndim == 1:
+            sc = sc.unsqueeze(-1)
+        elif sc.shape != qweight.shape:
+            g = int(group_shape[0])
+            sc = sc.repeat_interleave(g, dim=-1)[..., : qweight.shape[-1]]
+        return (qweight.float() * sc).to(target_dt)
+
+    if scheme == "affine_int4":
+        g = int(group_shape[0])
+        sc = scales.float().repeat_interleave(g, dim=-1)[..., : qweight.shape[-1]]
+        zf = zeros.float().repeat_interleave(g, dim=-1)[..., : qweight.shape[-1]] if zeros is not None else 0.0
+        return ((qweight.float() - zf) * sc).to(target_dt)
+
+    raise NotImplementedError(f"Unsupported quantization scheme: {scheme}")
 
 
 class AetherTorchInterpreter:
@@ -126,11 +186,19 @@ class AetherTorchInterpreter:
             )
             return [args[0] + args[1]]
 
+        if op.name == "aether.sub":
+            assert args[0].shape == args[1].shape
+            return [args[0] - args[1]]
+
         if op.name == "aether.mul":
             assert args[0].shape == args[1].shape, (
                 f"Strict aether.mul shape mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
             )
             return [args[0] * args[1]]
+
+        if op.name == "aether.div":
+            assert args[0].shape == args[1].shape
+            return [args[0] / args[1]]
 
         if op.name == "aether.scale":
             return [args[0] * float(op.attrs["factor"])]
@@ -199,6 +267,27 @@ class AetherTorchInterpreter:
             )
             return [out]
 
+        if op.name == "aether.quant.dequantize":
+            qw, sc = args[0], args[1]
+            zeros = args[2] if op.attrs.get("has_zeros", False) else None
+            res_ty = op.result_types[0]
+            assert isinstance(res_ty, TensorType)
+            dt_map = {
+                "f32": torch.float32,
+                "f16": torch.float16,
+                "bf16": torch.bfloat16,
+            }
+            out = dequantize_reference(
+                qw,
+                sc,
+                zeros,
+                scheme=str(op.attrs["scheme"]),
+                bits=int(op.attrs["bits"]),
+                group_shape=list(op.attrs["group_shape"]),
+                out_dtype=dt_map.get(res_ty.dtype.value, torch.float32),
+            )
+            return [out]
+
         if op.name == "aether.softmax":
             return [F.softmax(args[0].float(), dim=int(op.attrs["axis"])).to(args[0].dtype)]
 
@@ -219,6 +308,15 @@ class AetherTorchInterpreter:
 
         if op.name == "aether.transpose":
             return [args[0].permute(*op.attrs["perm"]).contiguous()]
+
+        if op.name == "aether.concat":
+            return [torch.cat(args, dim=int(op.attrs["axis"]))]
+
+        if op.name == "aether.slice":
+            axis = int(op.attrs["axis"])
+            start = int(op.attrs["start"])
+            end = int(op.attrs["end"])
+            return [args[0].narrow(axis, start, end - start)]
 
         if op.name == "aether.custom":
             sym = op.attrs["symbol"]

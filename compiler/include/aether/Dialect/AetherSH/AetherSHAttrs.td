@@ -57,7 +57,7 @@ def AetherSH_ExprDimAttr : AetherSH_Attr<"ExprDim", "expr"> {
 def AetherSH_ShapeAttr : AetherSH_Attr<"Shape", "shape"> {
   let summary = "Statically-ranked symbolic tensor shape";
   let parameters = (ins ArrayRefParameter<"mlir::Attribute">:$dims);
-  let assemblyFormat = "`<` `[` $dims `]` `>`";
+  let hasCustomAssemblyFormat = 1;
   let extraClassDeclaration = [{
     size_t getRank() const { return getDims().size(); }
     bool isStatic() const;

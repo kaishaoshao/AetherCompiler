@@ -12,15 +12,21 @@ from aether.nn import CompiledModel
 
 SUPPORTED_ONNX_OPS = frozenset({
     "Add",
+    "Sub",
     "Mul",
+    "Div",
     "MatMul",
     "Gemm",
     "Relu",
     "Gelu",
     "Conv",
+    "BatchNormalization",
     "LayerNormalization",
     "Reshape",
+    "Flatten",
     "Transpose",
+    "Concat",
+    "Slice",
     "Softmax",
     "Gather",
     "Constant",
@@ -99,6 +105,7 @@ def from_onnx(
     """将 ONNX (Opset 14-21) 模型统一下降到 Layer 1 `aether` IR + 外部权重字典。
 
     所有权重 (initializer) 自动转为 aether.constant.external（零内联），
+    BatchNormalization 自动常量折叠为等效仿射 scale*x + offset，
     动态维度 (dim_param) 自动映射为 #aether_sh.sym<...>。
     """
     import numpy as np
@@ -109,13 +116,11 @@ def from_onnx(
     model = _load_onnx_proto(model_or_path)
     graph_proto = model.graph
 
-    # 1. 提取全部 initializer 权重为 PyTorch Tensor（与计算图解耦）
     init_arrays: dict[str, np.ndarray] = {
         init.name: numpy_helper.to_array(init) for init in graph_proto.initializer
     }
     init_names = set(init_arrays.keys())
 
-    # 2. 识别用户输入（排除 initializer）并保留 ONNX 动态符号 dim_param
     user_inputs = []
     input_types: list[TensorType] = []
     for vi in graph_proto.input:
@@ -159,7 +164,7 @@ def from_onnx(
                 return val
             raise KeyError(f"ONNX value '{vname}' not found")
 
-        for node in graph_proto.node:
+        for node_idx, node in enumerate(graph_proto.node):
             op_t = node.op_type
             ins = list(node.input)
             outs = list(node.output)
@@ -173,8 +178,12 @@ def from_onnx(
                 env[outs[0]] = ops.constant_external(Weight(outs[0], a_dtype, tuple(arr.shape), device=dev))
             elif op_t == "Add":
                 env[outs[0]] = ops.add(get_val(ins[0]), get_val(ins[1]))
+            elif op_t == "Sub":
+                env[outs[0]] = ops.sub(get_val(ins[0]), get_val(ins[1]))
             elif op_t == "Mul":
                 env[outs[0]] = ops.mul(get_val(ins[0]), get_val(ins[1]))
+            elif op_t == "Div":
+                env[outs[0]] = ops.div(get_val(ins[0]), get_val(ins[1]))
             elif op_t == "MatMul":
                 env[outs[0]] = ops.matmul(get_val(ins[0]), get_val(ins[1]))
             elif op_t == "Gemm":
@@ -206,6 +215,25 @@ def from_onnx(
                 bias_val = get_val(ins[2]) if len(ins) > 2 and ins[2] else None
                 eps = float(_get_attr(node, "epsilon", 1e-5))
                 env[outs[0]] = ops.layer_norm(x_val, scale_val, bias_val, eps=eps)
+            elif op_t == "BatchNormalization":
+                # 推理态 BatchNorm 常量折叠为仿射变换：y = x * eff_scale + eff_bias
+                x_val = get_val(ins[0])
+                gamma = const_arrays[ins[1]].astype(np.float32)
+                beta = const_arrays[ins[2]].astype(np.float32)
+                mean = const_arrays[ins[3]].astype(np.float32)
+                var = const_arrays[ins[4]].astype(np.float32)
+                eps = float(_get_attr(node, "epsilon", 1e-5))
+                inv_std = 1.0 / np.sqrt(var + eps)
+                eff_s = (gamma * inv_std).astype(np.float32)
+                eff_b = (beta - mean * eff_s).astype(np.float32)
+                bcast_shape = (1, eff_s.shape[0]) + (1,) * (x_val.type.rank - 2)
+                s_name = f"__bn_{node_idx}_scale"
+                b_name = f"__bn_{node_idx}_bias"
+                weights[s_name] = torch.from_numpy(eff_s.reshape(bcast_shape))
+                weights[b_name] = torch.from_numpy(eff_b.reshape(bcast_shape))
+                s_val = ops.constant_external(Weight(s_name, DType.f32, bcast_shape, device=dev))
+                b_val = ops.constant_external(Weight(b_name, DType.f32, bcast_shape, device=dev))
+                env[outs[0]] = ops.add(ops.mul(x_val, s_val), b_val)
             elif op_t == "Conv":
                 x_val, w_val = get_val(ins[0]), get_val(ins[1])
                 b_val = get_val(ins[2]) if len(ins) > 2 and ins[2] else None
@@ -228,16 +256,27 @@ def from_onnx(
                     )
                 else:
                     raise NotImplementedError(f"ONNX Conv rank {x_val.type.rank} not supported")
+            elif op_t == "Flatten":
+                from aether.graph.dim import AlgebraicDim, Dim, StaticDim
+                x_val = get_val(ins[0])
+                axis = int(_get_attr(node, "axis", 1))
+                if axis < 0:
+                    axis += x_val.type.rank
+                d0: Dim = StaticDim(1)
+                for d in x_val.type.shape[:axis]:
+                    d0 = AlgebraicDim.canonical("mul", d0, d)
+                d1: Dim = StaticDim(1)
+                for d in x_val.type.shape[axis:]:
+                    d1 = AlgebraicDim.canonical("mul", d1, d)
+                env[outs[0]] = ops.reshape(x_val, [d0, d1])
             elif op_t == "Reshape":
                 x_val = get_val(ins[0])
                 if ins[1] not in const_arrays:
                     raise ValueError(f"ONNX Reshape requires constant shape tensor: {ins[1]}")
                 raw_shape = [int(v) for v in const_arrays[ins[1]].tolist()]
-                # ONNX 约定 0 表示沿用输入对应维（包括符号维！）
                 resolved = [
                     x_val.type.shape[idx] if v == 0 else v for idx, v in enumerate(raw_shape)
                 ]
-                # 若存在 -1 且总元素数符号表达式能通过公因子消元化简，提前求解供下游 Matmul 静态检查
                 if -1 in resolved:
                     from aether.graph.dim import AlgebraicDim, Dim, StaticDim
                     neg_idx = resolved.index(-1)
@@ -248,13 +287,24 @@ def from_onnx(
                     for i, v in enumerate(resolved):
                         if i != neg_idx:
                             known = AlgebraicDim.canonical("mul", known, Dim.of(v))
-                    inferred = AlgebraicDim.canonical("floordiv", total, known)
-                    resolved[neg_idx] = inferred
+                    resolved[neg_idx] = AlgebraicDim.canonical("floordiv", total, known)
                 env[outs[0]] = ops.reshape(x_val, resolved)
             elif op_t == "Transpose":
                 x_val = get_val(ins[0])
                 perm = list(_get_attr(node, "perm", list(reversed(range(x_val.type.rank)))))
                 env[outs[0]] = ops.transpose(x_val, perm)
+            elif op_t == "Concat":
+                axis = int(_get_attr(node, "axis", 0))
+                env[outs[0]] = ops.concat([get_val(i) for i in ins], axis=axis)
+            elif op_t == "Slice":
+                x_val = get_val(ins[0])
+                starts = [int(v) for v in const_arrays[ins[1]].tolist()]
+                ends = [int(v) for v in const_arrays[ins[2]].tolist()]
+                axes = [int(v) for v in const_arrays[ins[3]].tolist()] if len(ins) > 3 and ins[3] else list(range(len(starts)))
+                cur = x_val
+                for ax, st, en in zip(axes, starts, ends):
+                    cur = ops.slice_axis(cur, ax, st, en)
+                env[outs[0]] = cur
             elif op_t == "Softmax":
                 axis = int(_get_attr(node, "axis", -1))
                 env[outs[0]] = ops.softmax(get_val(ins[0]), axis=axis)

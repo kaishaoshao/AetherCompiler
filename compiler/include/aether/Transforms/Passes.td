@@ -16,6 +16,36 @@ def LegalizeRelaxedOps : Pass<"aether-legalize-relaxed", "mlir::ModuleOp"> {
   ];
 }
 
+def EliminateIdentityOps : Pass<"aether-elim-identity", "mlir::ModuleOp"> {
+  let summary = "Eliminate redundant identity broadcast/reshape/transpose/scale/cast ops and fuse consecutive transposes";
+  let description = [{
+    Hardware-agnostic graph cleanup pass that removes no-op broadcast_to,
+    identity reshape/transpose/cast, scale(1.0), and composes back-to-back
+    aether.transpose(aether.transpose(x, p1), p2) into a single transpose (or x).
+  }];
+  let dependentDialects = [
+    "::aether::AetherDialect",
+    "::aether::sh::AetherSHDialect"
+  ];
+}
+
+def SpecializeShapes : Pass<"aether-specialize-shapes", "mlir::ModuleOp"> {
+  let summary = "Specialize symbolic #aether_sh.sym dimensions to concrete static integers";
+  let description = [{
+    Substitutes named symbolic dimensions (e.g. `bindings="batch=1,seq_len=1"`)
+    across all TensorType/BufferType/GraphOp signatures, folds #aether_sh.expr
+    via ExprDimAttr::getCanonical, and removes bound symbols from sym_params.
+  }];
+  let options = [
+    Option<"bindings", "bindings", "std::string", "\"\"",
+           "Comma-separated sym=val bindings, e.g. batch=1,seq_len=1">
+  ];
+  let dependentDialects = [
+    "::aether::AetherDialect",
+    "::aether::sh::AetherSHDialect"
+  ];
+}
+
 def ValidateDevices : Pass<"aether-validate-devices", "mlir::ModuleOp"> {
   let summary = "Verify device placement consistency across all aether ops";
   let description = [{

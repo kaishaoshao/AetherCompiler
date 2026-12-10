@@ -1,12 +1,11 @@
-# 《Aether AI 编译器前端开发实战：从三层 MLIR 方言到多模态与 32 专家 MoE 端到端闭环》全书目录
+# 《Aether AI 编译器前端开发实战：从三层 MLIR 方言到全模态、量化与 32 专家 MoE 原生 `.aetherbc` 商业闭环》全书目录
 
-更新日期：2026-12-09。
+更新日期：2026-12-10。
 
-这是一套面向 AI 芯片 / 编译器前端工程师的**“商业单核 × 书籍化逐行注释代码精讲”**实战教程。全书直接基于本仓库 `compiler/`、`bindings/`、`python/aether/` 的真实商业代码底座编写，目标是在**芯片 NPU 中后端架构尚未定型**的前提下，从零搭建一套 Modular (MAX) 风格的强类型图编译器前端，将白盒模型（**Qwen3**、**Granite-3.1 32-Expert MoE**、**Whisper**、**DeepSeek-MoE**、Mini-Llama）与黑盒生态（**`torch.export`**、**`ONNX (Opset 14-21)`**）统一下降到唯一的硬件无关契约层（`aether` 方言 / `.aetherbc` 字节码），并跑通三款真实开源权重推理与六维正确性验证门禁。
+这是一套面向 AI 芯片 / 编译器前端工程师的**“商业单核 × 书籍化逐行注释代码精讲”**实战教程。全书直接基于本仓库 `compiler/`、`bindings/`、`python/aether/` 的真实商业代码底座编写，目标是在**芯片 NPU 中后端架构尚未定型**的前提下，从零搭建一套 Modular (MAX) 风格的强类型图编译器前端，将 6 大真实开源模型家族（**Qwen3**、**Qwen3-FP8**、**Qwen2.5-AWQ INT4**、**Granite-3.1 32-Expert MoE**、**Whisper**、**ViT**）与双黑盒工业生态（**`torch.export`**、**`ONNX (Opset 14-21)`**）统一下降到唯一的原生 C++ MLIR-19 硬件无关契约层（`aether` 方言 / `.aetherbc` 字节码）。
 
-> **状态口径说明（严格诚实原则）**：
-> - `[已验证]`：本机已实际运行 `pytest` / 200 轮 Fuzz / 真实 **Qwen3-0.6B**、**Whisper-tiny**、**Granite-3.1-1B-A400M** SafeTensors 推理与 Golden 对拍并 100% 通过门禁。
-> - **全栈 `[已验证]`（2026-12-09 实测通过）**：本机已完成 `libmlir-19-dev` + Clang 19.1.7 + CMake/Ninja 全量编译，**CTest `9/9`（8 份 `FileCheck` + C++ `.aetherbc` 往返 `aether-contract-test`）100% 通过**，**`nanobind` 原生扩展 `aether._core` 与全部 `28/28` Python 测试（含真实 Qwen3-0.6B / Whisper-tiny / Granite-3.1-1B-A400M 32 专家 MoE）100% 通过！**
+> **全栈 `[已验证]`（2026-12-10 实测通过）**：
+> 本机已完成 `libmlir-19-dev` + Clang 19.1.7 + CMake/Ninja 全量编译，**CTest `11/11`（10 份 `FileCheck` 含恒等消除/形状特化优化 Pass + C++ `.aetherbc` 往返 `aether-contract-test`）100% 通过**，**原生 C++ `nanobind` 扩展 `aether._core` 全算子合流与全部 `33/33` Python 测试（含 6 套真实开源模型 SafeTensors 端到端推理与 Golden 对拍）100% 通过！**
 
 ---
 
@@ -21,7 +20,9 @@
 | **Ch04** | `aether.interpreter`、`PrecisionDebugger`、Mini-Llama 闭环与六维验证门禁（含 200 轮 Fuzz）。 | Ch05 接入 PyTorch 加速后端、SafeTensors、真实最新 `Qwen3-0.6B`、DeepSeek-MoE 与 `torch.export`。 |
 | **Ch05** | 真实 **Qwen3-0.6B** 推理吐字与对拍、**DeepSeek-MoE** 稀疏路由、**`torch.export`** 统一降阶。 | Ch06 扩展三态 `RealizationContext`、`ONNX` 导入器与跨模态语音模型。 |
 | **Ch06** | `Eager/Lazy/GraphCompile` 三态统一 `Tensor`、`ONNX` 覆盖率分析与导入、真实 **Whisper-tiny** 双图协同。 | Ch07 实战 24 层 × 32 专家真实 MoE 大模型 `Granite-3.1-1B-A400M`。 |
-| **Ch07** | 真实 **Granite-3.1-1B-A400M**（32 专家 Top-8 + MuP Scaling）端到端生成与对拍闭环。 | 芯片微架构冻结后，中后端直接消费 `.aetherbc` 契约无缝接入。 |
+| **Ch07** | 真实 **Granite-3.1-1B-A400M**（32 专家 Top-8 + MuP Scaling）端到端生成与对拍闭环。 | Ch08 将全算子合流到原生 C++ MLIR-19 `.aetherbc` 并落地 FP8/AWQ 量化契约。 |
+| **Ch08** | 原生 C++ `native_bridge` + 真实 **Qwen3-0.6B-FP8** & **Qwen2.5-0.5B-AWQ INT4** 端到端吐字与 `.aetherbc`。 | Ch09 落地 L3 硬件无关优化 Pass、公共积木库、真实 **ViT-tiny** 与 `aether-compile` CLI。 |
+| **Ch09** | `EliminateIdentityOps` + `SpecializeShapes`、公共积木、真实 **ViT-tiny**、扩展 ONNX 与 `aether-compile` CLI。 | 芯片微架构冻结后，中后端直接消费 `.aetherbc + manifest.json` 无缝对接。 |
 
 ---
 
@@ -58,3 +59,9 @@
 
 ### 第 7 章：真实 32 专家稀疏 MoE 端到端实战（`Granite-3.1-1B-A400M`）
 - [7.1 节：真实 32 专家稀疏 MoE 端到端实战（`ibm-granite/granite-3.1-1b-a400m-instruct`）](ch07-real-moe/01-granite-32-expert-moe-end-to-end.md) `[已验证]`
+
+### 第 8 章：原生 C++ MLIR-19 全算子合流与低比特量化实战（`FP8` & `AWQ INT4`）
+- [8.1 节：原生 C++ MLIR-19 全算子合流与低比特量化实战（`Qwen3-0.6B-FP8` & `Qwen2.5-0.5B-AWQ`）](ch08-native-mlir-and-quantization/01-native-mlir-bridge-and-fp8-awq.md) `[已验证]`
+
+### 第 9 章：视觉模型 `ViT-tiny`、公共积木库、L3 优化 Pass 与商业 CLI
+- [9.1 节：视觉模型 `ViT-tiny`、可复用积木库、L3 图优化 Pass 与商业 `aether-compile` CLI](ch09-vision-and-frontend-opt/01-vit-reusable-blocks-opt-passes-and-cli.md) `[已验证]`

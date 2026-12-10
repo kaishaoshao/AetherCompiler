@@ -1,4 +1,4 @@
-"""Qwen3 model configuration parser (compatible with HuggingFace config.json)."""
+"""Qwen3 model configuration parser (supports both BF16/FP32 and official FP8 block-quantized checkpoints)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ class Qwen3Config:
     rope_theta: float = 1_000_000.0
     max_position_embeddings: int = 40960
     tie_word_embeddings: bool = True
+    quant_method: str | None = None
+    weight_block_size: tuple[int, int] = (128, 128)
 
     @classmethod
     def from_hf_json(cls, path: str | Path) -> Qwen3Config:
@@ -30,6 +32,9 @@ class Qwen3Config:
         hidden_size = int(data["hidden_size"])
         num_heads = int(data["num_attention_heads"])
         head_dim = int(data.get("head_dim", hidden_size // num_heads))
+        qcfg = data.get("quantization_config") or {}
+        qmethod = qcfg.get("quant_method")
+        bs = qcfg.get("weight_block_size", [128, 128])
         return cls(
             vocab_size=int(data["vocab_size"]),
             hidden_size=hidden_size,
@@ -42,4 +47,6 @@ class Qwen3Config:
             rope_theta=float(data.get("rope_theta", 1_000_000.0)),
             max_position_embeddings=int(data.get("max_position_embeddings", 40960)),
             tie_word_embeddings=bool(data.get("tie_word_embeddings", True)),
+            quant_method=str(qmethod) if qmethod else None,
+            weight_block_size=(int(bs[0]), int(bs[1])),
         )
