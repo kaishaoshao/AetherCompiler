@@ -38,7 +38,7 @@ jobs:
             -DPython_EXECUTABLE="$(pwd)/.venv/bin/python3"
           cmake --build build -j"$(nproc)"
 
-      - name: Run CTest (15/15 FileCheck + C++ .aetherbc round-trip + AetherToLinalg)
+      - name: Run CTest (17/17 FileCheck + C++ .aetherbc round-trip + AetherToLinalg)
         run: ctest --test-dir build --output-on-failure
 
       - name: Editable install via scikit-build-core and verify aether-compile CLI

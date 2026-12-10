@@ -49,12 +49,14 @@ class CompileCache:
         run_pipeline: bool = True,
         opt_pipeline: bool = False,
         specialize: Mapping[str, int] | None = None,
+        inline_calls: bool = False,
     ) -> str:
         payload = {
             "schema": CACHE_SCHEMA_VERSION,
             "ir_digest": ir.content_digest(),
             "run_pipeline": bool(run_pipeline),
             "opt_pipeline": bool(opt_pipeline),
+            "inline_calls": bool(inline_calls),
             "specialize": dict(sorted((str(k), int(v)) for k, v in (specialize or {}).items())),
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -67,10 +69,15 @@ class CompileCache:
         run_pipeline: bool = True,
         opt_pipeline: bool = False,
         specialize: Mapping[str, int] | None = None,
+        inline_calls: bool = False,
         verify_on_hit: bool = True,
     ) -> CacheLookupResult:
         key = self.compute_key(
-            ir, run_pipeline=run_pipeline, opt_pipeline=opt_pipeline, specialize=specialize
+            ir,
+            run_pipeline=run_pipeline,
+            opt_pipeline=opt_pipeline,
+            specialize=specialize,
+            inline_calls=inline_calls,
         )
         bc_path = self.root / f"{key}.aetherbc"
         mlir_path = self.root / f"{key}.mlir"
@@ -96,6 +103,7 @@ class CompileCache:
                         mlir_text=mlir_text,
                         bytecode=bc_bytes,
                         content_digest=expected_digest,
+                        weight_plan=tuple(meta.get("weight_plan", ())),
                     ),
                     cache_hit=True,
                     cache_key=key,
@@ -111,6 +119,7 @@ class CompileCache:
             run_pipeline=run_pipeline,
             opt_pipeline=opt_pipeline,
             specialize=specialize,
+            inline_calls=inline_calls,
             verify_roundtrip=True,
         )
         self.misses += 1
@@ -129,6 +138,7 @@ class CompileCache:
                     "graph_name": ir.name,
                     "content_digest": artifact.content_digest,
                     "bytecode_bytes": len(artifact.bytecode),
+                    "weight_plan": list(artifact.weight_plan),
                 },
                 indent=2,
             ),

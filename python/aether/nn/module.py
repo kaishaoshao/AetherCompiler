@@ -30,10 +30,11 @@ class CompiledModel:
         run_pipeline: bool = True,
         opt_pipeline: bool = False,
         specialize: Mapping[str, int] | None = None,
+        inline_calls: bool = False,
         verify_roundtrip: bool = True,
         cache_dir: str | Path | None = None,
     ) -> NativeMLIRArtifact:
-        """经由原生 C++ MLIR-19 (`aether._core`) 编译、验证、可选 L3 优化/符号特化/磁盘缓存并产出 `.aetherbc` 字节码。"""
+        """经由原生 C++ MLIR-19 (`aether._core`) 编译、验证、可选子图内联/L3 优化/特化/缓存产出 `.aetherbc`。"""
         if cache_dir is not None:
             from aether.cache import CompileCache
 
@@ -42,6 +43,7 @@ class CompiledModel:
                 run_pipeline=run_pipeline,
                 opt_pipeline=opt_pipeline,
                 specialize=specialize,
+                inline_calls=inline_calls,
                 verify_on_hit=verify_roundtrip,
             ).artifact
         return lower_ir_to_native_mlir(
@@ -49,6 +51,7 @@ class CompiledModel:
             run_pipeline=run_pipeline,
             opt_pipeline=opt_pipeline,
             specialize=specialize,
+            inline_calls=inline_calls,
             verify_roundtrip=verify_roundtrip,
         )
 
@@ -58,6 +61,7 @@ class CompiledModel:
         *,
         opt_pipeline: bool = False,
         specialize: Mapping[str, int] | None = None,
+        inline_calls: bool = False,
         cache_dir: str | Path | None = None,
     ) -> NativeMLIRArtifact:
         """将当前模型直接固化为交付给未来 NPU 中后端的 `.aetherbc` 二进制契约文件。"""
@@ -65,6 +69,7 @@ class CompiledModel:
             run_pipeline=True,
             opt_pipeline=opt_pipeline,
             specialize=specialize,
+            inline_calls=inline_calls,
             verify_roundtrip=True,
             cache_dir=cache_dir,
         )

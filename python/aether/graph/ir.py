@@ -43,6 +43,8 @@ class GraphModuleIR:
     output_types: list[TypeLike] = field(default_factory=list)
     external_weights: dict[str, TensorType] = field(default_factory=dict)
     is_legalized: bool = False
+    subgraphs: dict[str, GraphModuleIR] = field(default_factory=dict)
+    _native_session: Any = field(default=None, repr=False, compare=False)
 
     def run_frontend_pipeline(self) -> GraphModuleIR:
         """执行硬件无关前端流水线：LegalizeRelaxedOps -> ValidateDevices -> VerifyContract。"""
@@ -232,6 +234,9 @@ class GraphModuleIR:
             value_types.get(name, ty)
             for name, ty in zip(self.output_names, self.output_types)
         ]
+        legalized_subs = {
+            sname: sir.run_frontend_pipeline() for sname, sir in self.subgraphs.items()
+        }
         result = GraphModuleIR(
             name=self.name,
             sym_params=list(self.sym_params),
@@ -242,6 +247,8 @@ class GraphModuleIR:
             output_types=refreshed_output_types,
             external_weights=dict(self.external_weights),
             is_legalized=True,
+            subgraphs=legalized_subs,
+            _native_session=self._native_session,
         )
         result.validate_devices()
         result.verify_contract()
@@ -249,8 +256,10 @@ class GraphModuleIR:
 
     def validate_devices(self) -> None:
         """镜像 C++ ValidateDevicesPass：禁止未显式插 transfer 的跨设备算子。"""
+        for sub_ir in self.subgraphs.values():
+            sub_ir.validate_devices()
         for op in self.ops:
-            if op.name in ("aether.transfer", "aether.chain.create", "aether.collective.all_reduce", "aether.collective.all_gather", "aether.collective.all_to_all"):
+            if op.name in ("aether.transfer", "aether.chain.create", "aether.collective.all_reduce", "aether.collective.all_gather", "aether.collective.all_to_all", "aether.call"):
                 continue
             expected = None
             for ty in (*op.operand_types, *op.result_types):
@@ -265,7 +274,13 @@ class GraphModuleIR:
 
     def verify_contract(self) -> None:
         """强制契约校验：绝不允许残留 aether_r.*，且严格算子满足类型不变量。"""
+        for sub_ir in self.subgraphs.values():
+            sub_ir.verify_contract()
         for op in self.ops:
+            if op.name == "aether.call":
+                callee = str(op.attrs.get("callee", ""))
+                if callee not in self.subgraphs:
+                    raise ValueError(f"aether.call references unknown subgraph '@{callee}' at {op.loc}")
             if op.name.startswith("aether_r."):
                 raise ValueError(f"Unlegalized relaxed op '{op.name}' found in Layer 1 contract")
             if op.name in ("aether.add", "aether.mul"):
@@ -284,9 +299,8 @@ class GraphModuleIR:
                         f"{lhs_ty.shape[-1]} vs {rhs_ty.shape[-2]}"
                     )
 
-    def dump_mlir(self, *, include_locations: bool = True) -> str:
-        """输出与 Layer 1 TableGen 语法完全一致的文本 MLIR IR。"""
-        lines: list[str] = [f"module @{self.name} {{"]
+    def _dump_graph_lines(self, *, include_locations: bool = True) -> list[str]:
+        lines: list[str] = []
         syms = ", ".join(f'"{s}"' for s in self.sym_params)
         args_sig = ", ".join(
             f"{n}: {t.to_mlir()}" for n, t in zip(self.arg_names, self.arg_types)
@@ -316,6 +330,11 @@ class GraphModuleIR:
                 lines.append(
                     f'    {lhs_res} = aether.custom "{sym}"({ops_str}) {{parameters = {params}}} : ({in_tys}) -> ({out_tys}){loc_str}'
                 )
+            elif op.name == "aether.call":
+                callee = op.attrs["callee"]
+                lines.append(
+                    f"    {lhs_res} = aether.call @{callee}({ops_str}) : ({in_tys}) -> ({out_tys}){loc_str}"
+                )
             else:
                 lines.append(
                     f"    {lhs_res} = {op.name} {ops_str}{attr_str} : ({in_tys}) -> ({out_tys}){loc_str}"
@@ -324,6 +343,14 @@ class GraphModuleIR:
         out_vals = ", ".join(self.output_names)
         lines.append(f"    aether.output {out_vals} : {outs_sig}")
         lines.append("  }")
+        return lines
+
+    def dump_mlir(self, *, include_locations: bool = True) -> str:
+        """输出与 Layer 1 TableGen 语法完全一致的文本 MLIR IR（含所有模块化子图）。"""
+        lines: list[str] = [f"module @{self.name} {{"]
+        for sub_ir in self.subgraphs.values():
+            lines.extend(sub_ir._dump_graph_lines(include_locations=include_locations))
+        lines.extend(self._dump_graph_lines(include_locations=include_locations))
         lines.append("}")
         return "\n".join(lines)
 

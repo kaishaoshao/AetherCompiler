@@ -1,5 +1,6 @@
 // RUN: aether-opt %s --aether-opt-pipeline | FileCheck %s
 
+// CHECK: aether.weight_plan = [{dst = "fc.weight#transpose_1_0", op = "transpose", perm = array<i64: 1, 0>, sources = ["fc.weight"]}]
 // CHECK-NOT: aether.transpose
 // CHECK: aether.constant.external "fc.weight#transpose_1_0"
 // CHECK-SAME: #aether_sh.const<16>, #aether_sh.const<32>

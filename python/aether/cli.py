@@ -176,11 +176,22 @@ def compile_model_to_bundle(
     mlir_path = out_root / f"{compiled.ir.name}.mlir"
     mlir_path.write_text(artifact.mlir_text, encoding="utf-8")
 
+    weights_plan_file: str | None = None
+    if artifact.weight_plan:
+        wp_path = out_root / f"{compiled.ir.name}.weights_plan.json"
+        wp_path.write_text(json.dumps(list(artifact.weight_plan), indent=2), encoding="utf-8")
+        weights_plan_file = wp_path.name
+
+    from aether.graph.native_bridge import _load_native_core
+
+    dialect_abi = dict(_load_native_core().get_dialect_abi_version())
+
     op_hist = dict(Counter(op.name for op in compiled.ir.ops))
     weight_dtypes = dict(Counter(ty.dtype.value for ty in compiled.ir.external_weights.values()))
     manifest = {
         "model_kind": model_kind,
         "graph_name": compiled.ir.name,
+        "dialect_abi": dialect_abi,
         "specialize": specialize or {},
         "opt_pipeline": bool(opt_pipeline),
         "cache_hit": cache_hit,
@@ -189,6 +200,8 @@ def compile_model_to_bundle(
         "bytecode_file": bc_path.name,
         "bytecode_bytes": len(artifact.bytecode),
         "mlir_file": mlir_path.name,
+        "weights_plan_file": weights_plan_file,
+        "weight_plan_entries": len(artifact.weight_plan),
         "total_ops": len(compiled.ir.ops),
         "external_weight_count": len(compiled.ir.external_weights),
         "weight_dtypes": weight_dtypes,

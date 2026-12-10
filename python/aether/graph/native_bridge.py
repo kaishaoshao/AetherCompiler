@@ -1,11 +1,20 @@
-"""P0 Single-Source-of-Truth Bridge: lowers ANY Python GraphModuleIR into native C++ MLIR-19 `.aetherbc`."""
+"""Single-Source-of-Truth C++ MLIR-19 Bridge & Direct Native Artifact Exporter.
+
+支持双模式无缝协作（对外统一返回 `NativeMLIRArtifact`）：
+  1. **Direct Single-Source Fast Path (`via_direct_builder=True`)**：
+     当 `Graph` 在构图期已直连 C++ `aether._core.GraphBuilder`（默认开启）时，
+     导出直接调用 C++ `gb.export_artifact(...)`（内部克隆 `ModuleOp` 并运行 MLIR-19 Pass 流水线），
+     **零 Python IR 二次遍历、零算子重翻译**，完全对齐 Modular MAX 单源架构！
+  2. **Bridge Fallback Path (`via_direct_builder=False`)**：
+     兼容纯 Python 构造/反序列化的 `GraphModuleIR` 或测试强制桥接对比场景。
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 import sys
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from aether.dtype import DType
 from aether.graph.ir import GraphModuleIR
@@ -14,11 +23,13 @@ from aether.graph.types import BufferType, ChainType, TensorType
 
 @dataclass(frozen=True)
 class NativeMLIRArtifact:
-    """由真实 C++ MLIR-19 编译器前端产出的前后端唯一契约产物。"""
+    """由真实 C++ MLIR-19 编译器前端产出的前后端唯一契约产物（含 L3 权重重排契约）。"""
 
     mlir_text: str
     bytecode: bytes
     content_digest: str
+    weight_plan: tuple[dict[str, Any], ...] = ()
+    via_direct_builder: bool = False
 
     def save_bytecode(self, path: str | Path) -> Path:
         p = Path(path)
@@ -45,6 +56,14 @@ def _load_native_core():
     )
 
 
+def try_load_native_core():
+    """若 C++ `aether._core` 可用则返回模块对象，否则静默返回 None（供纯 Python 降级路径使用）。"""
+    try:
+        return _load_native_core()
+    except RuntimeError:
+        return None
+
+
 def _dtype_to_cpp(dtype: DType) -> str:
     if dtype == DType.fp8_e4m3fn:
         return "f8e4m3fn"
@@ -67,26 +86,315 @@ def _parse_loc(loc: Any) -> tuple[str, int]:
     return str(loc) if loc else "<python>", 0
 
 
-def lower_ir_to_native_mlir(
-    ir: GraphModuleIR,
-    *,
-    run_pipeline: bool = True,
-    opt_pipeline: bool = False,
-    specialize: Mapping[str, int] | None = None,
-    verify_roundtrip: bool = True,
-) -> NativeMLIRArtifact:
-    """将任意 Python GraphModuleIR 无缝下沉到真实 C++ MLIR-19 模块并产出 `.aetherbc` 字节码。
+def _type_to_out_spec(rty: Any) -> tuple:
+    if isinstance(rty, ChainType):
+        return ("chain",)
+    if isinstance(rty, TensorType):
+        return ("tensor", _dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id)
+    if isinstance(rty, BufferType):
+        return ("buffer", _dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id)
+    raise TypeError(f"Unsupported result type: {rty}")
 
-    覆盖 Qwen3-0.6B、Granite-3.1 32-Expert MoE、Whisper-tiny、ViT-tiny、Qwen3-FP8、
-    Qwen2.5-AWQ 以及所有 ONNX / torch.export 导入图！
-    """
-    core = _load_native_core()
-    ctx = core.Context()
-    gb = core.GraphBuilder(ctx, ir.name, list(ir.sym_params))
 
+def emit_op_to_native_builder(
+    gb: Any,
+    op_name: str,
+    ins: list[int],
+    result_types: Sequence[Any],
+    attrs: Mapping[str, Any],
+    loc: Any,
+) -> list[int]:
+    """单一算子发射分派表（Direct Builder 与 Bridge Fallback 共用，杜绝双份分派漂移）。"""
+    f_name, f_line = _parse_loc(loc)
+
+    if op_name == "aether.constant.external":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_constant_external(
+                str(attrs["weight_name"]),
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.add":
+        return [gb.emit_add(ins[0], ins[1], f_name, f_line)]
+    if op_name == "aether.sub":
+        return [gb.emit_sub(ins[0], ins[1], f_name, f_line)]
+    if op_name == "aether.mul":
+        return [gb.emit_mul(ins[0], ins[1], f_name, f_line)]
+    if op_name == "aether.div":
+        return [gb.emit_div(ins[0], ins[1], f_name, f_line)]
+    if op_name == "aether.scale":
+        return [gb.emit_scale(ins[0], float(attrs["factor"]), f_name, f_line)]
+    if op_name == "aether.silu":
+        return [gb.emit_silu(ins[0], f_name, f_line)]
+    if op_name == "aether.relu":
+        return [gb.emit_relu(ins[0], f_name, f_line)]
+    if op_name == "aether.gelu":
+        return [gb.emit_gelu(ins[0], str(attrs.get("approximate", "none")), f_name, f_line)]
+    if op_name == "aether.sigmoid":
+        return [gb.emit_sigmoid(ins[0], f_name, f_line)]
+    if op_name == "aether.tanh":
+        return [gb.emit_tanh(ins[0], f_name, f_line)]
+    if op_name == "aether.exp":
+        return [gb.emit_exp(ins[0], f_name, f_line)]
+    if op_name == "aether.sqrt":
+        return [gb.emit_sqrt(ins[0], f_name, f_line)]
+    if op_name == "aether.neg":
+        return [gb.emit_neg(ins[0], f_name, f_line)]
+    if op_name == "aether.reduce_mean":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_reduce_mean(
+                ins[0],
+                int(attrs["axis"]),
+                bool(attrs.get("keepdims", True)),
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.reduce_sum":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_reduce_sum(
+                ins[0],
+                int(attrs["axis"]),
+                bool(attrs.get("keepdims", True)),
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.cast":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_cast(
+                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.matmul":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_matmul(
+                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.rms_norm":
+        return [gb.emit_rms_norm(ins[0], ins[1], float(attrs["eps"]), f_name, f_line)]
+    if op_name == "aether.layer_norm":
+        bias_id = ins[2] if attrs.get("has_bias", False) else None
+        return [gb.emit_layer_norm(ins[0], ins[1], bias_id, float(attrs["eps"]), f_name, f_line)]
+    if op_name == "aether.conv1d":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        bias_id = ins[2] if attrs.get("has_bias", False) else None
+        return [
+            gb.emit_conv1d(
+                ins[0],
+                ins[1],
+                bias_id,
+                int(attrs["stride"]),
+                int(attrs["padding"]),
+                int(attrs["dilation"]),
+                int(attrs["groups"]),
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.conv2d":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        bias_id = ins[2] if attrs.get("has_bias", False) else None
+        return [
+            gb.emit_conv2d(
+                ins[0],
+                ins[1],
+                bias_id,
+                [int(v) for v in attrs["stride"]],
+                [int(v) for v in attrs["padding"]],
+                [int(v) for v in attrs["dilation"]],
+                int(attrs["groups"]),
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.quant.dequantize":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        zeros_id = ins[2] if attrs.get("has_zeros", False) else None
+        return [
+            gb.emit_quant_dequantize(
+                ins[0],
+                ins[1],
+                zeros_id,
+                str(attrs["scheme"]),
+                int(attrs["bits"]),
+                [int(v) for v in attrs["group_shape"]],
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.softmax":
+        return [gb.emit_softmax(ins[0], int(attrs["axis"]), f_name, f_line)]
+    if op_name == "aether.embedding":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_embedding(
+                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.broadcast_to":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_broadcast_to(
+                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.reshape":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_reshape(
+                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.transpose":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_transpose(
+                ins[0],
+                [int(p) for p in attrs["perm"]],
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.concat":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_concat(
+                ins, int(attrs["axis"]), _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.slice":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_slice(
+                ins[0],
+                int(attrs["axis"]),
+                int(attrs["start"]),
+                int(attrs["end"]),
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
+            )
+        ]
+    if op_name == "aether.transfer":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_transfer(
+                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.rebind":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_rebind(
+                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.buffer.slice_store":
+        return [gb.emit_buffer_slice_store(ins[0], ins[1], ins[2], int(attrs["axis"]), ins[3], f_name, f_line)]
+    if op_name == "aether.collective.all_reduce":
+        return list(gb.emit_all_reduce(ins, str(attrs.get("reduce_op", "sum")), f_name, f_line))
+    if op_name == "aether.collective.all_gather":
+        out_specs = [
+            (_dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id)
+            for rty in result_types
+        ]
+        return list(gb.emit_all_gather(ins, int(attrs["axis"]), out_specs, f_name, f_line))
+    if op_name == "aether.collective.all_to_all":
+        out_specs = [
+            (_dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id)
+            for rty in result_types
+        ]
+        return list(gb.emit_all_to_all(ins, int(attrs["split_axis"]), int(attrs["concat_axis"]), out_specs, f_name, f_line))
+    if op_name == "aether.call":
+        out_specs = [_type_to_out_spec(rty) for rty in result_types]
+        return list(gb.emit_call(str(attrs["callee"]), ins, out_specs, f_name, f_line))
+    if op_name == "aether.custom":
+        out_specs = [_type_to_out_spec(rty) for rty in result_types]
+        return list(gb.emit_custom(str(attrs["symbol"]), ins, out_specs, dict(attrs.get("parameters", {})), f_name, f_line))
+    if op_name == "aether_r.add":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [gb.emit_relaxed_add(ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line)]
+    if op_name == "aether_r.mul":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [gb.emit_relaxed_mul(ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line)]
+    if op_name == "aether_r.matmul":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [gb.emit_relaxed_matmul(ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line)]
+    if op_name == "aether_r.reshape":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [gb.emit_relaxed_reshape(ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line)]
+    if op_name == "aether_r.transpose":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_relaxed_transpose(
+                ins[0], [int(p) for p in attrs["perm"]], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    raise NotImplementedError(f"Native C++ MLIR builder does not yet support op: {op_name}")
+
+
+def _lower_single_graph_into_gb(gb: Any, ir: GraphModuleIR) -> list[int]:
     val_map: dict[str, int] = {}
-
-    # 1. 注册全部图输入（Tensor / Buffer / Chain）
     for name, ty in zip(ir.arg_names, ir.arg_types):
         if isinstance(ty, TensorType):
             val_map[name] = gb.add_input_tensor(
@@ -101,265 +409,75 @@ def lower_ir_to_native_mlir(
         else:
             raise TypeError(f"Unsupported arg type for native MLIR lowering: {ty}")
 
-    # 2. 按拓扑顺序逐算子发射真实 C++ MLIR-19 Op
     for op in ir.ops:
-        f_name, f_line = _parse_loc(op.loc)
         ins = [val_map[o] for o in op.operands]
-        op_name = op.name
+        res_ids = emit_op_to_native_builder(gb, op.name, ins, op.result_types, op.attrs, op.loc)
+        for rname, rid in zip(op.results, res_ids):
+            val_map[rname] = rid
 
-        if op_name == "aether.constant.external":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            vid = gb.emit_constant_external(
-                str(op.attrs["weight_name"]),
-                _dims_to_cpp(ty),
-                _dtype_to_cpp(ty.dtype),
-                ty.device.kind,
-                ty.device.id,
-                f_name,
-                f_line,
-            )
-            val_map[op.results[0]] = vid
-        elif op_name == "aether.add":
-            val_map[op.results[0]] = gb.emit_add(ins[0], ins[1], f_name, f_line)
-        elif op_name == "aether.sub":
-            val_map[op.results[0]] = gb.emit_sub(ins[0], ins[1], f_name, f_line)
-        elif op_name == "aether.mul":
-            val_map[op.results[0]] = gb.emit_mul(ins[0], ins[1], f_name, f_line)
-        elif op_name == "aether.div":
-            val_map[op.results[0]] = gb.emit_div(ins[0], ins[1], f_name, f_line)
-        elif op_name == "aether.scale":
-            val_map[op.results[0]] = gb.emit_scale(ins[0], float(op.attrs["factor"]), f_name, f_line)
-        elif op_name == "aether.silu":
-            val_map[op.results[0]] = gb.emit_silu(ins[0], f_name, f_line)
-        elif op_name == "aether.relu":
-            val_map[op.results[0]] = gb.emit_relu(ins[0], f_name, f_line)
-        elif op_name == "aether.gelu":
-            val_map[op.results[0]] = gb.emit_gelu(
-                ins[0], str(op.attrs.get("approximate", "none")), f_name, f_line
-            )
-        elif op_name == "aether.cast":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_cast(
-                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.matmul":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_matmul(
-                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.rms_norm":
-            val_map[op.results[0]] = gb.emit_rms_norm(
-                ins[0], ins[1], float(op.attrs["eps"]), f_name, f_line
-            )
-        elif op_name == "aether.layer_norm":
-            bias_id = ins[2] if op.attrs.get("has_bias", False) else None
-            val_map[op.results[0]] = gb.emit_layer_norm(
-                ins[0], ins[1], bias_id, float(op.attrs["eps"]), f_name, f_line
-            )
-        elif op_name == "aether.conv1d":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            bias_id = ins[2] if op.attrs.get("has_bias", False) else None
-            val_map[op.results[0]] = gb.emit_conv1d(
-                ins[0],
-                ins[1],
-                bias_id,
-                int(op.attrs["stride"]),
-                int(op.attrs["padding"]),
-                int(op.attrs["dilation"]),
-                int(op.attrs["groups"]),
-                _dims_to_cpp(ty),
-                _dtype_to_cpp(ty.dtype),
-                ty.device.kind,
-                ty.device.id,
-                f_name,
-                f_line,
-            )
-        elif op_name == "aether.conv2d":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            bias_id = ins[2] if op.attrs.get("has_bias", False) else None
-            val_map[op.results[0]] = gb.emit_conv2d(
-                ins[0],
-                ins[1],
-                bias_id,
-                [int(v) for v in op.attrs["stride"]],
-                [int(v) for v in op.attrs["padding"]],
-                [int(v) for v in op.attrs["dilation"]],
-                int(op.attrs["groups"]),
-                _dims_to_cpp(ty),
-                _dtype_to_cpp(ty.dtype),
-                ty.device.kind,
-                ty.device.id,
-                f_name,
-                f_line,
-            )
-        elif op_name == "aether.quant.dequantize":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            zeros_id = ins[2] if op.attrs.get("has_zeros", False) else None
-            val_map[op.results[0]] = gb.emit_quant_dequantize(
-                ins[0],
-                ins[1],
-                zeros_id,
-                str(op.attrs["scheme"]),
-                int(op.attrs["bits"]),
-                [int(v) for v in op.attrs["group_shape"]],
-                _dims_to_cpp(ty),
-                _dtype_to_cpp(ty.dtype),
-                ty.device.kind,
-                ty.device.id,
-                f_name,
-                f_line,
-            )
-        elif op_name == "aether.softmax":
-            val_map[op.results[0]] = gb.emit_softmax(ins[0], int(op.attrs["axis"]), f_name, f_line)
-        elif op_name == "aether.embedding":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_embedding(
-                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.broadcast_to":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_broadcast_to(
-                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.reshape":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_reshape(
-                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.transpose":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_transpose(
-                ins[0], [int(p) for p in op.attrs["perm"]], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.concat":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_concat(
-                ins, int(op.attrs["axis"]), _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.slice":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_slice(
-                ins[0],
-                int(op.attrs["axis"]),
-                int(op.attrs["start"]),
-                int(op.attrs["end"]),
-                _dims_to_cpp(ty),
-                _dtype_to_cpp(ty.dtype),
-                ty.device.kind,
-                ty.device.id,
-                f_name,
-                f_line,
-            )
-        elif op_name == "aether.transfer":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_transfer(
-                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether.buffer.slice_store":
-            val_map[op.results[0]] = gb.emit_buffer_slice_store(
-                ins[0], ins[1], ins[2], int(op.attrs["axis"]), ins[3], f_name, f_line
-            )
-        elif op_name == "aether.collective.all_reduce":
-            res_ids = gb.emit_all_reduce(ins, str(op.attrs.get("reduce_op", "sum")), f_name, f_line)
-            for rname, rid in zip(op.results, res_ids):
-                val_map[rname] = rid
-        elif op_name == "aether.collective.all_gather":
-            out_specs = []
-            for rty in op.result_types:
-                assert isinstance(rty, TensorType)
-                out_specs.append((_dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id))
-            res_ids = gb.emit_all_gather(ins, int(op.attrs["axis"]), out_specs, f_name, f_line)
-            for rname, rid in zip(op.results, res_ids):
-                val_map[rname] = rid
-        elif op_name == "aether.custom":
-            out_specs = []
-            for rty in op.result_types:
-                if isinstance(rty, ChainType):
-                    out_specs.append(("chain",))
-                elif isinstance(rty, TensorType):
-                    out_specs.append(
-                        ("tensor", _dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id)
-                    )
-                elif isinstance(rty, BufferType):
-                    out_specs.append(
-                        ("buffer", _dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id)
-                    )
-                else:
-                    raise TypeError(f"Unsupported custom result type: {rty}")
-            res_ids = gb.emit_custom(
-                str(op.attrs["symbol"]),
-                ins,
-                out_specs,
-                dict(op.attrs.get("parameters", {})),
-                f_name,
-                f_line,
-            )
-            for rname, rid in zip(op.results, res_ids):
-                val_map[rname] = rid
-        elif op_name == "aether_r.add":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_relaxed_add(
-                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether_r.mul":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_relaxed_mul(
-                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether_r.matmul":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_relaxed_matmul(
-                ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether_r.reshape":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_relaxed_reshape(
-                ins[0], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        elif op_name == "aether_r.transpose":
-            ty = op.result_types[0]
-            assert isinstance(ty, TensorType)
-            val_map[op.results[0]] = gb.emit_relaxed_transpose(
-                ins[0], [int(p) for p in op.attrs["perm"]], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
-            )
-        else:
-            raise NotImplementedError(f"Native C++ MLIR bridge does not yet support op: {op_name}")
+    return [val_map[o] for o in ir.output_names]
 
-    # 3. 终结输出并运行 C++ MLIR-19 前端流水线 + 可选符号特化
-    gb.finalize_outputs([val_map[o] for o in ir.output_names], "<output>", 0)
-    if opt_pipeline:
-        gb.run_opt_pipeline()
-    elif run_pipeline:
-        gb.run_frontend_pipeline()
-    if specialize:
-        spec_str = ",".join(f"{k}={int(v)}" for k, v in specialize.items())
-        gb.specialize_shapes(spec_str)
 
-    mlir_text = gb.dump_ir()
-    bc_bytes = gb.to_bytecode()
-    digest = gb.content_digest()
+def lower_ir_to_native_mlir(
+    ir: GraphModuleIR,
+    *,
+    run_pipeline: bool = True,
+    opt_pipeline: bool = False,
+    specialize: Mapping[str, int] | None = None,
+    inline_calls: bool = False,
+    verify_roundtrip: bool = True,
+    force_bridge: bool = False,
+) -> NativeMLIRArtifact:
+    """将任意 GraphModuleIR 编译为原生 C++ MLIR-19 产物包。
 
-    # 4. 强契约自检：.aetherbc 字节码必须能够无损反序列化并通过 mlir::verify
-    if verify_roundtrip:
-        reloaded_ir, reloaded_digest = core.verify_bytecode(ctx, bc_bytes)
-        if reloaded_digest != digest or reloaded_ir != mlir_text:
-            raise RuntimeError("Native .aetherbc round-trip verification failed")
+    若该 IR 是在 `Graph(native_direct=True)` 下实时直连 C++ 构建的（默认），则直接走
+    **Direct C++ Single-Source Fast Path**（零二次翻译）；否则透明回退到桥接路径。
+    """
+    spec_str = ",".join(f"{k}={int(v)}" for k, v in specialize.items()) if specialize else ""
 
-    return NativeMLIRArtifact(mlir_text=mlir_text, bytecode=bc_bytes, content_digest=digest)
+    # 1. Direct Single-Source C++ Fast Path（零 Python-IR 重翻译！）
+    native_session = getattr(ir, "_native_session", None)
+    if native_session is not None and not force_bridge:
+        _ctx, gb = native_session
+        mlir_text, bc_bytes, digest, wp_list = gb.export_artifact(
+            bool(run_pipeline),
+            bool(opt_pipeline),
+            spec_str,
+            bool(inline_calls),
+            bool(verify_roundtrip),
+        )
+        return NativeMLIRArtifact(
+            mlir_text=mlir_text,
+            bytecode=bc_bytes,
+            content_digest=digest,
+            weight_plan=tuple(wp_list),
+            via_direct_builder=True,
+        )
+
+    # 2. Bridge Fallback Path（兼容手写/反序列化 IR 与单双轨对拍）
+    core = _load_native_core()
+    ctx = core.Context()
+    gb = core.GraphBuilder(ctx, ir.name, list(ir.sym_params))
+
+    for sub_name, sub_ir in getattr(ir, "subgraphs", {}).items():
+        gb.begin_subgraph(sub_name, list(sub_ir.sym_params))
+        sub_outs = _lower_single_graph_into_gb(gb, sub_ir)
+        gb.end_subgraph(sub_outs, "<output>", 0)
+
+    main_outs = _lower_single_graph_into_gb(gb, ir)
+    gb.finalize_outputs(main_outs, "<output>", 0)
+
+    mlir_text, bc_bytes, digest, wp_list = gb.export_artifact(
+        bool(run_pipeline),
+        bool(opt_pipeline),
+        spec_str,
+        bool(inline_calls),
+        bool(verify_roundtrip),
+    )
+    return NativeMLIRArtifact(
+        mlir_text=mlir_text,
+        bytecode=bc_bytes,
+        content_digest=digest,
+        weight_plan=tuple(wp_list),
+        via_direct_builder=False,
+    )

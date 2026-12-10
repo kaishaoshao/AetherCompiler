@@ -1,5 +1,6 @@
 // RUN: aether-opt %s --aether-opt-pipeline | FileCheck %s
 
+// CHECK: aether.weight_plan = [{axis = 1 : i64, dst = "fused::mlp.gate.weight|mlp.up.weight", op = "concat", sources = ["mlp.gate.weight", "mlp.up.weight"]}]
 // CHECK: aether.constant.external "fused::mlp.gate.weight|mlp.up.weight"
 // CHECK-SAME: #aether_sh.const<16>, #aether_sh.const<64>
 // CHECK: aether.matmul

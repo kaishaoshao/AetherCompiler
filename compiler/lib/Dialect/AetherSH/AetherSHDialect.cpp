@@ -1,6 +1,6 @@
 #include "aether/Dialect/AetherSH/AetherSHDialect.h"
+#include "mlir/Bytecode/BytecodeImplementation.h"
 #include "mlir/IR/Builders.h"
-
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -12,11 +12,46 @@
 using namespace mlir;
 using namespace aether::sh;
 
+namespace {
+struct AetherSHDialectVersion : public DialectVersion {
+  uint64_t majorVersion = 1;
+  uint64_t minorVersion = 0;
+};
+
+struct AetherSHBytecodeInterface : public BytecodeDialectInterface {
+  explicit AetherSHBytecodeInterface(Dialect *dialect) : BytecodeDialectInterface(dialect) {}
+
+  void writeVersion(DialectBytecodeWriter &writer) const final {
+    writer.writeVarInt(1); // major
+    writer.writeVarInt(0); // minor
+  }
+
+  std::unique_ptr<DialectVersion>
+  readVersion(DialectBytecodeReader &reader) const final {
+    auto ver = std::make_unique<AetherSHDialectVersion>();
+    if (failed(reader.readVarInt(ver->majorVersion)) ||
+        failed(reader.readVarInt(ver->minorVersion)))
+      return nullptr;
+    return ver;
+  }
+
+  LogicalResult upgradeFromVersion(Operation *topLevelOp,
+                                   const DialectVersion &version) const final {
+    const auto &ver = static_cast<const AetherSHDialectVersion &>(version);
+    if (ver.majorVersion > 1)
+      return topLevelOp->emitError("Unsupported future aether_sh ABI version: ")
+             << ver.majorVersion << "." << ver.minorVersion;
+    return success();
+  }
+};
+} // namespace
+
 void AetherSHDialect::initialize() {
   addAttributes<
 #define GET_ATTRDEF_LIST
 #include "aether/Dialect/AetherSH/AetherSHAttrDefs.cpp.inc"
       >();
+  addInterfaces<AetherSHBytecodeInterface>();
 }
 
 static bool isCommutativeOp(StringRef kind) {

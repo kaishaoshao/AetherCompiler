@@ -38,6 +38,11 @@ if(FILECHECK_BIN)
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_specialize_shapes.mlir --aether-specialize-shapes='bindings=batch=1,seq_len=1' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_specialize_shapes.mlir"
   )
 
+  add_test(
+    NAME mlir_pos_call_and_inline
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/call_and_inline.mlir --aether-frontend-pipeline --aether-inline-calls | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/call_and_inline.mlir"
+  )
+
   # 严格隔离的参考中后端 Lowering 测试 (Layer 1 aether -> MLIR func + linalg)
   add_test(
     NAME mlir_conv_aether_to_linalg
@@ -50,6 +55,7 @@ if(FILECHECK_BIN)
     verify_invalid_reshape_neg1
     verify_invalid_softmax_axis
     verify_invalid_transpose_perm
+    verify_invalid_call
   )
   foreach(_t ${_negative_mlir_tests})
     if(_t STREQUAL "validate_device_mismatch")

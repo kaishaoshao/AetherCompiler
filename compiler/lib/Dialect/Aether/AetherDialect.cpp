@@ -1,6 +1,6 @@
 #include "aether/Dialect/Aether/AetherDialect.h"
+#include "mlir/Bytecode/BytecodeImplementation.h"
 #include "mlir/IR/Builders.h"
-
 #include "mlir/IR/DialectImplementation.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -19,6 +19,40 @@
 using namespace mlir;
 using namespace aether;
 
+namespace {
+struct AetherDialectVersion : public DialectVersion {
+  uint64_t majorVersion = 1;
+  uint64_t minorVersion = 0;
+};
+
+struct AetherBytecodeInterface : public BytecodeDialectInterface {
+  explicit AetherBytecodeInterface(Dialect *dialect) : BytecodeDialectInterface(dialect) {}
+
+  void writeVersion(DialectBytecodeWriter &writer) const final {
+    writer.writeVarInt(1); // major
+    writer.writeVarInt(0); // minor
+  }
+
+  std::unique_ptr<DialectVersion>
+  readVersion(DialectBytecodeReader &reader) const final {
+    auto ver = std::make_unique<AetherDialectVersion>();
+    if (failed(reader.readVarInt(ver->majorVersion)) ||
+        failed(reader.readVarInt(ver->minorVersion)))
+      return nullptr;
+    return ver;
+  }
+
+  LogicalResult upgradeFromVersion(Operation *topLevelOp,
+                                   const DialectVersion &version) const final {
+    const auto &ver = static_cast<const AetherDialectVersion &>(version);
+    if (ver.majorVersion > 1)
+      return topLevelOp->emitError("Unsupported future aether dialect ABI version: ")
+             << ver.majorVersion << "." << ver.minorVersion;
+    return success();
+  }
+};
+} // namespace
+
 void AetherDialect::initialize() {
   addAttributes<
 #define GET_ATTRDEF_LIST
@@ -32,6 +66,7 @@ void AetherDialect::initialize() {
 #define GET_OP_LIST
 #include "aether/Dialect/Aether/AetherOps.cpp.inc"
       >();
+  addInterfaces<AetherBytecodeInterface>();
 }
 
 LogicalResult CastOp::verify() {
@@ -268,5 +303,72 @@ LogicalResult AllToAllOp::verify() {
   if (static_cast<int64_t>(getSplitAxis()) < 0 || static_cast<int64_t>(getSplitAxis()) >= rank ||
       static_cast<int64_t>(getConcatAxis()) < 0 || static_cast<int64_t>(getConcatAxis()) >= rank)
     return emitOpError("aether.collective.all_to_all split/concat axis out of range");
+  return success();
+}
+
+static LogicalResult verifyReduceOp(Operation *op, aether::TensorType inTy,
+                                    aether::TensorType outTy, int64_t axis,
+                                    bool keepdims) {
+  if (inTy.getDevice() != outTy.getDevice())
+    return op->emitOpError("reduce op cannot cross devices");
+  if (inTy.getElementType() != outTy.getElementType())
+    return op->emitOpError("reduce op requires matching element type");
+  auto inDims = inTy.getShape().getDims();
+  int64_t rank = static_cast<int64_t>(inDims.size());
+  if (axis < 0 || axis >= rank)
+    return op->emitOpError("reduce axis ") << axis << " out of range [0, " << rank << ")";
+  SmallVector<Attribute> expected;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (i == axis) {
+      if (keepdims)
+        expected.push_back(sh::ConstDimAttr::get(op->getContext(), 1));
+    } else {
+      expected.push_back(inDims[i]);
+    }
+  }
+  auto expectedShape = sh::ShapeAttr::get(op->getContext(), expected);
+  if (outTy.getShape() != expectedShape)
+    return op->emitOpError("reduce output shape mismatch: expected ")
+           << expectedShape << ", got " << outTy.getShape();
+  return success();
+}
+
+LogicalResult ReduceMeanOp::verify() {
+  return verifyReduceOp(getOperation(), cast<TensorType>(getInput().getType()),
+                        cast<TensorType>(getResult().getType()), getAxis(),
+                        getKeepdims());
+}
+
+LogicalResult ReduceSumOp::verify() {
+  return verifyReduceOp(getOperation(), cast<TensorType>(getInput().getType()),
+                        cast<TensorType>(getResult().getType()), getAxis(),
+                        getKeepdims());
+}
+
+LogicalResult CallOp::verify() {
+  Operation *symTableOp = SymbolTable::getNearestSymbolTable(getOperation());
+  if (!symTableOp)
+    return emitOpError("aether.call requires an enclosing symbol table module");
+  auto calleeOp = SymbolTable::lookupSymbolIn(symTableOp, getCalleeAttr());
+  auto calleeGraph = dyn_cast_or_null<GraphOp>(calleeOp);
+  if (!calleeGraph)
+    return emitOpError("aether.call references unknown aether.graph @") << getCallee();
+  auto fnTy = calleeGraph.getFunctionType();
+  if (getOperands().size() != fnTy.getNumInputs())
+    return emitOpError("aether.call operand count mismatch: expected ")
+           << fnTy.getNumInputs() << ", got " << getOperands().size();
+  if (getResults().size() != fnTy.getNumResults())
+    return emitOpError("aether.call result count mismatch: expected ")
+           << fnTy.getNumResults() << ", got " << getResults().size();
+  for (size_t i = 0; i < fnTy.getNumInputs(); ++i) {
+    if (getOperands()[i].getType() != fnTy.getInput(i))
+      return emitOpError("aether.call operand ") << i << " type mismatch: expected "
+             << fnTy.getInput(i) << ", got " << getOperands()[i].getType();
+  }
+  for (size_t i = 0; i < fnTy.getNumResults(); ++i) {
+    if (getResults()[i].getType() != fnTy.getResult(i))
+      return emitOpError("aether.call result ") << i << " type mismatch: expected "
+             << fnTy.getResult(i) << ", got " << getResults()[i].getType();
+  }
   return success();
 }

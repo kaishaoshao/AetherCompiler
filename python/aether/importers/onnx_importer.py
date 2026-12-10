@@ -1,4 +1,11 @@
-"""Layer 6 Importer: ONNX (Opset 14-21) -> `aether_r` -> `aether` + Coverage Analyzer."""
+"""Layer 6 Importer: ONNX (Opset 14-21) -> `aether_r` -> `aether` + Coverage Analyzer.
+
+工业级覆盖（36+ 核心算子 + 自动 shape_inference + 常量折叠）：
+  - 算术/激活: Add, Sub, Mul, Div, Neg, Pow, Exp, Sqrt, Relu, Gelu, Sigmoid, Silu, Tanh, Clip, Cast
+  - 矩阵/卷积/归一化: MatMul, Gemm, Conv (1D/2D), BatchNormalization(折叠), LayerNormalization, Softmax, Gather
+  - 规约/形状/拼接: ReduceMean, ReduceSum, Reshape, Flatten, Unsqueeze, Squeeze, Transpose, Concat, Slice, Split
+  - 元数据/穿透: Constant, Identity, Dropout, Shape
+"""
 
 from __future__ import annotations
 
@@ -8,6 +15,7 @@ from typing import Any, Mapping
 
 from aether.dtype import DType, DeviceRef
 from aether.graph import Graph, TensorType, Weight, ops
+from aether.graph.dim import AlgebraicDim, Dim, StaticDim
 from aether.nn import CompiledModel
 
 SUPPORTED_ONNX_OPS = frozenset({
@@ -15,21 +23,38 @@ SUPPORTED_ONNX_OPS = frozenset({
     "Sub",
     "Mul",
     "Div",
+    "Neg",
+    "Pow",
+    "Exp",
+    "Sqrt",
     "MatMul",
     "Gemm",
     "Relu",
     "Gelu",
+    "Sigmoid",
+    "Silu",
+    "Tanh",
+    "Clip",
+    "Cast",
     "Conv",
     "BatchNormalization",
     "LayerNormalization",
+    "ReduceMean",
+    "ReduceSum",
     "Reshape",
     "Flatten",
+    "Unsqueeze",
+    "Squeeze",
     "Transpose",
     "Concat",
     "Slice",
+    "Split",
     "Softmax",
     "Gather",
     "Constant",
+    "Identity",
+    "Dropout",
+    "Shape",
 })
 
 
@@ -102,18 +127,18 @@ def from_onnx(
     device: DeviceRef | None = None,
     sym_override: Mapping[str, list[int | str]] | None = None,
 ) -> tuple[CompiledModel, dict[str, Any]]:
-    """将 ONNX (Opset 14-21) 模型统一下降到 Layer 1 `aether` IR + 外部权重字典。
-
-    所有权重 (initializer) 自动转为 aether.constant.external（零内联），
-    BatchNormalization 自动常量折叠为等效仿射 scale*x + offset，
-    动态维度 (dim_param) 自动映射为 #aether_sh.sym<...>。
-    """
+    """将 ONNX (Opset 14-21) 模型统一下降到 Layer 1 `aether` IR + 外部权重字典。"""
     import numpy as np
+    import onnx
     from onnx import numpy_helper
     import torch
 
     dev = device or DeviceRef.NPU(0)
     model = _load_onnx_proto(model_or_path)
+    try:
+        model = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        pass
     graph_proto = model.graph
 
     init_arrays: dict[str, np.ndarray] = {
@@ -148,6 +173,7 @@ def from_onnx(
     with Graph(graph_name, input_types) as g:
         env: dict[str, Any] = dict(zip(user_inputs, g.inputs))
         const_arrays: dict[str, np.ndarray] = dict(init_arrays)
+        shape_tuples: dict[str, tuple[Dim, ...]] = {}
 
         def get_val(vname: str):
             if vname in env:
@@ -170,12 +196,26 @@ def from_onnx(
             outs = list(node.output)
 
             if op_t == "Constant":
-                arr = numpy_helper.to_array(_get_attr(node, "value"))
+                val_attr = _get_attr(node, "value")
+                arr = numpy_helper.to_array(val_attr)
                 const_arrays[outs[0]] = arr
                 t = torch.from_numpy(np.array(arr, copy=True))
                 weights[outs[0]] = t
-                a_dtype = DType.i64 if arr.dtype == np.int64 else DType.f32
+                a_dtype = DType.i64 if arr.dtype == np.int64 else (
+                    DType.i32 if arr.dtype == np.int32 else (
+                        DType.f16 if arr.dtype == np.float16 else DType.f32
+                    )
+                )
                 env[outs[0]] = ops.constant_external(Weight(outs[0], a_dtype, tuple(arr.shape), device=dev))
+            elif op_t in ("Identity", "Dropout"):
+                env[outs[0]] = get_val(ins[0])
+                if ins[0] in const_arrays:
+                    const_arrays[outs[0]] = const_arrays[ins[0]]
+            elif op_t == "Shape":
+                x_val = get_val(ins[0])
+                shape_tuples[outs[0]] = x_val.type.shape
+                if all(isinstance(d, StaticDim) for d in x_val.type.shape):
+                    const_arrays[outs[0]] = np.array([d.value for d in x_val.type.shape], dtype=np.int64)
             elif op_t == "Add":
                 env[outs[0]] = ops.add(get_val(ins[0]), get_val(ins[1]))
             elif op_t == "Sub":
@@ -184,6 +224,44 @@ def from_onnx(
                 env[outs[0]] = ops.mul(get_val(ins[0]), get_val(ins[1]))
             elif op_t == "Div":
                 env[outs[0]] = ops.div(get_val(ins[0]), get_val(ins[1]))
+            elif op_t == "Neg":
+                env[outs[0]] = ops.neg(get_val(ins[0]))
+            elif op_t == "Exp":
+                env[outs[0]] = ops.exp(get_val(ins[0]))
+            elif op_t == "Sqrt":
+                env[outs[0]] = ops.sqrt(get_val(ins[0]))
+            elif op_t == "Sigmoid":
+                env[outs[0]] = ops.sigmoid(get_val(ins[0]))
+            elif op_t == "Silu":
+                env[outs[0]] = ops.silu(get_val(ins[0]))
+            elif op_t == "Tanh":
+                env[outs[0]] = ops.tanh(get_val(ins[0]))
+            elif op_t == "Pow":
+                x_val = get_val(ins[0])
+                if ins[1] in const_arrays:
+                    exp_v = float(np.asarray(const_arrays[ins[1]]).reshape(-1)[0])
+                    if abs(exp_v - 2.0) < 1e-6:
+                        env[outs[0]] = ops.mul(x_val, x_val)
+                    elif abs(exp_v - 0.5) < 1e-6:
+                        env[outs[0]] = ops.sqrt(x_val)
+                    elif abs(exp_v - 1.0) < 1e-6:
+                        env[outs[0]] = x_val
+                    else:
+                        raise NotImplementedError(f"ONNX Pow exponent {exp_v} not yet lowered")
+                else:
+                    raise NotImplementedError("ONNX Pow requires constant exponent")
+            elif op_t == "Clip":
+                x_val = get_val(ins[0])
+                min_v = float(np.asarray(const_arrays[ins[1]]).reshape(-1)[0]) if len(ins) > 1 and ins[1] in const_arrays else None
+                max_v = float(np.asarray(const_arrays[ins[2]]).reshape(-1)[0]) if len(ins) > 2 and ins[2] in const_arrays else None
+                if min_v == 0.0 and max_v is None:
+                    env[outs[0]] = ops.relu(x_val)
+                else:
+                    raise NotImplementedError(f"ONNX Clip(min={min_v}, max={max_v}) not yet lowered")
+            elif op_t == "Cast":
+                dst_dt = _onnx_elem_type_to_aether(int(_get_attr(node, "to")))
+                x_val = get_val(ins[0])
+                env[outs[0]] = ops.cast(x_val, dst_dt) if dst_dt != x_val.type.dtype else x_val
             elif op_t == "MatMul":
                 env[outs[0]] = ops.matmul(get_val(ins[0]), get_val(ins[1]))
             elif op_t == "Gemm":
@@ -206,9 +284,7 @@ def from_onnx(
             elif op_t == "Relu":
                 env[outs[0]] = ops.relu(get_val(ins[0]))
             elif op_t == "Gelu":
-                approx = _get_attr(node, "approximate", b"none")
-                if isinstance(approx, bytes):
-                    approx = approx.decode("utf-8")
+                approx = str(_get_attr(node, "approximate", "none"))
                 env[outs[0]] = ops.gelu(get_val(ins[0]), approximate=approx)
             elif op_t == "LayerNormalization":
                 x_val, scale_val = get_val(ins[0]), get_val(ins[1])
@@ -216,7 +292,6 @@ def from_onnx(
                 eps = float(_get_attr(node, "epsilon", 1e-5))
                 env[outs[0]] = ops.layer_norm(x_val, scale_val, bias_val, eps=eps)
             elif op_t == "BatchNormalization":
-                # 推理态 BatchNorm 常量折叠为仿射变换：y = x * eff_scale + eff_bias
                 x_val = get_val(ins[0])
                 gamma = const_arrays[ins[1]].astype(np.float32)
                 beta = const_arrays[ins[2]].astype(np.float32)
@@ -256,8 +331,44 @@ def from_onnx(
                     )
                 else:
                     raise NotImplementedError(f"ONNX Conv rank {x_val.type.rank} not supported")
+            elif op_t in ("ReduceMean", "ReduceSum"):
+                x_val = get_val(ins[0])
+                keepdims = bool(int(_get_attr(node, "keepdims", 1)))
+                if len(ins) > 1 and ins[1] in const_arrays:
+                    axes = [int(v) for v in np.asarray(const_arrays[ins[1]]).reshape(-1).tolist()]
+                else:
+                    axes_attr = _get_attr(node, "axes", None)
+                    axes = [int(v) for v in axes_attr] if axes_attr is not None else list(range(x_val.type.rank))
+                cur = x_val
+                norm_axes = sorted([a + cur.type.rank if a < 0 else a for a in axes], reverse=True)
+                for ax in norm_axes:
+                    cur = ops.reduce_mean(cur, axis=ax, keepdims=keepdims) if op_t == "ReduceMean" else ops.reduce_sum(cur, axis=ax, keepdims=keepdims)
+                env[outs[0]] = cur
+            elif op_t == "Unsqueeze":
+                x_val = get_val(ins[0])
+                if len(ins) > 1 and ins[1] in const_arrays:
+                    axes = [int(v) for v in np.asarray(const_arrays[ins[1]]).reshape(-1).tolist()]
+                else:
+                    axes = [int(v) for v in _get_attr(node, "axes", [])]
+                out_rank = x_val.type.rank + len(axes)
+                norm_axes = sorted([a + out_rank if a < 0 else a for a in axes])
+                shp = list(x_val.type.shape)
+                for ax in norm_axes:
+                    shp.insert(ax, StaticDim(1))
+                env[outs[0]] = ops.reshape(x_val, shp)
+            elif op_t == "Squeeze":
+                x_val = get_val(ins[0])
+                if len(ins) > 1 and ins[1] in const_arrays:
+                    axes = [int(v) for v in np.asarray(const_arrays[ins[1]]).reshape(-1).tolist()]
+                else:
+                    axes_attr = _get_attr(node, "axes", None)
+                    axes = [int(v) for v in axes_attr] if axes_attr is not None else [
+                        i for i, d in enumerate(x_val.type.shape) if isinstance(d, StaticDim) and d.value == 1
+                    ]
+                norm_set = {a + x_val.type.rank if a < 0 else a for a in axes}
+                shp = [d for i, d in enumerate(x_val.type.shape) if i not in norm_set]
+                env[outs[0]] = ops.reshape(x_val, shp)
             elif op_t == "Flatten":
-                from aether.graph.dim import AlgebraicDim, Dim, StaticDim
                 x_val = get_val(ins[0])
                 axis = int(_get_attr(node, "axis", 1))
                 if axis < 0:
@@ -278,7 +389,6 @@ def from_onnx(
                     x_val.type.shape[idx] if v == 0 else v for idx, v in enumerate(raw_shape)
                 ]
                 if -1 in resolved:
-                    from aether.graph.dim import AlgebraicDim, Dim, StaticDim
                     neg_idx = resolved.index(-1)
                     total: Dim = StaticDim(1)
                     for d in x_val.type.shape:
@@ -305,6 +415,27 @@ def from_onnx(
                 for ax, st, en in zip(axes, starts, ends):
                     cur = ops.slice_axis(cur, ax, st, en)
                 env[outs[0]] = cur
+            elif op_t == "Split":
+                x_val = get_val(ins[0])
+                axis = int(_get_attr(node, "axis", 0))
+                norm_axis = axis + x_val.type.rank if axis < 0 else axis
+                if len(ins) > 1 and ins[1] in const_arrays:
+                    splits = [int(v) for v in np.asarray(const_arrays[ins[1]]).reshape(-1).tolist()]
+                else:
+                    split_attr = _get_attr(node, "split", None)
+                    if split_attr is not None:
+                        splits = [int(v) for v in split_attr]
+                    else:
+                        dim = x_val.type.shape[norm_axis]
+                        if not isinstance(dim, StaticDim):
+                            raise NotImplementedError("ONNX equal Split on dynamic dim requires explicit split sizes")
+                        n_out = len(outs)
+                        chunk = dim.value // n_out
+                        splits = [chunk] * n_out
+                offset = 0
+                for out_name, sz in zip(outs, splits):
+                    env[out_name] = ops.slice_axis(x_val, norm_axis, offset, offset + sz)
+                    offset += sz
             elif op_t == "Softmax":
                 axis = int(_get_attr(node, "axis", -1))
                 env[outs[0]] = ops.softmax(get_val(ins[0]), axis=axis)

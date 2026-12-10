@@ -47,6 +47,14 @@ def SpecializeShapes : Pass<"aether-specialize-shapes", "mlir::ModuleOp"> {
   ];
 }
 
+def InlineCalls : Pass<"aether-inline-calls", "mlir::ModuleOp"> {
+  let summary = "Inline aether.call subgraph invocations into their caller aether.graph";
+  let dependentDialects = [
+    "::aether::AetherDialect",
+    "::aether::sh::AetherSHDialect"
+  ];
+}
+
 def ValidateDevices : Pass<"aether-validate-devices", "mlir::ModuleOp"> {
   let summary = "Verify device placement consistency across all aether ops";
 }

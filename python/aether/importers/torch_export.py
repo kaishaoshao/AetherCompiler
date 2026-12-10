@@ -1,12 +1,97 @@
-"""Layer 6 Importer: PyTorch `torch.export` (Core ATen FX) -> `aether_r` -> `aether`."""
+"""Layer 6 Importer: PyTorch `torch.export` (Core ATen FX) -> `aether_r` -> `aether`.
+
+核心增强：
+  1. 递归解析 SymPy AST（Add / Mul / FloorDiv / Mod / Integer / Symbol）精准映射为 L0 `aether_sh.expr`，
+     彻底解决复合 `SymInt`（如 `2*batch`、`seq_len // 2`、`seq_len + 1`）映射失败的问题；
+  2. 提供 `analyze_torch_export_coverage(exported_program)` 覆盖率与未支持算子诊断器；
+  3. 覆盖 28+ 高频 Core ATen 算子（Linear/Matmul/Conv/Norm/Softmax/Math/Reduction/Cat/Slice/Embedding/Cast）。
+"""
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Sequence
 
 from aether.dtype import DType, DeviceRef
 from aether.graph import Graph, TensorType, Weight, ops
+from aether.graph.dim import AlgebraicDim, Dim, StaticDim, SymbolicDim
 from aether.nn import CompiledModel
+
+SUPPORTED_ATEN_OPS = frozenset({
+    "aten.linear.default",
+    "aten.mm.default",
+    "aten.bmm.default",
+    "aten.matmul.default",
+    "aten.addmm.default",
+    "aten.add.Tensor",
+    "aten.add.Scalar",
+    "aten.sub.Tensor",
+    "aten.mul.Tensor",
+    "aten.mul.Scalar",
+    "aten.div.Tensor",
+    "aten.div.Scalar",
+    "aten.silu.default",
+    "aten.relu.default",
+    "aten.gelu.default",
+    "aten.sigmoid.default",
+    "aten.tanh.default",
+    "aten.exp.default",
+    "aten.sqrt.default",
+    "aten.neg.default",
+    "aten.layer_norm.default",
+    "aten.native_layer_norm.default",
+    "aten.mean.dim",
+    "aten.sum.dim_IntList",
+    "aten.cat.default",
+    "aten.slice.Tensor",
+    "aten.unsqueeze.default",
+    "aten.squeeze.dim",
+    "aten.reshape.default",
+    "aten.view.default",
+    "aten.permute.default",
+    "aten.transpose.int",
+    "aten._softmax.default",
+    "aten.softmax.int",
+    "aten.embedding.default",
+    "aten.conv2d.default",
+    "aten.convolution.default",
+    "aten._to_copy.default",
+})
+
+
+@dataclass(frozen=True)
+class TorchExportCoverageReport:
+    total_nodes: int
+    supported_nodes: int
+    coverage_ratio: float
+    op_histogram: dict[str, int]
+    unsupported_ops: dict[str, int]
+
+
+def analyze_torch_export_coverage(exported_program: Any) -> TorchExportCoverageReport:
+    """导入前静态诊断：统计 ExportedProgram 的 Core ATen 算子分布与覆盖率（自动忽略纯 SymInt 元数据计算）。"""
+    import torch
+
+    hist: dict[str, int] = {}
+    unsupported: dict[str, int] = {}
+    supported_cnt = 0
+    total = 0
+    for node in exported_program.graph.nodes:
+        if node.op != "call_function":
+            continue
+        tname = str(node.target)
+        if tname in ("_operator.getitem", "aten.sym_size.int", "aten.sym_numel.default"):
+            continue
+        if "val" in node.meta and isinstance(node.meta["val"], (int, torch.SymInt)):
+            continue
+        total += 1
+        hist[tname] = hist.get(tname, 0) + 1
+        if tname in SUPPORTED_ATEN_OPS:
+            supported_cnt += 1
+        else:
+            unsupported[tname] = unsupported.get(tname, 0) + 1
+    ratio = (supported_cnt / total) if total > 0 else 1.0
+    return TorchExportCoverageReport(total, supported_cnt, ratio, hist, unsupported)
 
 
 def _torch_dtype_to_aether(tdtype: Any) -> DType:
@@ -19,6 +104,7 @@ def _torch_dtype_to_aether(tdtype: Any) -> DType:
         torch.int64: DType.i64,
         torch.int32: DType.i32,
         torch.int8: DType.i8,
+        torch.uint8: DType.u8,
         torch.bool: DType.bool,
     }
     if tdtype not in mapping:
@@ -26,15 +112,94 @@ def _torch_dtype_to_aether(tdtype: Any) -> DType:
     return mapping[tdtype]
 
 
-def _fx_shape_to_dims(shape: Sequence[Any]) -> list[int | str]:
-    dims: list[int | str] = []
-    for s in shape:
-        if isinstance(s, int):
-            dims.append(s)
-        else:
-            # PyTorch SymInt（来自 torch.export.Dim）直接保留其符号名映射为 aether_sh.sym！
-            dims.append(str(s))
-    return dims
+def _sympy_to_dim(expr: Any) -> Dim:
+    """将 PyTorch SymInt 背后的 SymPy AST 递归精准翻译为 Aether L0 Dim（含 AlgebraicDim）。"""
+    import sympy
+
+    if isinstance(expr, int):
+        return StaticDim(int(expr))
+    if isinstance(expr, sympy.Integer):
+        return StaticDim(int(expr))
+    if isinstance(expr, sympy.Symbol):
+        return SymbolicDim(str(expr))
+
+    cls_name = type(expr).__name__
+    if cls_name == "FloorDiv" or (hasattr(expr, "func") and getattr(expr.func, "__name__", "") == "FloorDiv"):
+        return AlgebraicDim.canonical("floordiv", _sympy_to_dim(expr.args[0]), _sympy_to_dim(expr.args[1]))
+    if isinstance(expr, sympy.Mod):
+        return AlgebraicDim.canonical("mod", _sympy_to_dim(expr.args[0]), _sympy_to_dim(expr.args[1]))
+    if isinstance(expr, sympy.Min):
+        acc = _sympy_to_dim(expr.args[0])
+        for a in expr.args[1:]:
+            acc = AlgebraicDim.canonical("min", acc, _sympy_to_dim(a))
+        return acc
+    if isinstance(expr, sympy.Max):
+        acc = _sympy_to_dim(expr.args[0])
+        for a in expr.args[1:]:
+            acc = AlgebraicDim.canonical("max", acc, _sympy_to_dim(a))
+        return acc
+    if isinstance(expr, sympy.Add):
+        pos_terms: list[Dim] = []
+        neg_terms: list[Dim] = []
+        for arg in expr.args:
+            if isinstance(arg, sympy.Integer) and int(arg) < 0:
+                neg_terms.append(StaticDim(-int(arg)))
+            elif isinstance(arg, sympy.Mul) and isinstance(arg.args[0], sympy.Integer) and int(arg.args[0]) == -1:
+                rest = sympy.Mul(*arg.args[1:])
+                neg_terms.append(_sympy_to_dim(rest))
+            else:
+                pos_terms.append(_sympy_to_dim(arg))
+        if not pos_terms:
+            raise ValueError(f"Unsupported purely negative symbolic dimension: {expr}")
+        acc = pos_terms[0]
+        for t in pos_terms[1:]:
+            acc = AlgebraicDim.canonical("add", acc, t)
+        for t in neg_terms:
+            acc = AlgebraicDim.canonical("sub", acc, t)
+        return acc
+    if isinstance(expr, sympy.Mul):
+        num_terms: list[Dim] = []
+        den_terms: list[Dim] = []
+        for arg in expr.args:
+            if isinstance(arg, sympy.Rational) and not isinstance(arg, sympy.Integer):
+                if int(arg.p) != 1:
+                    num_terms.append(StaticDim(int(arg.p)))
+                den_terms.append(StaticDim(int(arg.q)))
+            elif isinstance(arg, sympy.Pow) and arg.args[1] == -1:
+                den_terms.append(_sympy_to_dim(arg.args[0]))
+            else:
+                num_terms.append(_sympy_to_dim(arg))
+        acc = num_terms[0] if num_terms else StaticDim(1)
+        for t in num_terms[1:]:
+            acc = AlgebraicDim.canonical("mul", acc, t)
+        for t in den_terms:
+            acc = AlgebraicDim.canonical("floordiv", acc, t)
+        return acc
+
+    raise ValueError(f"Unsupported symbolic dimension AST in torch.export: {expr!r} (type={type(expr)})")
+
+
+def _fx_dim_to_aether(s: Any) -> Dim:
+    if isinstance(s, int):
+        return StaticDim(int(s))
+    node = getattr(s, "node", None)
+    if node is not None and hasattr(node, "expr"):
+        return _sympy_to_dim(node.expr)
+    if hasattr(s, "args") and hasattr(s, "func"):
+        return _sympy_to_dim(s)
+    return SymbolicDim(str(s))
+
+
+def _fx_shape_to_dims(shape: Sequence[Any]) -> list[Dim]:
+    return [_fx_dim_to_aether(s) for s in shape]
+
+
+def _resolve_fx_dim_arg(arg: Any, env: dict[Any, Any]) -> Dim:
+    if isinstance(arg, int):
+        return StaticDim(int(arg))
+    if hasattr(arg, "meta") and "val" in arg.meta:
+        return _fx_dim_to_aether(arg.meta["val"])
+    return _fx_dim_to_aether(arg)
 
 
 def from_torch_export(
@@ -45,13 +210,7 @@ def from_torch_export(
     name: str | None = None,
     device: DeviceRef | None = None,
 ) -> tuple[CompiledModel, dict[str, Any]]:
-    """通过 torch.export 将任意 PyTorch nn.Module 统一下降到 Layer 1 `aether` IR。
-
-    Returns:
-        (compiled_model, weights_dict):
-        - compiled_model: 经过完整 FrontendPipeline 验证的 Layer 1 CompiledModel；
-        - weights_dict: 与 IR 中 aether.constant.external 精确绑定的外部权重字典。
-    """
+    """通过 torch.export 将任意 PyTorch nn.Module 统一下降到 Layer 1 `aether` IR。"""
     import torch
 
     dev = device or DeviceRef.NPU(0)
@@ -63,7 +222,6 @@ def from_torch_export(
     param_and_buf_inputs.update(graph_sig.inputs_to_parameters)
     param_and_buf_inputs.update(graph_sig.inputs_to_buffers)
 
-    # 1. 识别真实用户输入 Placeholder（排除已提升为外部权重的参数与 Buffer）
     user_input_nodes = []
     input_types: list[TensorType] = []
     for node in ep.graph.nodes:
@@ -113,42 +271,164 @@ def from_torch_export(
 
             target_name = str(node.target)
             a = node.args
+            kw = node.kwargs
 
-            if target_name in ("aten.linear.default",):
-                # PyTorch aten.linear(x, weight[out, in], bias=None) -> matmul(x, transpose(weight)) + bias
-                x = env[a[0]]
-                w = env[a[1]]
-                wt = ops.transpose(w, [1, 0])
-                y = ops.matmul(x, wt)
+            # 跳过纯 SymInt 元数据计算节点（如 aten.sym_size / operator.mul on SymInt）
+            if target_name in ("aten.sym_size.int", "aten.sym_numel.default") or (
+                "val" in node.meta and isinstance(node.meta["val"], (int, torch.SymInt))
+            ):
+                continue
+
+            if target_name == "_operator.getitem":
+                env[node] = env[a[0]][int(a[1])]
+                continue
+
+            if target_name == "aten.linear.default":
+                x, w = env[a[0]], env[a[1]]
+                y = ops.matmul(x, ops.transpose(w, [1, 0]))
                 if len(a) > 2 and a[2] is not None:
                     y = ops.add(y, env[a[2]])
                 env[node] = y
+            elif target_name == "aten.addmm.default":
+                bias, x, w = env[a[0]], env[a[1]], env[a[2]]
+                y = ops.matmul(x, w)
+                env[node] = ops.add(y, bias)
             elif target_name in ("aten.mm.default", "aten.bmm.default", "aten.matmul.default"):
                 env[node] = ops.matmul(env[a[0]], env[a[1]])
-            elif target_name in ("aten.add.Tensor",):
+            elif target_name == "aten.add.Tensor":
                 env[node] = ops.add(env[a[0]], env[a[1]])
-            elif target_name in ("aten.mul.Tensor",):
+            elif target_name == "aten.sub.Tensor":
+                env[node] = ops.sub(env[a[0]], env[a[1]])
+            elif target_name == "aten.mul.Tensor":
                 env[node] = ops.mul(env[a[0]], env[a[1]])
-            elif target_name in ("aten.silu.default",):
+            elif target_name == "aten.mul.Scalar":
+                env[node] = ops.scale(env[a[0]], float(a[1]))
+            elif target_name == "aten.div.Tensor":
+                env[node] = ops.div(env[a[0]], env[a[1]])
+            elif target_name == "aten.div.Scalar":
+                env[node] = ops.scale(env[a[0]], 1.0 / float(a[1]))
+            elif target_name == "aten.silu.default":
                 env[node] = ops.silu(env[a[0]])
+            elif target_name == "aten.relu.default":
+                env[node] = ops.relu(env[a[0]])
+            elif target_name == "aten.gelu.default":
+                approx = str(kw.get("approximate", "none"))
+                env[node] = ops.gelu(env[a[0]], approximate=approx)
+            elif target_name == "aten.sigmoid.default":
+                env[node] = ops.sigmoid(env[a[0]])
+            elif target_name == "aten.tanh.default":
+                env[node] = ops.tanh(env[a[0]])
+            elif target_name == "aten.exp.default":
+                env[node] = ops.exp(env[a[0]])
+            elif target_name == "aten.sqrt.default":
+                env[node] = ops.sqrt(env[a[0]])
+            elif target_name == "aten.neg.default":
+                env[node] = ops.neg(env[a[0]])
+            elif target_name in ("aten.layer_norm.default", "aten.native_layer_norm.default"):
+                x = env[a[0]]
+                w = env[a[2]] if len(a) > 2 and a[2] is not None else None
+                b = env[a[3]] if len(a) > 3 and a[3] is not None else None
+                eps = float(a[4]) if len(a) > 4 else 1e-5
+                if w is None:
+                    raise NotImplementedError("layer_norm without affine weight not yet lowered")
+                res = ops.layer_norm(x, w, b, eps=eps)
+                env[node] = (res,) if target_name == "aten.native_layer_norm.default" else res
+            elif target_name == "aten.mean.dim":
+                x = env[a[0]]
+                dims_arg = list(a[1]) if isinstance(a[1], (list, tuple)) else [int(a[1])]
+                keepdim = bool(a[2]) if len(a) > 2 else False
+                cur = x
+                for ax in sorted([int(d) if int(d) >= 0 else int(d) + cur.type.rank for d in dims_arg], reverse=True):
+                    cur = ops.reduce_mean(cur, axis=ax, keepdims=keepdim)
+                env[node] = cur
+            elif target_name == "aten.sum.dim_IntList":
+                x = env[a[0]]
+                dims_arg = list(a[1]) if isinstance(a[1], (list, tuple)) else [int(a[1])]
+                keepdim = bool(a[2]) if len(a) > 2 else False
+                cur = x
+                for ax in sorted([int(d) if int(d) >= 0 else int(d) + cur.type.rank for d in dims_arg], reverse=True):
+                    cur = ops.reduce_sum(cur, axis=ax, keepdims=keepdim)
+                env[node] = cur
+            elif target_name == "aten.cat.default":
+                tensors = [env[t] for t in a[0]]
+                axis = int(a[1]) if len(a) > 1 else 0
+                env[node] = ops.concat(tensors, axis=axis)
+            elif target_name == "aten.slice.Tensor":
+                x = env[a[0]]
+                axis = int(a[1]) if len(a) > 1 else 0
+                start = int(a[2]) if len(a) > 2 and a[2] is not None else 0
+                end_raw = a[3] if len(a) > 3 else None
+                rank = x.type.rank
+                norm_axis = axis + rank if axis < 0 else axis
+                if end_raw is None or (isinstance(end_raw, int) and end_raw > 2**60):
+                    dim = x.type.shape[norm_axis]
+                    if not isinstance(dim, StaticDim):
+                        raise NotImplementedError("Dynamic open-ended slice end not yet supported")
+                    end = dim.value
+                else:
+                    end = int(end_raw)
+                env[node] = ops.slice_axis(x, norm_axis, start, end)
+            elif target_name == "aten.unsqueeze.default":
+                x = env[a[0]]
+                dim = int(a[1])
+                rank = x.type.rank
+                norm = dim + rank + 1 if dim < 0 else dim
+                shp = list(x.type.shape)
+                shp.insert(norm, StaticDim(1))
+                env[node] = ops.reshape(x, shp)
+            elif target_name == "aten.squeeze.dim":
+                x = env[a[0]]
+                dim = int(a[1])
+                rank = x.type.rank
+                norm = dim + rank if dim < 0 else dim
+                shp = [d for i, d in enumerate(x.type.shape) if i != norm]
+                env[node] = ops.reshape(x, shp)
             elif target_name in ("aten.reshape.default", "aten.view.default"):
-                dims = [int(d) if isinstance(d, int) else str(d) for d in a[1]]
-                env[node] = ops.reshape(env[a[0]], dims)
-            elif target_name in ("aten.permute.default",):
-                env[node] = ops.transpose(env[a[0]], list(a[1]))
-            elif target_name in ("aten.transpose.int",):
+                x = env[a[0]]
+                if "val" in node.meta:
+                    dims = _fx_shape_to_dims(node.meta["val"].shape)
+                else:
+                    dims = [_resolve_fx_dim_arg(d, env) for d in a[1]]
+                env[node] = ops.reshape(x, dims)
+            elif target_name == "aten.permute.default":
+                env[node] = ops.transpose(env[a[0]], [int(p) for p in a[1]])
+            elif target_name == "aten.transpose.int":
                 x = env[a[0]]
                 rank = x.type.rank
-                d0 = a[1] + rank if a[1] < 0 else a[1]
-                d1 = a[2] + rank if a[2] < 0 else a[2]
+                d0 = int(a[1]) + rank if int(a[1]) < 0 else int(a[1])
+                d1 = int(a[2]) + rank if int(a[2]) < 0 else int(a[2])
                 perm = list(range(rank))
                 perm[d0], perm[d1] = perm[d1], perm[d0]
                 env[node] = ops.transpose(x, perm)
             elif target_name in ("aten._softmax.default", "aten.softmax.int"):
                 env[node] = ops.softmax(env[a[0]], axis=int(a[1]))
-            elif target_name in ("aten.embedding.default",):
-                # aten.embedding(weight, indices) -> Aether ops.embedding(indices, weight)
+            elif target_name == "aten.embedding.default":
                 env[node] = ops.embedding(env[a[1]], env[a[0]])
+            elif target_name == "aten.conv2d.default":
+                x, w = env[a[0]], env[a[1]]
+                b = env[a[2]] if len(a) > 2 and a[2] is not None else None
+                stride = tuple(a[3]) if len(a) > 3 else (1, 1)
+                padding = tuple(a[4]) if len(a) > 4 else (0, 0)
+                dilation = tuple(a[5]) if len(a) > 5 else (1, 1)
+                groups = int(a[6]) if len(a) > 6 else 1
+                env[node] = ops.conv2d(x, w, b, stride=stride, padding=padding, dilation=dilation, groups=groups)
+            elif target_name == "aten.convolution.default":
+                x, w = env[a[0]], env[a[1]]
+                b = env[a[2]] if len(a) > 2 and a[2] is not None else None
+                stride = tuple(a[3])
+                padding = tuple(a[4])
+                dilation = tuple(a[5])
+                groups = int(a[8])
+                if x.type.rank == 4:
+                    env[node] = ops.conv2d(x, w, b, stride=stride, padding=padding, dilation=dilation, groups=groups)
+                elif x.type.rank == 3:
+                    env[node] = ops.conv1d(x, w, b, stride=stride[0], padding=padding[0], dilation=dilation[0], groups=groups)
+                else:
+                    raise NotImplementedError(f"aten.convolution rank {x.type.rank} not supported")
+            elif target_name == "aten._to_copy.default":
+                x = env[a[0]]
+                dst_dt = _torch_dtype_to_aether(kw["dtype"]) if "dtype" in kw and kw["dtype"] is not None else x.type.dtype
+                env[node] = ops.cast(x, dst_dt) if dst_dt != x.type.dtype else x
             else:
                 raise NotImplementedError(
                     f"ATen op '{target_name}' is not yet lowered by Aether torch_export importer"

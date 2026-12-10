@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from aether.graph.dim import StaticDim, SymbolicDim
+from aether.graph.dim import AlgebraicDim, Dim, StaticDim, SymbolicDim
 from aether.graph.ir import GraphModuleIR, OpRecord
 from aether.graph.types import BufferType, ChainType, TensorType
 
@@ -126,19 +126,28 @@ class AetherTorchInterpreter:
             assert isinstance(ty, (TensorType, BufferType))
             if arr.ndim != ty.rank:
                 raise ValueError(f"Rank mismatch: expected {ty.rank}, got {arr.ndim}")
+            def _bind_dim(d: Dim, val: int) -> None:
+                if isinstance(d, StaticDim):
+                    if d.value != val:
+                        raise ValueError(f"Static dim mismatch: expected {d.value}, got {val}")
+                elif isinstance(d, SymbolicDim):
+                    if d.name in bindings and bindings[d.name] != val:
+                        raise ValueError(
+                            f"Conflicting binding for symbol '{d.name}': {bindings[d.name]} vs {val}"
+                        )
+                    bindings[d.name] = int(val)
+                elif isinstance(d, AlgebraicDim):
+                    if d.op == "mul" and isinstance(d.rhs, StaticDim) and d.rhs.value != 0:
+                        if val % d.rhs.value != 0:
+                            raise ValueError(f"Runtime dim {val} not divisible by {d.rhs.value} for {d}")
+                        _bind_dim(d.lhs, val // d.rhs.value)
+                    elif d.op == "add" and isinstance(d.rhs, StaticDim):
+                        _bind_dim(d.lhs, val - d.rhs.value)
+                    elif d.op == "sub" and isinstance(d.rhs, StaticDim):
+                        _bind_dim(d.lhs, val + d.rhs.value)
+
             for dim_expr, actual_dim in zip(ty.shape, arr.shape):
-                if isinstance(dim_expr, StaticDim):
-                    if dim_expr.value != actual_dim:
-                        raise ValueError(
-                            f"Static dim mismatch: expected {dim_expr.value}, got {actual_dim}"
-                        )
-                elif isinstance(dim_expr, SymbolicDim):
-                    if dim_expr.name in bindings and bindings[dim_expr.name] != actual_dim:
-                        raise ValueError(
-                            f"Conflicting binding for symbol '{dim_expr.name}': "
-                            f"{bindings[dim_expr.name]} vs {actual_dim}"
-                        )
-                    bindings[dim_expr.name] = int(actual_dim)
+                _bind_dim(dim_expr, int(actual_dim))
         return bindings
 
     def execute(self, *inputs: Any) -> list[Any]:
@@ -211,6 +220,42 @@ class AetherTorchInterpreter:
 
         if op.name == "aether.gelu":
             return [F.gelu(args[0], approximate=str(op.attrs.get("approximate", "none")))]
+
+        if op.name == "aether.sigmoid":
+            return [torch.sigmoid(args[0])]
+
+        if op.name == "aether.tanh":
+            return [torch.tanh(args[0])]
+
+        if op.name == "aether.exp":
+            return [torch.exp(args[0])]
+
+        if op.name == "aether.sqrt":
+            return [torch.sqrt(args[0])]
+
+        if op.name == "aether.neg":
+            return [-args[0]]
+
+        if op.name == "aether.reduce_mean":
+            return [args[0].mean(dim=int(op.attrs["axis"]), keepdim=bool(op.attrs.get("keepdims", True)))]
+
+        if op.name == "aether.reduce_sum":
+            return [args[0].sum(dim=int(op.attrs["axis"]), keepdim=bool(op.attrs.get("keepdims", True)))]
+
+        if op.name == "aether.cast":
+            res_ty = op.result_types[0]
+            assert isinstance(res_ty, TensorType)
+            cast_map = {
+                "f32": torch.float32,
+                "f16": torch.float16,
+                "bf16": torch.bfloat16,
+                "i64": torch.int64,
+                "i32": torch.int32,
+                "i8": torch.int8,
+                "u8": torch.uint8,
+                "bool": torch.bool,
+            }
+            return [args[0].to(cast_map[res_ty.dtype.value])]
 
         if op.name == "aether.matmul":
             assert args[0].ndim == args[1].ndim and args[0].shape[:-2] == args[1].shape[:-2], (
@@ -334,6 +379,28 @@ class AetherTorchInterpreter:
         if op.name == "aether.collective.all_gather":
             gathered = torch.cat(args, dim=int(op.attrs["axis"]))
             return [gathered.clone() for _ in args]
+
+        if op.name == "aether.collective.all_to_all":
+            n_lanes = len(args)
+            s_ax = int(op.attrs["split_axis"])
+            c_ax = int(op.attrs["concat_axis"])
+            chunks_per_src = [torch.chunk(t, n_lanes, dim=s_ax) for t in args]
+            return [
+                torch.cat([chunks_per_src[src][dst] for src in range(n_lanes)], dim=c_ax).contiguous()
+                for dst in range(n_lanes)
+            ]
+
+        if op.name == "aether.call":
+            callee = str(op.attrs["callee"])
+            sub_ir = self.graph_ir.subgraphs[callee]
+            # 剔除尾部隐式 !aether.chain 操作数后递归执行子图，再补回 chain 令牌
+            tensor_args = [
+                val for val, ty in zip(args, op.operand_types) if not isinstance(ty, ChainType)
+            ]
+            sub_interp = AetherTorchInterpreter(sub_ir, weights=self.weights, device=self.device)
+            sub_outs = sub_interp.execute(*tensor_args)
+            has_chain_out = any(isinstance(t, ChainType) for t in op.result_types)
+            return list(sub_outs) + (["<chain>"] if has_chain_out else [])
 
         if op.name == "aether.custom":
             sym = op.attrs["symbol"]

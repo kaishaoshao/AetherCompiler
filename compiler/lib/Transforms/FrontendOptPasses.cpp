@@ -4,6 +4,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -16,6 +17,7 @@ namespace aether {
 #define GEN_PASS_DEF_FOLDEXTERNALWEIGHTTRANSPOSE
 #define GEN_PASS_DEF_FUSEHORIZONTALMATMUL
 #define GEN_PASS_DEF_SPECIALIZESHAPES
+#define GEN_PASS_DEF_INLINECALLS
 #include "aether/Transforms/Passes.h.inc"
 } // namespace aether
 
@@ -102,6 +104,29 @@ struct EliminateIdentityOpsPass
 };
 
 //===----------------------------------------------------------------------===//
+// Helper: Record Machine-Readable Weight Packing Plan on ModuleOp
+//===----------------------------------------------------------------------===//
+
+static void appendWeightPlanEntry(ModuleOp module, DictionaryAttr entry) {
+  if (!module) return;
+  MLIRContext *ctx = module.getContext();
+  Builder b(ctx);
+  auto dstAttr = entry.getAs<StringAttr>("dst");
+  SmallVector<Attribute> entries;
+  if (auto existing = module->getAttrOfType<ArrayAttr>("aether.weight_plan")) {
+    for (Attribute a : existing) {
+      if (auto d = llvm::dyn_cast<DictionaryAttr>(a)) {
+        if (dstAttr && d.getAs<StringAttr>("dst") == dstAttr)
+          return; // Deduplicate identical derived weight entry
+      }
+      entries.push_back(a);
+    }
+  }
+  entries.push_back(entry);
+  module->setAttr("aether.weight_plan", b.getArrayAttr(entries));
+}
+
+//===----------------------------------------------------------------------===//
 // Pass 2: FoldExternalWeightTransposePass (ONNX Gemm transB=1 零运行时转置折叠)
 //===----------------------------------------------------------------------===//
 
@@ -113,6 +138,17 @@ struct FoldWeightTransposePattern : public OpRewritePattern<TransposeOp> {
     std::string foldedName = extOp.getWeightName().str() + "#transpose";
     for (int64_t p : op.getPerm())
       foldedName += "_" + std::to_string(p);
+
+    if (auto mod = op->getParentOfType<ModuleOp>()) {
+      SmallVector<NamedAttribute> planFields;
+      planFields.push_back(rewriter.getNamedAttr("dst", rewriter.getStringAttr(foldedName)));
+      planFields.push_back(rewriter.getNamedAttr("op", rewriter.getStringAttr("transpose")));
+      planFields.push_back(rewriter.getNamedAttr("perm", rewriter.getDenseI64ArrayAttr(op.getPerm())));
+      planFields.push_back(rewriter.getNamedAttr(
+          "sources", rewriter.getArrayAttr({rewriter.getStringAttr(extOp.getWeightName())})));
+      appendWeightPlanEntry(mod, rewriter.getDictionaryAttr(planFields));
+    }
+
     rewriter.replaceOpWithNewOp<ConstantExternalOp>(
         op, op.getResult().getType(), rewriter.getStringAttr(foldedName));
     return success();
@@ -192,6 +228,21 @@ struct FuseHorizontalMatmulPass
 
         OpBuilder b(matmuls.front());
         Location loc = matmuls.front().getLoc();
+
+        // 0. 将水平拼接派生规则写入模块级 aether.weight_plan（打通离线权重预打包与 Runtime 加载）
+        {
+          SmallVector<Attribute> srcNames;
+          for (MatmulOp mm : matmuls) {
+            auto ext = unwrapExternalWeight(mm.getRhs());
+            srcNames.push_back(b.getStringAttr(ext.getWeightName()));
+          }
+          SmallVector<NamedAttribute> planFields;
+          planFields.push_back(b.getNamedAttr("axis", b.getI64IntegerAttr(1)));
+          planFields.push_back(b.getNamedAttr("dst", b.getStringAttr(fusedWeightName)));
+          planFields.push_back(b.getNamedAttr("op", b.getStringAttr("concat")));
+          planFields.push_back(b.getNamedAttr("sources", b.getArrayAttr(srcNames)));
+          appendWeightPlanEntry(getOperation(), b.getDictionaryAttr(planFields));
+        }
 
         // 1. 构造融合后的 2D 外部权重 [K, sum(N_i)]；若原 RHS 带 batch 广播则自动补齐 broadcast_to
         auto fusedWShape = sh::ShapeAttr::get(ctx, {kDim, sh::ConstDimAttr::get(ctx, totalN)});
@@ -338,6 +389,57 @@ struct SpecializeShapesPass
                  ElimIdentityScale, SimplifyTranspose>(ctx);
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
+  }
+};
+
+//===----------------------------------------------------------------------===//
+// Pass 5: InlineCallsPass (`--aether-inline-calls`)
+//===----------------------------------------------------------------------===//
+
+struct InlineCallsPass
+    : public aether::impl::InlineCallsBase<InlineCallsPass> {
+  void runOnOperation() override {
+    ModuleOp mod = getOperation();
+    SymbolTable symTable(mod);
+
+    // 迭代展开嵌套/顺序 aether.call，上限防止非法自递归死循环
+    for (int iter = 0; iter < 64; ++iter) {
+      SmallVector<aether::CallOp> calls;
+      mod.walk([&](aether::CallOp c) { calls.push_back(c); });
+      if (calls.empty()) break;
+
+      for (aether::CallOp callOp : calls) {
+        auto callee = symTable.lookup<aether::GraphOp>(callOp.getCallee());
+        if (!callee || callee.getBody().empty()) {
+          callOp.emitOpError("cannot inline missing or empty callee @") << callOp.getCallee();
+          signalPassFailure();
+          return;
+        }
+        if (callOp->getParentOfType<aether::GraphOp>() == callee) {
+          callOp.emitOpError("recursive aether.call is forbidden");
+          signalPassFailure();
+          return;
+        }
+        Block &calleeBlock = callee.getBody().front();
+        IRMapping mapping;
+        for (auto [arg, val] : llvm::zip(calleeBlock.getArguments(), callOp.getOperands()))
+          mapping.map(arg, val);
+
+        OpBuilder b(callOp);
+        SmallVector<Value> mappedOutputs;
+        for (Operation &bodyOp : calleeBlock) {
+          if (auto outOp = dyn_cast<aether::OutputOp>(bodyOp)) {
+            for (Value v : outOp.getOperands())
+              mappedOutputs.push_back(mapping.lookupOrDefault(v));
+          } else {
+            b.clone(bodyOp, mapping);
+          }
+        }
+        for (auto [res, rep] : llvm::zip(callOp.getResults(), mappedOutputs))
+          res.replaceAllUsesWith(rep);
+        callOp.erase();
+      }
+    }
   }
 };
 

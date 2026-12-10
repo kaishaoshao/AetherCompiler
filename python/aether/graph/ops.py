@@ -7,7 +7,8 @@ from typing import Any, Mapping, Sequence
 from aether.dtype import DType
 from aether.graph.dim import AlgebraicDim, Dim, DimLike, StaticDim, broadcast_shapes
 from aether.graph.graph import BufferValue, Graph, TensorValue, Value
-from aether.graph.types import TensorType, Weight
+from aether.graph.ir import TypeLike
+from aether.graph.types import ChainType, TensorType, Weight
 
 
 def constant_external(weight: Weight) -> TensorValue:
@@ -296,6 +297,32 @@ def buffer_slice_store(
     )
 
 
+def call(
+    callee: str,
+    operands: Sequence[Value],
+    out_types: Sequence[TensorType] | None = None,
+) -> list[TensorValue]:
+    """调用同模块中通过 `with g.subgraph(callee, ...)` 定义的模块化子图（自动串联 !aether.chain）。"""
+    g = Graph.current()
+    if out_types is None:
+        if callee not in g._subgraphs:
+            raise KeyError(f"Subgraph '@{callee}' not defined in current Graph")
+        sub_ir = g._subgraphs[callee]
+        # 剔除子图尾部隐式 !aether.chain 输出，由 emit_op(has_side_effect=True) 自动接管
+        inferred = [t for t in sub_ir.output_types if not isinstance(t, ChainType)]
+        res_types: Sequence[TypeLike] = inferred
+    else:
+        res_types = list(out_types)
+    res = g.emit_op(
+        "aether.call",
+        operands,
+        res_types,
+        attrs={"callee": callee},
+        has_side_effect=True,
+    )
+    return [v for v in res]  # type: ignore[return-value]
+
+
 def custom(
     symbol: str,
     values: Sequence[Value],
@@ -324,6 +351,55 @@ def all_reduce(inputs: Sequence[TensorValue], reduce_op: str = "sum") -> list[Te
     return [v for v in res]  # type: ignore[return-value]
 
 
+def sigmoid(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.sigmoid", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def tanh(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.tanh", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def exp(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.exp", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def sqrt(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.sqrt", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def neg(x: TensorValue) -> TensorValue:
+    return Graph.current().emit_op("aether.neg", [x], [x.type])[0]  # type: ignore[return-value]
+
+
+def _reduce_shape(x: TensorValue, axis: int, keepdims: bool) -> tuple[int, TensorType]:
+    rank = x.type.rank
+    norm_axis = axis + rank if axis < 0 else axis
+    if norm_axis < 0 or norm_axis >= rank:
+        raise ValueError(f"reduce axis {axis} out of range for rank {rank}")
+    out_dims: list[Dim] = []
+    for i, d in enumerate(x.type.shape):
+        if i == norm_axis:
+            if keepdims:
+                out_dims.append(StaticDim(1))
+        else:
+            out_dims.append(d)
+    return norm_axis, TensorType(x.type.dtype, tuple(out_dims), device=x.type.device)
+
+
+def reduce_mean(x: TensorValue, axis: int = -1, keepdims: bool = True) -> TensorValue:
+    norm_axis, out_ty = _reduce_shape(x, axis, keepdims)
+    return Graph.current().emit_op(
+        "aether.reduce_mean", [x], [out_ty], attrs={"axis": norm_axis, "keepdims": bool(keepdims)}
+    )[0]  # type: ignore[return-value]
+
+
+def reduce_sum(x: TensorValue, axis: int = -1, keepdims: bool = True) -> TensorValue:
+    norm_axis, out_ty = _reduce_shape(x, axis, keepdims)
+    return Graph.current().emit_op(
+        "aether.reduce_sum", [x], [out_ty], attrs={"axis": norm_axis, "keepdims": bool(keepdims)}
+    )[0]  # type: ignore[return-value]
+
+
 def all_gather(inputs: Sequence[TensorValue], axis: int = -1) -> list[TensorValue]:
     """硬件无关多卡集合通信 AllGather。"""
     if len(inputs) < 2:
@@ -340,5 +416,31 @@ def all_gather(inputs: Sequence[TensorValue], axis: int = -1) -> list[TensorValu
         out_types.append(TensorType(v.type.dtype, tuple(shp), device=v.type.device))
     res = Graph.current().emit_op(
         "aether.collective.all_gather", list(inputs), out_types, attrs={"axis": norm_axis}
+    )
+    return [v for v in res]  # type: ignore[return-value]
+
+
+def all_to_all(
+    inputs: Sequence[TensorValue], split_axis: int = 0, concat_axis: int = 0
+) -> list[TensorValue]:
+    """硬件无关多卡集合通信 AllToAll（Expert Parallel MoE Token Dispatch / Combine）。"""
+    n_lanes = len(inputs)
+    if n_lanes < 2:
+        raise ValueError("all_to_all requires >= 2 device lanes")
+    rank = inputs[0].type.rank
+    norm_split = split_axis + rank if split_axis < 0 else split_axis
+    norm_concat = concat_axis + rank if concat_axis < 0 else concat_axis
+    out_types = []
+    for v in inputs:
+        shp = list(v.type.shape)
+        if norm_split != norm_concat:
+            shp[norm_split] = AlgebraicDim.canonical("floordiv", shp[norm_split], StaticDim(n_lanes))
+            shp[norm_concat] = AlgebraicDim.canonical("mul", shp[norm_concat], StaticDim(n_lanes))
+        out_types.append(TensorType(v.type.dtype, tuple(shp), device=v.type.device))
+    res = Graph.current().emit_op(
+        "aether.collective.all_to_all",
+        list(inputs),
+        out_types,
+        attrs={"split_axis": norm_split, "concat_axis": norm_concat},
     )
     return [v for v in res]  # type: ignore[return-value]

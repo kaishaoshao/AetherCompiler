@@ -132,11 +132,17 @@ static DictionaryAttr dictToMLIRAttr(MLIRContext *ctx, const nb::dict &pyDict) {
 
 /// 面向 Python SDK 的完整原生 C++ MLIR-19 构图与编译桥接器（Single Source of Truth）。
 struct PyGraphBuilder {
+  struct GraphFrame {
+    aether::GraphOp graphOp;
+    std::vector<Value> values;
+  };
+
   AetherPyContext *pyCtx;
   OwningOpRef<ModuleOp> module;
   aether::GraphOp graphOp;
   OpBuilder builder;
   std::vector<Value> values;
+  std::vector<GraphFrame> frameStack;
 
   PyGraphBuilder(AetherPyContext *ctx, const std::string &name,
                  const std::vector<std::string> &symParams)
@@ -253,6 +259,51 @@ struct PyGraphBuilder {
                   const std::string &file, int line) {
     return pushValue(builder.create<aether::GeluOp>(
         makeLoc(file, line), values.at(x), builder.getStringAttr(approximate)));
+  }
+
+  size_t emitSigmoid(size_t x, const std::string &file, int line) {
+    Value xv = values.at(x);
+    return pushValue(builder.create<aether::SigmoidOp>(makeLoc(file, line), xv.getType(), xv).getResult());
+  }
+
+  size_t emitTanh(size_t x, const std::string &file, int line) {
+    Value xv = values.at(x);
+    return pushValue(builder.create<aether::TanhOp>(makeLoc(file, line), xv.getType(), xv).getResult());
+  }
+
+  size_t emitExp(size_t x, const std::string &file, int line) {
+    Value xv = values.at(x);
+    return pushValue(builder.create<aether::ExpOp>(makeLoc(file, line), xv.getType(), xv).getResult());
+  }
+
+  size_t emitSqrt(size_t x, const std::string &file, int line) {
+    Value xv = values.at(x);
+    return pushValue(builder.create<aether::SqrtOp>(makeLoc(file, line), xv.getType(), xv).getResult());
+  }
+
+  size_t emitNeg(size_t x, const std::string &file, int line) {
+    Value xv = values.at(x);
+    return pushValue(builder.create<aether::NegOp>(makeLoc(file, line), xv.getType(), xv).getResult());
+  }
+
+  size_t emitReduceMean(size_t x, int64_t axis, bool keepdims,
+                        const std::vector<std::string> &outDims,
+                        const std::string &dtype, const std::string &devKind,
+                        int devId, const std::string &file, int line) {
+    auto outTy = makeTensorType(outDims, dtype, devKind, devId);
+    return pushValue(builder.create<aether::ReduceMeanOp>(
+        makeLoc(file, line), outTy, values.at(x),
+        builder.getI64IntegerAttr(axis), builder.getBoolAttr(keepdims)).getResult());
+  }
+
+  size_t emitReduceSum(size_t x, int64_t axis, bool keepdims,
+                       const std::vector<std::string> &outDims,
+                       const std::string &dtype, const std::string &devKind,
+                       int devId, const std::string &file, int line) {
+    auto outTy = makeTensorType(outDims, dtype, devKind, devId);
+    return pushValue(builder.create<aether::ReduceSumOp>(
+        makeLoc(file, line), outTy, values.at(x),
+        builder.getI64IntegerAttr(axis), builder.getBoolAttr(keepdims)).getResult());
   }
 
   size_t emitCast(size_t x, const std::vector<std::string> &outDims,
@@ -580,6 +631,160 @@ struct PyGraphBuilder {
     return ids;
   }
 
+  std::vector<size_t> emitAllToAll(const std::vector<size_t> &inputs,
+                                   int64_t splitAxis,
+                                   int64_t concatAxis,
+                                   const nb::list &outSpecs,
+                                   const std::string &file, int line) {
+    SmallVector<Value> vals;
+    for (size_t id : inputs) vals.push_back(values.at(id));
+    SmallVector<Type> resTypes;
+    for (auto specObj : outSpecs) {
+      nb::tuple spec = nb::cast<nb::tuple>(specObj);
+      resTypes.push_back(makeTensorType(
+          nb::cast<std::vector<std::string>>(spec[0]),
+          nb::cast<std::string>(spec[1]),
+          nb::cast<std::string>(spec[2]),
+          nb::cast<int>(spec[3])));
+    }
+    auto op = builder.create<aether::AllToAllOp>(
+        makeLoc(file, line), resTypes, vals,
+        builder.getI64IntegerAttr(splitAxis),
+        builder.getI64IntegerAttr(concatAxis));
+    std::vector<size_t> ids;
+    for (Value r : op.getResults()) ids.push_back(pushValue(r));
+    return ids;
+  }
+
+  // --- 子图模块化（begin_subgraph / end_subgraph / emit_call）---
+  void beginSubgraph(const std::string &subName, const std::vector<std::string> &symParams) {
+    frameStack.push_back(GraphFrame{graphOp, std::move(values)});
+    values.clear();
+
+    Location loc = builder.getUnknownLoc();
+    builder.setInsertionPointToEnd(module->getBody());
+    SmallVector<Attribute> symAttrs;
+    for (const auto &s : symParams)
+      symAttrs.push_back(builder.getStringAttr(s));
+    auto fnTy = builder.getFunctionType({}, {});
+    graphOp = builder.create<aether::GraphOp>(
+        loc, builder.getStringAttr(subName), TypeAttr::get(fnTy),
+        builder.getArrayAttr(symAttrs));
+    Block *entry = new Block();
+    graphOp.getBody().push_back(entry);
+    builder.setInsertionPointToEnd(entry);
+  }
+
+  void endSubgraph(const std::vector<size_t> &outputIds, const std::string &file, int line) {
+    if (frameStack.empty())
+      throw std::runtime_error("end_subgraph called without matching begin_subgraph");
+    finalizeOutputs(outputIds, file, line);
+    GraphFrame parent = std::move(frameStack.back());
+    frameStack.pop_back();
+    graphOp = parent.graphOp;
+    values = std::move(parent.values);
+    builder.setInsertionPointToEnd(&graphOp.getBody().front());
+  }
+
+  std::vector<size_t> emitCall(const std::string &callee,
+                               const std::vector<size_t> &operands,
+                               const nb::list &outSpecs,
+                               const std::string &file, int line) {
+    SmallVector<Value> vals;
+    for (size_t id : operands) vals.push_back(values.at(id));
+    SmallVector<Type> resTypes;
+    for (auto specObj : outSpecs) {
+      nb::tuple spec = nb::cast<nb::tuple>(specObj);
+      std::string kind = nb::cast<std::string>(spec[0]);
+      if (kind == "chain") {
+        resTypes.push_back(aether::ChainType::get(&pyCtx->ctx));
+      } else if (kind == "buffer") {
+        resTypes.push_back(makeBufferType(
+            nb::cast<std::vector<std::string>>(spec[1]),
+            nb::cast<std::string>(spec[2]),
+            nb::cast<std::string>(spec[3]),
+            nb::cast<int>(spec[4])));
+      } else {
+        resTypes.push_back(makeTensorType(
+            nb::cast<std::vector<std::string>>(spec[1]),
+            nb::cast<std::string>(spec[2]),
+            nb::cast<std::string>(spec[3]),
+            nb::cast<int>(spec[4])));
+      }
+    }
+    auto op = builder.create<aether::CallOp>(
+        makeLoc(file, line), resTypes,
+        FlatSymbolRefAttr::get(&pyCtx->ctx, callee), vals);
+    std::vector<size_t> ids;
+    for (Value r : op.getResults()) ids.push_back(pushValue(r));
+    return ids;
+  }
+
+  void inlineCalls() {
+    PassManager pm(&pyCtx->ctx);
+    pm.addPass(aether::createInlineCalls());
+    if (failed(pm.run(*module)))
+      throw std::runtime_error("Aether inline-calls pass failed");
+    if (failed(verify(*module)))
+      throw std::runtime_error("Aether IR verification failed after inline-calls");
+  }
+
+  /// 直接在 C++ 侧克隆 ModuleOp 后执行完整编译、可选内联/融合/特化并产出 `.aetherbc`，
+  /// 保持原 GraphBuilder 不可变（允许对同一已构图模型重复导出不同特化/优化版本，零 Python 二次翻译）。
+  nb::tuple exportArtifact(bool runPipeline, bool optPipeline,
+                           const std::string &specializeSpec,
+                           bool doInlineCalls, bool verifyRoundtrip) const {
+    OwningOpRef<ModuleOp> cloned = module.get().clone();
+    PassManager pm(&pyCtx->ctx);
+    if (doInlineCalls)
+      pm.addPass(aether::createInlineCalls());
+    if (optPipeline) {
+      aether::buildOptPipeline(pm);
+    } else if (runPipeline) {
+      aether::buildFrontendPipeline(pm);
+    }
+    if (!specializeSpec.empty()) {
+      aether::SpecializeShapesOptions opts;
+      opts.bindings = specializeSpec;
+      pm.addPass(aether::createSpecializeShapes(opts));
+    }
+    if (failed(pm.run(*cloned)))
+      throw std::runtime_error("Aether direct C++ export pipeline failed");
+    if (failed(verify(*cloned)))
+      throw std::runtime_error("Aether direct C++ IR verification failed");
+
+    std::string irText;
+    llvm::raw_string_ostream irOs(irText);
+    cloned->print(irOs);
+    irOs.flush();
+
+    std::string bcOut;
+    llvm::raw_string_ostream bcOs(bcOut);
+    if (failed(aether::contract::writeAetherBytecode(*cloned, bcOs)))
+      throw std::runtime_error("Failed to write .aetherbc bytecode");
+    bcOs.flush();
+
+    auto digest = aether::contract::computeContentDigest(*cloned);
+    if (failed(digest))
+      throw std::runtime_error("Failed to compute Aether content digest");
+
+    if (verifyRoundtrip) {
+      auto reloaded = aether::contract::readAetherBytecode(&pyCtx->ctx, bcOut);
+      if (!reloaded || failed(verify(*reloaded)))
+        throw std::runtime_error("Native .aetherbc round-trip verification failed");
+      std::string relText;
+      llvm::raw_string_ostream relOs(relText);
+      reloaded->print(relOs);
+      relOs.flush();
+      auto relDigest = aether::contract::computeContentDigest(*reloaded);
+      if (failed(relDigest) || *relDigest != *digest || relText != irText)
+        throw std::runtime_error("Native .aetherbc round-trip mismatch");
+    }
+
+    nb::list wp = weightPlanFromModule(*cloned);
+    return nb::make_tuple(irText, nb::bytes(bcOut.data(), bcOut.size()), *digest, wp);
+  }
+
   void runOptPipeline() {
     PassManager pm(&pyCtx->ctx);
     aether::buildOptPipeline(pm);
@@ -625,6 +830,42 @@ struct PyGraphBuilder {
     return nb::bytes(out.data(), out.size());
   }
 
+  static nb::list weightPlanFromModule(ModuleOp mod) {
+    nb::list out;
+    auto arr = mod->getAttrOfType<ArrayAttr>("aether.weight_plan");
+    if (!arr) return out;
+    for (Attribute elem : arr) {
+      auto d = llvm::dyn_cast<DictionaryAttr>(elem);
+      if (!d) continue;
+      nb::dict item;
+      if (auto dst = d.getAs<StringAttr>("dst"))
+        item["dst"] = dst.getValue().str();
+      if (auto op = d.getAs<StringAttr>("op"))
+        item["op"] = op.getValue().str();
+      if (auto srcs = d.getAs<ArrayAttr>("sources")) {
+        nb::list sList;
+        for (Attribute s : srcs) {
+          if (auto sa = llvm::dyn_cast<StringAttr>(s))
+            sList.append(sa.getValue().str());
+        }
+        item["sources"] = sList;
+      }
+      if (auto perm = d.getAs<DenseI64ArrayAttr>("perm")) {
+        nb::list pList;
+        for (int64_t p : perm.asArrayRef()) pList.append(p);
+        item["perm"] = pList;
+      }
+      if (auto axis = d.getAs<IntegerAttr>("axis"))
+        item["axis"] = axis.getInt();
+      out.append(item);
+    }
+    return out;
+  }
+
+  nb::list getWeightPlan() const {
+    return weightPlanFromModule(module.get());
+  }
+
   std::string contentDigest() const {
     auto digest = aether::contract::computeContentDigest(module.get());
     if (failed(digest))
@@ -646,6 +887,22 @@ static nb::tuple verifyBytecode(AetherPyContext *pyCtx, const nb::bytes &data) {
   if (failed(digest))
     throw std::runtime_error("Failed to compute digest for reloaded bytecode");
   return nb::make_tuple(irText, *digest);
+}
+
+static nb::list extractWeightPlanFromBytecode(AetherPyContext *pyCtx, const nb::bytes &data) {
+  llvm::StringRef ref(data.c_str(), data.size());
+  auto mod = aether::contract::readAetherBytecode(&pyCtx->ctx, ref);
+  if (!mod || failed(verify(*mod)))
+    throw std::runtime_error("Invalid or corrupt .aetherbc bytecode");
+  return PyGraphBuilder::weightPlanFromModule(*mod);
+}
+
+static nb::dict getDialectAbiVersion() {
+  nb::dict d;
+  d["aether"] = "1.0";
+  d["aether_sh"] = "1.0";
+  d["producer"] = std::string(aether::contract::kAetherBytecodeProducer);
+  return d;
 }
 
 } // namespace
@@ -670,6 +927,13 @@ NB_MODULE(_core, m) {
       .def("emit_silu", &PyGraphBuilder::emitSilu)
       .def("emit_relu", &PyGraphBuilder::emitRelu)
       .def("emit_gelu", &PyGraphBuilder::emitGelu)
+      .def("emit_sigmoid", &PyGraphBuilder::emitSigmoid)
+      .def("emit_tanh", &PyGraphBuilder::emitTanh)
+      .def("emit_exp", &PyGraphBuilder::emitExp)
+      .def("emit_sqrt", &PyGraphBuilder::emitSqrt)
+      .def("emit_neg", &PyGraphBuilder::emitNeg)
+      .def("emit_reduce_mean", &PyGraphBuilder::emitReduceMean)
+      .def("emit_reduce_sum", &PyGraphBuilder::emitReduceSum)
       .def("emit_cast", &PyGraphBuilder::emitCast)
       .def("emit_matmul", &PyGraphBuilder::emitMatmul)
       .def("emit_rms_norm", &PyGraphBuilder::emitRMSNorm)
@@ -697,12 +961,21 @@ NB_MODULE(_core, m) {
       .def("finalize_outputs", &PyGraphBuilder::finalizeOutputs)
       .def("emit_all_reduce", &PyGraphBuilder::emitAllReduce)
       .def("emit_all_gather", &PyGraphBuilder::emitAllGather)
+      .def("emit_all_to_all", &PyGraphBuilder::emitAllToAll)
+      .def("begin_subgraph", &PyGraphBuilder::beginSubgraph)
+      .def("end_subgraph", &PyGraphBuilder::endSubgraph)
+      .def("emit_call", &PyGraphBuilder::emitCall)
+      .def("inline_calls", &PyGraphBuilder::inlineCalls)
+      .def("export_artifact", &PyGraphBuilder::exportArtifact)
       .def("run_frontend_pipeline", &PyGraphBuilder::runFrontendPipeline)
       .def("run_opt_pipeline", &PyGraphBuilder::runOptPipeline)
       .def("specialize_shapes", &PyGraphBuilder::specializeShapes)
+      .def("get_weight_plan", &PyGraphBuilder::getWeightPlan)
       .def("dump_ir", &PyGraphBuilder::dumpIR)
       .def("to_bytecode", &PyGraphBuilder::toBytecode)
       .def("content_digest", &PyGraphBuilder::contentDigest);
 
   m.def("verify_bytecode", &verifyBytecode);
+  m.def("extract_weight_plan_from_bytecode", &extractWeightPlanFromBytecode);
+  m.def("get_dialect_abi_version", &getDialectAbiVersion);
 }

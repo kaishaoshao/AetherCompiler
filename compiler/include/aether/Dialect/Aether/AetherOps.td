@@ -111,6 +111,65 @@ def Aether_GeluOp : Aether_Op<"gelu", [Pure, SameOperandsAndResultType]> {
   let assemblyFormat = "$input attr-dict `:` type($result)";
 }
 
+def Aether_SigmoidOp : Aether_Op<"sigmoid", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise logistic sigmoid activation";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_TanhOp : Aether_Op<"tanh", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise hyperbolic tangent activation";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_ExpOp : Aether_Op<"exp", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise natural exponential";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_SqrtOp : Aether_Op<"sqrt", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise square root";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_NegOp : Aether_Op<"neg", [Pure, SameOperandsAndResultType]> {
+  let summary = "Elementwise arithmetic negation";
+  let arguments = (ins Aether_TensorType:$input);
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($result)";
+}
+
+def Aether_ReduceMeanOp : Aether_Op<"reduce_mean", [Pure]> {
+  let summary = "Reduce mean along a normalized axis";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    I64Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "true">:$keepdims
+  );
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
+def Aether_ReduceSumOp : Aether_Op<"reduce_sum", [Pure]> {
+  let summary = "Reduce sum along a normalized axis";
+  let arguments = (ins
+    Aether_TensorType:$input,
+    I64Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "true">:$keepdims
+  );
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  let hasVerifier = 1;
+}
+
 def Aether_CastOp : Aether_Op<"cast", [Pure]> {
   let summary = "Explicit element dtype cast";
   let arguments = (ins Aether_TensorType:$input);
@@ -306,6 +365,17 @@ def Aether_AllToAllOp : Aether_Op<"collective.all_to_all", [Pure]> {
     I64Attr:$concat_axis
   );
   let results = (outs Variadic<Aether_TensorType>:$results);
+  let hasVerifier = 1;
+}
+
+def Aether_CallOp : Aether_Op<"call"> {
+  let summary = "Modular subgraph invocation referencing another aether.graph in the same module";
+  let arguments = (ins
+    FlatSymbolRefAttr:$callee,
+    Variadic<AnyType>:$operands
+  );
+  let results = (outs Variadic<AnyType>:$results);
+  let assemblyFormat = "$callee `(` $operands `)` attr-dict `:` functional-type($operands, $results)";
   let hasVerifier = 1;
 }
 
