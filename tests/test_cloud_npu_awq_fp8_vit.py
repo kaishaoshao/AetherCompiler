@@ -166,3 +166,52 @@ def test_3_vit_encoder_block_auto_fusion_and_1c_eq_4c():
             sim.run_binaries(art.core_binaries)
         outs[nc] = sim.read_hbm_f32(tmap["y"].allocated_offset, S * D)
     assert max(abs(a - b) for a, b in zip(outs[1], outs[4])) < 1e-5
+
+
+def test_4_whisper_cross_attention_and_isa_v11_disassembler():
+    """Verifies Cross-Attention (Sq != Skv, causal=False), _im2col_1d, and ISA V1.1 disassembler."""
+    from compiler.backend.npu_isa import (
+        NpuDtype, insn_mat_moe_swiglu, insn_vec_gelu, insn_vec_layernorm, insn_vec_scale,
+    )
+    from runtime.npu_whisper_runtime import _im2col_1d
+
+    # 1. Verify ISA V1.1 disassembly formatting
+    assert "VEC_LAYERNORM" in insn_vec_layernorm(0, 64, 128, 192, M=4, D=64, eps=1e-5, dtype=NpuDtype.FP32).disassemble()
+    assert "VEC_GELU" in insn_vec_gelu(0, 64, count=128, dtype=NpuDtype.BF16).disassemble()
+    assert "VEC_SCALE" in insn_vec_scale(0, 64, count=128, alpha=0.22, dtype=NpuDtype.BF16).disassemble()
+    d_moe = insn_mat_moe_swiglu(0, 64, M=1, H=1024, I=512, num_experts=32, top_k=8, k_start=2, k_end=4).disassemble()
+    assert "MAT_MOE_SWIGLU" in d_moe and "[2:4]" in d_moe
+
+    # 2. Verify _im2col_1d output shape for Whisper Conv2 (stride=2, k=3, pad=1)
+    col, t_out = _im2col_1d([1.0] * (4 * 16), c_in=4, t_in=16, k=3, stride=2, pad=1)
+    assert t_out == 8 and len(col) == 8 * 4 * 3
+
+    # 3. Verify Cross-Attention (Sq=4 != Skv=12, causal=False) bit-exact between 1-core and 4-core
+    rng = random.Random(404)
+    Sq, Skv, D, H = 4, 12, 64, 2
+    g = Graph("Whisper_CrossAttn")
+    q = Tensor("q", (Sq, D), "float32"); k = Tensor("k", (Skv, D), "float32"); v = Tensor("v", (Skv, D), "float32")
+    g.add_input(q); g.add_input(k); g.add_input(v)
+    out = Tensor("out", (Sq, D), "float32")
+    g.add_node(OpNode("attention", [q, k, v], [out], name="xattn", attrs={"num_heads": H, "num_kv_heads": H, "causal": False}))
+    g.set_outputs([out])
+
+    qv = [rng.uniform(-1, 1) for _ in range(Sq * D)]
+    kv = [rng.uniform(-1, 1) for _ in range(Skv * D)]
+    vv = [rng.uniform(-1, 1) for _ in range(Skv * D)]
+    outs = {}
+    for nc in (1, 4):
+        import copy
+        gc = copy.deepcopy(g)
+        art, mrep = compile_graph_to_cloud_npu(gc, profile=CloudNpuProfile(num_cores=nc))
+        tmap = {t.name: t for t in gc.get_all_tensors()}
+        sim = AetherNpuSimulator(CloudNpuProfile(num_cores=1), hbm_sim_bytes=mrep.total_hbm_bytes) if nc == 1 else MultiCoreNpuSimulator(CloudNpuProfile(num_cores=4), hbm_sim_bytes=mrep.total_hbm_bytes)
+        sim.write_hbm_f32(tmap["q"].allocated_offset, qv)
+        sim.write_hbm_f32(tmap["k"].allocated_offset, kv)
+        sim.write_hbm_f32(tmap["v"].allocated_offset, vv)
+        if nc == 1:
+            sim.run_binary(art.binary)
+        else:
+            sim.run_binaries(art.core_binaries)
+        outs[nc] = sim.read_hbm_f32(tmap["out"].allocated_offset, Sq * D)
+    assert max(abs(a - b) for a, b in zip(outs[1], outs[4])) < 1e-5

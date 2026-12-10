@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.31.0] - 2026-12-10
+
+### Added
+- **Model Onboarding & ISA Playbook (`docs/MODEL_ONBOARDING_AND_ISA_GUIDE.md`), Multi-Core ISA V1.1 Parallelism Upgrades & Full `whisper-tiny` Encoder-Decoder Support (7/7 Real Models Verified!)**:
+  - **Engineering Guide (`docs/MODEL_ONBOARDING_AND_ISA_GUIDE.md`)**: Documented all 6 real-world model onboarding failure classes, the Aether-NPU ISA V1.1 operator coverage matrix, 4-layer Modular MAX/MLIR-style decoupling architecture, and 5-step bring-up checklist across all 7 real HuggingFace models.
+  - **Multi-Core ISA V1.1 Parallelism (`compiler/backend/npu_isa.py`, `runtime/npu_simulator.py`, `compiler/backend/npu_multicore_codegen.py`)**:
+    - Added `k_start`/`k_end` active-expert slicing to `MAT_MOE_SWIGLU` + multi-core Decode Expert Parallelism across all cores (`granite-3.1-1b-a400m-instruct` 4-Core W4A8 Decode jumped **`827.3 -> 1,515.6 tok/s`**, **`1.83×`** speedup!).
+    - Promoted `layernorm` to row-parallel and `gelu`/`fused_gelu_mul`/`scale`/`scaled_add` to element-parallel across all cores (`vit-tiny-patch16-224` 4-Core BF16 dropped **`0.468 -> 0.315 ms`**, **`3,174 img/s`**!).
+    - Completed `NpuInstruction.disassemble()` formatting for all ISA V1.1 opcodes (`VEC_LAYERNORM`, `VEC_GELU`, `VEC_SCALE`, `MAT_MOE_SWIGLU`).
+  - **Whisper Audio Encoder-Decoder Cloud NPU Runtime (`runtime/npu_whisper_runtime.py`)**:
+    - Compiles standard unfused Whisper Encoder (`Conv1d` via `im2col`, 4x bidirectional `LayerNorm` + MHA + `GELU` + cached Cross-Attention `K_enc/V_enc`) & Autoregressive Cross-Attention Decoder (`Sq != Skv`) through `NpuMidendPipeline` -> 1-core & 4-core Cloud NPU microcode.
+    - Verified live on real **`whisper-tiny`** (`146.4 MB`): 1-core vs 4-core FP32 **`0.00e+00`** max logit diff, 4-Core BF16 Encoder **`0.083 ms`** / Decoder **`0.985 ms`**!
+
+---
+
 ## [0.30.0] - 2026-12-10
 
 ### Added

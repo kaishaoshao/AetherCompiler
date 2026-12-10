@@ -329,6 +329,31 @@ class NpuInstruction:
                 f"VEC_PAGED_ATTN     dt={dt} kR=R{k_reg} vR=R{v_reg} M={M} H={n_heads} KV={n_kv} Hd={hd} blk={blk} "
                 f"q=0x{self.w1:x} out=0x{self.w2:x} btab=0x{self.w3:x} ctx=0x{self.w4:x}"
             )
+        elif op == NpuOpcode.VEC_LAYERNORM:
+            dt = NpuDtype(mode).name
+            M = self.w5 & 0xFFFF
+            D = (self.w5 >> 16) & 0xFFFF
+            eps = u32_to_float(self.w6)
+            s = f"VEC_LAYERNORM      dt={dt} [{M}x{D}] x=0x{self.w1:x} g=0x{self.w2:x} b=0x{self.w3:x} out=0x{self.w4:x} eps={eps:g}"
+        elif op == NpuOpcode.VEC_GELU:
+            dt = NpuDtype(mode).name
+            up_s = f" up=0x{self.w2:x}" if self.w2 != SRAM_ADDR_NONE else ""
+            s = f"VEC_GELU           dt={dt} n={self.w4} x=0x{self.w1:x}{up_s} out=0x{self.w3:x}"
+        elif op == NpuOpcode.VEC_SCALE:
+            dt = NpuDtype(mode).name
+            alpha = u32_to_float(self.w5)
+            res_s = f" res=0x{self.w2:x}" if self.w2 != SRAM_ADDR_NONE else ""
+            s = f"VEC_SCALE          dt={dt} n={self.w4} alpha={alpha:g} x=0x{self.w1:x}{res_s} out=0x{self.w3:x}"
+        elif op == NpuOpcode.MAT_MOE_SWIGLU:
+            dt = NpuDtype(mode).name
+            M = self.w3 & 0xFFFF
+            H = (self.w3 >> 16) & 0xFFFF
+            I = self.w4 & 0xFFFF
+            E = (self.w4 >> 16) & 0xFFFF
+            ks = self.w6 & 0xFF
+            ke = (self.w6 >> 8) & 0xFF
+            kslice = f"[{ks}:{ke}]" if ke > 0 else f"[0:{aux}]"
+            s = f"MAT_MOE_SWIGLU     dt={dt} M={M} H={H} I={I} E={E} topK={aux}{kslice} x=0x{self.w1:x} out=0x{self.w2:x}"
         else:
             s = f"OP_{int(op):02x} w1=0x{self.w1:x} w2=0x{self.w2:x} w3=0x{self.w3:x}"
         return f"{s}  ; {self.comment}" if self.comment else s
@@ -826,6 +851,8 @@ def insn_mat_moe_swiglu(
     act_dtype: NpuDtype = NpuDtype.BF16,
     w_prec_code: int = 0,  # 0 = act_dtype, 1 = INT8, 2 = INT4
     group_size: int = 0,
+    k_start: int = 0,
+    k_end: int = 0,
     comment: str = "",
 ) -> NpuInstruction:
     """
@@ -836,15 +863,18 @@ def insn_mat_moe_swiglu(
       R6 = output_w [E, H, I]   (w_prec)
       R7 = input_scales  (FP32, if w_prec > 0)
       R8 = output_scales (FP32, if w_prec > 0)
+    Optional `k_start` / `k_end` (`k_end > 0`) partitions active top-K experts across cores!
     """
     gs_log2 = (group_size.bit_length() - 1) if group_size > 0 else 0
     flags = (w_prec_code & 0x0F) | ((gs_log2 & 0x0F) << 4)
+    w6 = ((k_start & 0xFF) | ((k_end & 0xFF) << 8)) if k_end > 0 else 0
     return NpuInstruction(
         _pack_w0(NpuOpcode.MAT_MOE_SWIGLU, flags=flags, mode=int(act_dtype), aux=top_k & 0xFF),
         w1=sram_x & 0xFFFFFFFF,
         w2=sram_out & 0xFFFFFFFF,
         w3=(M & 0xFFFF) | ((H & 0xFFFF) << 16),
         w4=(I & 0xFFFF) | ((num_experts & 0xFFFF) << 16),
+        w6=w6,
         comment=comment,
     )
 

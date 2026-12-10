@@ -468,6 +468,15 @@ class MultiCoreNpuCodegen:
         ]
 
         barrier_id = 0
+        # Reserve optional HBM tail for multi-core Decode expert-parallel MoE partial reduction
+        max_tensor_end = 0
+        for t in graph.get_all_tensors():
+            off = getattr(t, "allocated_offset", None)
+            if off is not None:
+                max_tensor_end = max(max_tensor_end, int(off) + _tensor_byte_size(t))
+        mc_partial_base = align_up(max_tensor_end, 64)
+        mc_partial_bytes = 0
+
         for node in graph.nodes:
             op = node.op_type
             for a in arenas:
@@ -669,6 +678,150 @@ class MultiCoreNpuCodegen:
                         self._base_cg._emit_dma_1d(p, False, int(res_out.allocated_offset) + rs * row_b, sr, mc * row_b)
                 barrier_id = self._emit_barrier_all(progs, barrier_id, comment=f"sync {node.name}")
 
+            elif op == "layernorm":
+                # Row-Parallel LayerNorm across all cores!
+                x_t, g_t = node.inputs[0], node.inputs[1]
+                b_t = node.inputs[2] if len(node.inputs) >= 3 else None
+                out_t = node.outputs[0]
+                M, D = int(x_t.shape[0]), int(x_t.shape[1])
+                eps = float(node.attrs.get("eps", 1e-5))
+                dt = _tensor_npu_dtype(x_t)
+                row_b = elem_storage_bytes(D, dt)
+                for c, (rs, re) in enumerate(partition_range_aligned(M, self.num_cores, align=1)):
+                    mc = re - rs
+                    if mc <= 0:
+                        continue
+                    p, a = progs[c], arenas[c]
+                    sx = a.alloc_workspace(mc * row_b)
+                    sg = a.alloc_workspace(row_b)
+                    sb = a.alloc_workspace(row_b) if b_t is not None else SRAM_ADDR_NONE
+                    so = a.alloc_workspace(mc * row_b)
+                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset) + rs * row_b, sx, mc * row_b)
+                    self._base_cg._emit_dma_1d(p, True, int(g_t.allocated_offset), sg, row_b)
+                    if b_t is not None:
+                        self._base_cg._emit_dma_1d(p, True, int(b_t.allocated_offset), sb, row_b)
+                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
+                    p.emit(insn_vec_layernorm(sx, sg, sb, so, M=mc, D=D, eps=eps, dtype=dt, comment=node.name))
+                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset) + rs * row_b, so, mc * row_b)
+                barrier_id = self._emit_barrier_all(progs, barrier_id, comment=f"sync {node.name}")
+
+            elif op in ("gelu", "fused_gelu_mul", "scale", "scaled_add"):
+                # Element-Parallel GELU / GeGLU / Scale / Scaled-Residual-Add across all cores!
+                is_geglu = (op == "fused_gelu_mul")
+                is_sadd = (op == "scaled_add")
+                if is_sadd:
+                    res_t, x_t = node.inputs[0], node.inputs[1]
+                    u_t = None
+                else:
+                    res_t, x_t = None, node.inputs[0]
+                    u_t = node.inputs[1] if (is_geglu and len(node.inputs) >= 2) else None
+                out_t = node.outputs[0]
+                dt = _tensor_npu_dtype(x_t)
+                tot = int(out_t.num_elements)
+                alpha = float(node.attrs.get("alpha", 1.0))
+                slices = partition_range_aligned(tot, self.num_cores, align=64 if tot >= self.num_cores * 64 else 1)
+                for c, (es, ee) in enumerate(slices):
+                    cnt = ee - es
+                    if cnt <= 0:
+                        continue
+                    p, a = progs[c], arenas[c]
+                    nb = elem_storage_bytes(cnt, dt)
+                    boff = elem_storage_bytes(es, dt)
+                    sx = a.alloc_workspace(nb)
+                    so = a.alloc_workspace(nb)
+                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset) + boff, sx, nb)
+                    if u_t is not None:
+                        su = a.alloc_workspace(nb)
+                        self._base_cg._emit_dma_1d(p, True, int(u_t.allocated_offset) + boff, su, nb)
+                    else:
+                        su = SRAM_ADDR_NONE
+                    if res_t is not None:
+                        sr = a.alloc_workspace(nb)
+                        self._base_cg._emit_dma_1d(p, True, int(res_t.allocated_offset) + boff, sr, nb)
+                    else:
+                        sr = SRAM_ADDR_NONE
+                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
+                    if op in ("gelu", "fused_gelu_mul"):
+                        p.emit(insn_vec_gelu(sx, so, count=cnt, sram_up=su, dtype=dt, comment=node.name))
+                    else:
+                        p.emit(insn_vec_scale(sx, so, count=cnt, alpha=alpha, sram_residual=sr, dtype=dt, comment=node.name))
+                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset) + boff, so, nb)
+                barrier_id = self._emit_barrier_all(progs, barrier_id, comment=f"sync {node.name}")
+
+            elif op == "moe_swiglu":
+                # Token-row-parallel in Prefill (M>=2), Top-K Expert-Parallel across all cores in Decode (M==1)!
+                x_t, r_w, in_w, out_w = node.inputs[0], node.inputs[1], node.inputs[2], node.inputs[3]
+                in_sc = node.inputs[4] if len(node.inputs) >= 6 else None
+                out_sc = node.inputs[5] if len(node.inputs) >= 6 else None
+                out_t = node.outputs[0]
+                M, H = int(x_t.shape[0]), int(x_t.shape[1])
+                E, I, top_k = int(node.attrs["num_experts"]), int(node.attrs["intermediate_size"]), int(node.attrs["top_k"])
+                dt = _tensor_npu_dtype(x_t)
+                q_dt = str(node.attrs.get("quant_dtype", "")).lower()
+                w_prec_code = 2 if q_dt == "int4" else (1 if q_dt == "int8" else 0)
+                gs = int(node.attrs.get("group_size", 0)) if w_prec_code > 0 else 0
+                row_b = elem_storage_bytes(H, dt)
+                if M == 1 and top_k >= 2 and self.num_cores > 1:
+                    k_slices = partition_range_aligned(top_k, self.num_cores, align=1)
+                    active_cores = [c for c, (ks, ke) in enumerate(k_slices) if ke > ks]
+                    stride_b = align_up(row_b, 64)
+                    mc_partial_bytes = max(mc_partial_bytes, len(active_cores) * stride_b)
+                    for idx_c, c in enumerate(active_cores):
+                        ks, ke = k_slices[c]
+                        pc, ac = progs[c], arenas[c]
+                        sx = ac.alloc_workspace(row_b)
+                        so = ac.alloc_workspace(row_b)
+                        self._base_cg._emit_dma_1d(pc, True, int(x_t.allocated_offset), sx, row_b)
+                        pc.emit(insn_sync_set(NpuEngine.DMA, 0)); pc.emit(insn_sync_wait(NpuEngine.MATRIX, 0))
+                        pc.emit(insn_set_hbm_base(4, int(r_w.allocated_offset)))
+                        pc.emit(insn_set_hbm_base(5, int(in_w.allocated_offset)))
+                        pc.emit(insn_set_hbm_base(6, int(out_w.allocated_offset)))
+                        if in_sc is not None and out_sc is not None:
+                            pc.emit(insn_set_hbm_base(7, int(in_sc.allocated_offset)))
+                            pc.emit(insn_set_hbm_base(8, int(out_sc.allocated_offset)))
+                        pc.emit(insn_mat_moe_swiglu(
+                            sx, so, M=1, H=H, I=I, num_experts=E, top_k=top_k,
+                            act_dtype=dt, w_prec_code=w_prec_code, group_size=gs,
+                            k_start=ks, k_end=ke, comment=f"{node.name}[{ks}:{ke}]",
+                        ))
+                        pc.emit(insn_sync_set(NpuEngine.MATRIX, 1)); pc.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                        self._base_cg._emit_dma_1d(pc, False, mc_partial_base + idx_c * stride_b, so, row_b)
+                    barrier_id = self._emit_barrier_all(progs, barrier_id, comment=f"moe_ep {node.name}")
+                    # Core 0 reduces the tiny [len(active_cores), H] partial rows into out_t!
+                    p0, a0 = progs[0], arenas[0]
+                    a0.reset_workspace()
+                    s_acc = a0.alloc_workspace(row_b)
+                    s_tmp = a0.alloc_workspace(row_b)
+                    self._base_cg._emit_dma_1d(p0, True, mc_partial_base, s_acc, row_b)
+                    for idx_c in range(1, len(active_cores)):
+                        self._base_cg._emit_dma_1d(p0, True, mc_partial_base + idx_c * stride_b, s_tmp, row_b)
+                        p0.emit(insn_sync_set(NpuEngine.DMA, 2)); p0.emit(insn_sync_wait(NpuEngine.VECTOR, 2))
+                        p0.emit(insn_vec_add(s_acc, s_tmp, s_acc, count=H, dtype=dt, comment=f"{node.name}_red{idx_c}"))
+                        p0.emit(insn_sync_set(NpuEngine.VECTOR, 3)); p0.emit(insn_sync_wait(NpuEngine.DMA, 3))
+                    self._base_cg._emit_dma_1d(p0, False, int(out_t.allocated_offset), s_acc, row_b)
+                else:
+                    for c, (rs, re) in enumerate(partition_range_aligned(M, self.num_cores, align=1)):
+                        mc = re - rs
+                        if mc <= 0:
+                            continue
+                        pc, ac = progs[c], arenas[c]
+                        sx = ac.alloc_workspace(mc * row_b)
+                        so = ac.alloc_workspace(mc * row_b)
+                        self._base_cg._emit_dma_1d(pc, True, int(x_t.allocated_offset) + rs * row_b, sx, mc * row_b)
+                        pc.emit(insn_sync_set(NpuEngine.DMA, 0)); pc.emit(insn_sync_wait(NpuEngine.MATRIX, 0))
+                        pc.emit(insn_set_hbm_base(4, int(r_w.allocated_offset)))
+                        pc.emit(insn_set_hbm_base(5, int(in_w.allocated_offset)))
+                        pc.emit(insn_set_hbm_base(6, int(out_w.allocated_offset)))
+                        if in_sc is not None and out_sc is not None:
+                            pc.emit(insn_set_hbm_base(7, int(in_sc.allocated_offset)))
+                            pc.emit(insn_set_hbm_base(8, int(out_sc.allocated_offset)))
+                        pc.emit(insn_mat_moe_swiglu(sx, so, M=mc, H=H, I=I, num_experts=E, top_k=top_k, act_dtype=dt, w_prec_code=w_prec_code, group_size=gs, comment=node.name))
+                        pc.emit(insn_sync_set(NpuEngine.MATRIX, 1)); pc.emit(insn_sync_wait(NpuEngine.DMA, 1))
+                        self._base_cg._emit_dma_1d(pc, False, int(out_t.allocated_offset) + rs * row_b, so, mc * row_b)
+                barrier_id = self._emit_barrier_all(progs, barrier_id, comment=f"sync {node.name}")
+
             else:
                 # Core-0 sequential vector/metadata op (`embedding`, `rope`, `paged_kv_append`, `fused_rope_paged_kv_append`, `paged_attention`, `cast`, `softmax`)
                 p, a = progs[0], arenas[0]
@@ -754,84 +907,6 @@ class MultiCoreNpuCodegen:
                     ))
                     p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
                     self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
-                elif op == "layernorm":
-                    x_t, g_t = node.inputs[0], node.inputs[1]
-                    b_t = node.inputs[2] if len(node.inputs) >= 3 else None
-                    out_t = node.outputs[0]
-                    M, D = int(x_t.shape[0]), int(x_t.shape[1])
-                    dt = _tensor_npu_dtype(x_t)
-                    sx = a.alloc_workspace(_tensor_byte_size(x_t))
-                    sg = a.alloc_workspace(_tensor_byte_size(g_t))
-                    sb = a.alloc_workspace(_tensor_byte_size(b_t)) if b_t is not None else SRAM_ADDR_NONE
-                    so = a.alloc_workspace(_tensor_byte_size(out_t))
-                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset), sx, _tensor_byte_size(x_t))
-                    self._base_cg._emit_dma_1d(p, True, int(g_t.allocated_offset), sg, _tensor_byte_size(g_t))
-                    if b_t is not None:
-                        self._base_cg._emit_dma_1d(p, True, int(b_t.allocated_offset), sb, _tensor_byte_size(b_t))
-                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
-                    p.emit(insn_vec_layernorm(sx, sg, sb, so, M=M, D=D, eps=float(node.attrs.get("eps", 1e-5)), dtype=dt, comment=node.name))
-                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
-                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
-                elif op in ("gelu", "fused_gelu_mul"):
-                    x_t = node.inputs[0]
-                    u_t = node.inputs[1] if (op == "fused_gelu_mul" and len(node.inputs) >= 2) else None
-                    out_t = node.outputs[0]
-                    dt = _tensor_npu_dtype(x_t)
-                    sx = a.alloc_workspace(_tensor_byte_size(x_t))
-                    su = a.alloc_workspace(_tensor_byte_size(u_t)) if u_t is not None else SRAM_ADDR_NONE
-                    so = a.alloc_workspace(_tensor_byte_size(out_t))
-                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset), sx, _tensor_byte_size(x_t))
-                    if u_t is not None:
-                        self._base_cg._emit_dma_1d(p, True, int(u_t.allocated_offset), su, _tensor_byte_size(u_t))
-                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
-                    p.emit(insn_vec_gelu(sx, so, count=int(out_t.num_elements), sram_up=su, dtype=dt, comment=node.name))
-                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
-                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
-                elif op in ("scale", "scaled_add"):
-                    res_t, x_t = (node.inputs[0], node.inputs[1]) if op == "scaled_add" else (None, node.inputs[0])
-                    out_t = node.outputs[0]
-                    dt = _tensor_npu_dtype(x_t)
-                    sx = a.alloc_workspace(_tensor_byte_size(x_t))
-                    sr = a.alloc_workspace(_tensor_byte_size(res_t)) if res_t is not None else SRAM_ADDR_NONE
-                    so = a.alloc_workspace(_tensor_byte_size(out_t))
-                    self._base_cg._emit_dma_1d(p, True, int(x_t.allocated_offset), sx, _tensor_byte_size(x_t))
-                    if res_t is not None:
-                        self._base_cg._emit_dma_1d(p, True, int(res_t.allocated_offset), sr, _tensor_byte_size(res_t))
-                    p.emit(insn_sync_set(NpuEngine.DMA, 0)); p.emit(insn_sync_wait(NpuEngine.VECTOR, 0))
-                    p.emit(insn_vec_scale(sx, so, count=int(out_t.num_elements), alpha=float(node.attrs.get("alpha", 1.0)), sram_residual=sr, dtype=dt, comment=node.name))
-                    p.emit(insn_sync_set(NpuEngine.VECTOR, 1)); p.emit(insn_sync_wait(NpuEngine.DMA, 1))
-                    self._base_cg._emit_dma_1d(p, False, int(out_t.allocated_offset), so, _tensor_byte_size(out_t))
-                elif op == "moe_swiglu":
-                    # Token-row-parallel across cores in Prefill (M>=2), Core 0 in Decode (M==1)
-                    x_t, r_w, in_w, out_w = node.inputs[0], node.inputs[1], node.inputs[2], node.inputs[3]
-                    in_sc = node.inputs[4] if len(node.inputs) >= 6 else None
-                    out_sc = node.inputs[5] if len(node.inputs) >= 6 else None
-                    out_t = node.outputs[0]
-                    M, H = int(x_t.shape[0]), int(x_t.shape[1])
-                    E, I, top_k = int(node.attrs["num_experts"]), int(node.attrs["intermediate_size"]), int(node.attrs["top_k"])
-                    dt = _tensor_npu_dtype(x_t)
-                    q_dt = str(node.attrs.get("quant_dtype", "")).lower()
-                    w_prec_code = 2 if q_dt == "int4" else (1 if q_dt == "int8" else 0)
-                    gs = int(node.attrs.get("group_size", 0)) if w_prec_code > 0 else 0
-                    row_b = elem_storage_bytes(H, dt)
-                    for c, (rs, re) in enumerate(partition_range_aligned(M, self.num_cores, align=1)):
-                        mc = re - rs
-                        if mc <= 0:
-                            continue
-                        pc, ac = progs[c], arenas[c]
-                        sx = ac.alloc_workspace(mc * row_b)
-                        so = ac.alloc_workspace(mc * row_b)
-                        self._base_cg._emit_dma_1d(pc, True, int(x_t.allocated_offset) + rs * row_b, sx, mc * row_b)
-                        pc.emit(insn_sync_set(NpuEngine.DMA, 0)); pc.emit(insn_sync_wait(NpuEngine.MATRIX, 0))
-                        pc.emit(insn_set_hbm_base(4, int(r_w.allocated_offset)))
-                        pc.emit(insn_set_hbm_base(5, int(in_w.allocated_offset)))
-                        pc.emit(insn_set_hbm_base(6, int(out_w.allocated_offset)))
-                        if in_sc is not None and out_sc is not None:
-                            pc.emit(insn_set_hbm_base(7, int(in_sc.allocated_offset)))
-                            pc.emit(insn_set_hbm_base(8, int(out_sc.allocated_offset)))
-                        pc.emit(insn_mat_moe_swiglu(sx, so, M=mc, H=H, I=I, num_experts=E, top_k=top_k, act_dtype=dt, w_prec_code=w_prec_code, group_size=gs, comment=node.name))
-                        pc.emit(insn_sync_set(NpuEngine.MATRIX, 1)); pc.emit(insn_sync_wait(NpuEngine.DMA, 1))
-                        self._base_cg._emit_dma_1d(pc, False, int(out_t.allocated_offset) + rs * row_b, so, mc * row_b)
                 elif op == "cast":
                     x_t, out_t = node.inputs[0], node.outputs[0]
                     sx = a.alloc_workspace(_tensor_byte_size(x_t))
@@ -862,6 +937,7 @@ class MultiCoreNpuCodegen:
             if t.initial_value is not None and t.name not in produced:
                 const_blobs[t.name] = pack_tensor_values_to_bytes(flatten_nd(t.initial_value), t.dtype)
 
+        max_end = max(max_end, mc_partial_base + mc_partial_bytes)
         return MultiCoreCompiledArtifact(
             name=graph.name,
             profile=self.profile,

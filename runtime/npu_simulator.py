@@ -1176,6 +1176,11 @@ int32_t npu_sim_step_core(
             uint32_t E = (w[4] >> 16) & 0xFFFFu;
             uint32_t top_k = aux;
             if (top_k > E) top_k = E;
+            uint32_t k_start = w[6] & 0xFFu;
+            uint32_t k_end = (w[6] >> 8) & 0xFFu;
+            if (k_end == 0u || k_end > top_k) k_end = top_k;
+            if (k_start > k_end) k_start = k_end;
+            uint32_t k_slice = k_end - k_start;
             uint32_t w_prec = fl & 0x0Fu;
             uint32_t gs_log2 = (fl >> 4) & 0x0Fu;
             uint32_t gs = (gs_log2 > 0u) ? (1u << gs_log2) : 0u;
@@ -1238,7 +1243,7 @@ int32_t npu_sim_step_core(
                     picked[best_e] = 1u;
                     tk_idx[k] = best_e;
                     tk_val[k] = best_v;
-                    exp_used[best_e] = 1u;
+                    if (k >= k_start && k < k_end) exp_used[best_e] = 1u;
                     if (best_v > max_lg) max_lg = best_v;
                 }
                 double sm_sum = 0.0;
@@ -1249,11 +1254,11 @@ int32_t npu_sim_step_core(
                 float inv_sm = (sm_sum > 0.0) ? (float)(1.0 / sm_sum) : 0.0f;
                 for (uint32_t k = 0; k < top_k; ++k) tk_val[k] *= inv_sm;
 
-                // 3. Active Top-K Experts SwiGLU FFN (parallelized across active experts via OpenMP!)
-                float* exp_outs = (float*)calloc((size_t)top_k * H, sizeof(float));
-                #pragma omp parallel for schedule(static) if(top_k >= 2)
-                for (int ki = 0; ki < (int)top_k; ++ki) {
-                    uint32_t e = tk_idx[ki];
+                // 3. Active Top-K Experts SwiGLU FFN for this core's [k_start, k_end) slice!
+                float* exp_outs = (float*)calloc((size_t)(k_slice > 0u ? k_slice : 1u) * H, sizeof(float));
+                #pragma omp parallel for schedule(static) if(k_slice >= 2)
+                for (int ki = 0; ki < (int)k_slice; ++ki) {
+                    uint32_t e = tk_idx[k_start + (uint32_t)ki];
                     const uint8_t* w_in_e = in_ptr + (uint64_t)e * exp_in_bytes;
                     const uint8_t* w_out_e = out_ptr + (uint64_t)e * exp_out_bytes;
                     const float* sc_in_e = in_sc_ptr ? (in_sc_ptr + (uint64_t)e * exp_in_sc_n) : NULL;
@@ -1312,23 +1317,23 @@ int32_t npu_sim_step_core(
                     free(gate_up);
                 }
 
-                // 4. Deterministic weighted scatter-add into SRAM output [m, H]
+                // 4. Deterministic weighted scatter-add for this core's [k_start, k_end) slice
                 for (uint32_t h = 0; h < H; ++h) {
                     float acc = 0.0f;
-                    for (uint32_t k = 0; k < top_k; ++k) acc += tk_val[k] * exp_outs[(uint64_t)k * H + h];
+                    for (uint32_t k = 0; k < k_slice; ++k) acc += tk_val[k_start + k] * exp_outs[(uint64_t)k * H + h];
                     npu_store_elem(sram + sout, (uint64_t)m * H + h, acc, mode);
                 }
 
                 free(exp_outs); free(picked); free(tk_val); free(tk_idx); free(r_logits); free(x_row);
             }
 
-            // Sparse MoE Hardware Cycle & HBM Bandwidth Accounting (ONLY unique active experts moved!)
+            // Sparse MoE Hardware Cycle & HBM Bandwidth Accounting (ONLY this core's unique active experts!)
             uint64_t e_unique = 0u;
             for (uint32_t e = 0; e < E; ++e) e_unique += exp_used[e];
             free(exp_used);
             uint64_t hbm_moved = router_bytes + e_unique * (exp_in_bytes + exp_out_bytes + (exp_in_sc_n + exp_out_sc_n) * 4u);
             uint64_t moe_macs = (uint64_t)M * (uint64_t)H * (uint64_t)E
-                              + (uint64_t)M * (uint64_t)top_k * (3u * (uint64_t)H * (uint64_t)I);
+                              + (uint64_t)M * (uint64_t)k_slice * (3u * (uint64_t)H * (uint64_t)I);
             double eff_macs_cyc = (double)((uint64_t)mac_r * (uint64_t)(cfg->mac_cols > 0 ? cfg->mac_cols : 64u)) * rate_mult;
             uint64_t mat_cyc = (uint64_t)cfg->matrix_drain_cycles + (uint64_t)ceil((double)moe_macs / eff_macs_cyc);
             uint64_t mem_cyc = (uint64_t)cfg->dma_startup_cycles + (uint64_t)ceil((double)hbm_moved / dma_bpc);

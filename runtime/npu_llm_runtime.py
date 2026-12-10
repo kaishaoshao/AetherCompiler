@@ -637,8 +637,8 @@ class CloudNpuLLMRuntime:
                     "liveness_peak_scratch_bytes": mrep_pre.liveness_peak_scratch_bytes,
                 }
             g_dec, _, mrep_dec = _compile_llm_midend_graph(config, "decode", 1, prec, w_manifest, hbm_layout)
-            max_total_hbm = max(max_total_hbm, mrep_dec.total_hbm_bytes)
             mc_dec = mc_cg.emit_graph(g_dec)
+            max_total_hbm = max(max_total_hbm, mrep_dec.total_hbm_bytes, mc_dec.hbm_bytes_required)
             dec_files = []
             for c, cb in enumerate(mc_dec.core_binaries):
                 fn = f"decode_c{c}.bin"
