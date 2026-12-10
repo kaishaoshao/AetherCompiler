@@ -2,6 +2,7 @@
 #include "mlir/IR/Builders.h"
 
 #include "mlir/IR/DialectImplementation.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 #include "aether/Dialect/Aether/AetherDialect.cpp.inc"
@@ -57,7 +58,6 @@ LogicalResult MatmulOp::verify() {
   if (lDims.size() < 2 || rDims.size() < 2)
     return emitOpError("aether.matmul requires rank >= 2 operands (use aether_r.matmul for 1D)");
 
-  // 校验缩并维 K 严格相等（利用 aether_sh 属性唯一化指针直接比较）
   Attribute kLhs = lDims[lDims.size() - 1];
   Attribute kRhs = rDims[rDims.size() - 2];
   if (kLhs != kRhs)
@@ -215,5 +215,58 @@ LogicalResult SliceOp::verify() {
     return emitOpError("aether.slice axis out of range [0, rank)");
   if (getStart() < 0 || getEnd() <= getStart())
     return emitOpError("aether.slice requires 0 <= start < end");
+  return success();
+}
+
+static LogicalResult verifyCollectiveLanes(Operation *op, ValueRange inputs,
+                                           ResultRange results) {
+  if (inputs.size() < 2)
+    return op->emitOpError("collective requires at least 2 device lanes");
+  if (inputs.size() != results.size())
+    return op->emitOpError("collective input lane count must match result lane count");
+  SmallVector<DeviceRefAttr> seenDevices;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    auto inTy = cast<aether::TensorType>(inputs[i].getType());
+    auto outTy = cast<aether::TensorType>(results[i].getType());
+    if (inTy.getDevice() != outTy.getDevice())
+      return op->emitOpError("collective lane ") << i << " input/result device mismatch";
+    if (llvm::is_contained(seenDevices, inTy.getDevice()))
+      return op->emitOpError("collective contains duplicate device lane: ") << inTy.getDevice();
+    seenDevices.push_back(inTy.getDevice());
+  }
+  return success();
+}
+
+LogicalResult AllReduceOp::verify() {
+  if (failed(verifyCollectiveLanes(getOperation(), getInputs(), getResults())))
+    return failure();
+  StringRef rop = getReduceOp();
+  if (rop != "sum" && rop != "mean" && rop != "max")
+    return emitOpError("aether.collective.all_reduce supports sum/mean/max, got ") << rop;
+  auto shape0 = cast<TensorType>(getInputs().front().getType()).getShape();
+  for (size_t i = 0; i < getInputs().size(); ++i) {
+    if (cast<TensorType>(getInputs()[i].getType()).getShape() != shape0 ||
+        cast<TensorType>(getResults()[i].getType()).getShape() != shape0)
+      return emitOpError("aether.collective.all_reduce requires identical shapes across all lanes");
+  }
+  return success();
+}
+
+LogicalResult AllGatherOp::verify() {
+  if (failed(verifyCollectiveLanes(getOperation(), getInputs(), getResults())))
+    return failure();
+  auto rank = static_cast<int64_t>(cast<aether::TensorType>(getInputs().front().getType()).getShape().getRank());
+  if (static_cast<int64_t>(getAxis()) < 0 || static_cast<int64_t>(getAxis()) >= rank)
+    return emitOpError("aether.collective.all_gather axis out of range");
+  return success();
+}
+
+LogicalResult AllToAllOp::verify() {
+  if (failed(verifyCollectiveLanes(getOperation(), getInputs(), getResults())))
+    return failure();
+  auto rank = static_cast<int64_t>(cast<aether::TensorType>(getInputs().front().getType()).getShape().getRank());
+  if (static_cast<int64_t>(getSplitAxis()) < 0 || static_cast<int64_t>(getSplitAxis()) >= rank ||
+      static_cast<int64_t>(getConcatAxis()) < 0 || static_cast<int64_t>(getConcatAxis()) >= rank)
+    return emitOpError("aether.collective.all_to_all split/concat axis out of range");
   return success();
 }

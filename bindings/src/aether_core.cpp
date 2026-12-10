@@ -541,6 +541,54 @@ struct PyGraphBuilder {
         TypeAttr::get(builder.getFunctionType(inTypes, outTypes)));
   }
 
+
+  std::vector<size_t> emitAllReduce(const std::vector<size_t> &inputs,
+                                    const std::string &reduceOp,
+                                    const std::string &file, int line) {
+    SmallVector<Value> vals;
+    SmallVector<Type> resTypes;
+    for (size_t id : inputs) {
+      vals.push_back(values.at(id));
+      resTypes.push_back(values.at(id).getType());
+    }
+    auto op = builder.create<aether::AllReduceOp>(
+        makeLoc(file, line), resTypes, vals, builder.getStringAttr(reduceOp));
+    std::vector<size_t> ids;
+    for (Value r : op.getResults()) ids.push_back(pushValue(r));
+    return ids;
+  }
+
+  std::vector<size_t> emitAllGather(const std::vector<size_t> &inputs,
+                                    int64_t axis,
+                                    const nb::list &outSpecs,
+                                    const std::string &file, int line) {
+    SmallVector<Value> vals;
+    for (size_t id : inputs) vals.push_back(values.at(id));
+    SmallVector<Type> resTypes;
+    for (auto specObj : outSpecs) {
+      nb::tuple spec = nb::cast<nb::tuple>(specObj);
+      resTypes.push_back(makeTensorType(
+          nb::cast<std::vector<std::string>>(spec[0]),
+          nb::cast<std::string>(spec[1]),
+          nb::cast<std::string>(spec[2]),
+          nb::cast<int>(spec[3])));
+    }
+    auto op = builder.create<aether::AllGatherOp>(
+        makeLoc(file, line), resTypes, vals, builder.getI64IntegerAttr(axis));
+    std::vector<size_t> ids;
+    for (Value r : op.getResults()) ids.push_back(pushValue(r));
+    return ids;
+  }
+
+  void runOptPipeline() {
+    PassManager pm(&pyCtx->ctx);
+    aether::buildOptPipeline(pm);
+    if (failed(pm.run(*module)))
+      throw std::runtime_error("Aether opt pipeline failed");
+    if (failed(verify(*module)))
+      throw std::runtime_error("Aether IR verification failed after opt pipeline");
+  }
+
   void runFrontendPipeline() {
     PassManager pm(&pyCtx->ctx);
     aether::buildFrontendPipeline(pm);
@@ -647,7 +695,10 @@ NB_MODULE(_core, m) {
       .def("emit_relaxed_reshape", &PyGraphBuilder::emitRelaxedReshape)
       .def("emit_relaxed_transpose", &PyGraphBuilder::emitRelaxedTranspose)
       .def("finalize_outputs", &PyGraphBuilder::finalizeOutputs)
+      .def("emit_all_reduce", &PyGraphBuilder::emitAllReduce)
+      .def("emit_all_gather", &PyGraphBuilder::emitAllGather)
       .def("run_frontend_pipeline", &PyGraphBuilder::runFrontendPipeline)
+      .def("run_opt_pipeline", &PyGraphBuilder::runOptPipeline)
       .def("specialize_shapes", &PyGraphBuilder::specializeShapes)
       .def("dump_ir", &PyGraphBuilder::dumpIR)
       .def("to_bytecode", &PyGraphBuilder::toBytecode)

@@ -10,14 +10,20 @@ namespace aether {
 #include "aether/Transforms/Passes.h.inc"
 
 void buildFrontendPipeline(mlir::OpPassManager &pm) {
-  // Step 1: 消除全部宽松层 aether_r 算子 -> 严格 aether
   pm.addPass(createLegalizeRelaxedOps());
-  // Step 2: 硬件无关恒等消除与连续转置融合
   pm.addPass(createEliminateIdentityOps());
-  // Step 3: 在每个 aether.graph 内部执行规范化与纯算子 CSE
   pm.addNestedPass<GraphOp>(mlir::createCanonicalizerPass());
   pm.addNestedPass<GraphOp>(mlir::createCSEPass());
-  // Step 4: 跨设备合法性门禁
+  pm.addPass(createValidateDevices());
+}
+
+void buildOptPipeline(mlir::OpPassManager &pm) {
+  pm.addPass(createLegalizeRelaxedOps());
+  pm.addPass(createFoldExternalWeightTranspose());
+  pm.addPass(createFuseHorizontalMatmul());
+  pm.addPass(createEliminateIdentityOps());
+  pm.addNestedPass<GraphOp>(mlir::createCanonicalizerPass());
+  pm.addNestedPass<GraphOp>(mlir::createCSEPass());
   pm.addPass(createValidateDevices());
 }
 
@@ -25,8 +31,12 @@ void registerFrontendPasses() {
   registerAetherTransformsPasses();
   mlir::PassPipelineRegistration<>(
       "aether-frontend-pipeline",
-      "Run the full hardware-agnostic Aether frontend compilation pipeline",
+      "Run the standard hardware-agnostic Aether frontend compilation pipeline",
       buildFrontendPipeline);
+  mlir::PassPipelineRegistration<>(
+      "aether-opt-pipeline",
+      "Run the aggressive hardware-agnostic Aether graph optimization pipeline (weight fold + horizontal GEMM fusion)",
+      buildOptPipeline);
 }
 
 } // namespace aether

@@ -1,5 +1,5 @@
 # ==============================================================================
-# CTest 集成：C++ Contract 往返测试 + MLIR FileCheck 正/负向/优化测试
+# CTest 集成：C++ Contract 往返 + MLIR 前端/优化/多卡集合通信 + 隔离的参考中后端 Lowering
 # ==============================================================================
 add_test(
   NAME aether_cpp_contract_roundtrip
@@ -13,6 +13,7 @@ if(FILECHECK_BIN)
     legalize_reshape_transpose
     idempotent_pipeline
     opt_elim_identity_and_transpose
+    collective_all_reduce
   )
   foreach(_t ${_positive_mlir_tests})
     add_test(
@@ -21,9 +22,26 @@ if(FILECHECK_BIN)
     )
   endforeach()
 
+  set(_opt_pipeline_tests
+    opt_fold_weight_transpose
+    opt_fuse_horizontal_matmul
+  )
+  foreach(_t ${_opt_pipeline_tests})
+    add_test(
+      NAME mlir_opt_${_t}
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/${_t}.mlir --aether-opt-pipeline | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/${_t}.mlir"
+    )
+  endforeach()
+
   add_test(
     NAME mlir_opt_specialize_shapes
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_specialize_shapes.mlir --aether-specialize-shapes='bindings=batch=1,seq_len=1' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_specialize_shapes.mlir"
+  )
+
+  # 严格隔离的参考中后端 Lowering 测试 (Layer 1 aether -> MLIR func + linalg)
+  add_test(
+    NAME mlir_conv_aether_to_linalg
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg.mlir --aether-frontend-pipeline --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg.mlir"
   )
 
   set(_negative_mlir_tests

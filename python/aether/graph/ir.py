@@ -250,7 +250,7 @@ class GraphModuleIR:
     def validate_devices(self) -> None:
         """镜像 C++ ValidateDevicesPass：禁止未显式插 transfer 的跨设备算子。"""
         for op in self.ops:
-            if op.name in ("aether.transfer", "aether.chain.create"):
+            if op.name in ("aether.transfer", "aether.chain.create", "aether.collective.all_reduce", "aether.collective.all_gather", "aether.collective.all_to_all"):
                 continue
             expected = None
             for ty in (*op.operand_types, *op.result_types):

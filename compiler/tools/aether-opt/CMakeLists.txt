@@ -9,6 +9,7 @@ target_link_libraries(aether-opt PRIVATE
   AetherRDialect
   AetherContract
   AetherTransforms
+  AetherToLinalg
   MLIROptLib
   MLIRIR
   MLIRPass

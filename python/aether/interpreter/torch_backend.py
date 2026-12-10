@@ -318,6 +318,23 @@ class AetherTorchInterpreter:
             end = int(op.attrs["end"])
             return [args[0].narrow(axis, start, end - start)]
 
+        if op.name == "aether.collective.all_reduce":
+            rop = str(op.attrs.get("reduce_op", "sum"))
+            stacked = torch.stack(args, dim=0)
+            if rop == "sum":
+                reduced = stacked.sum(dim=0)
+            elif rop == "mean":
+                reduced = stacked.mean(dim=0)
+            elif rop == "max":
+                reduced = stacked.max(dim=0).values
+            else:
+                raise ValueError(f"Unsupported all_reduce op: {rop}")
+            return [reduced.clone() for _ in args]
+
+        if op.name == "aether.collective.all_gather":
+            gathered = torch.cat(args, dim=int(op.attrs["axis"]))
+            return [gathered.clone() for _ in args]
+
         if op.name == "aether.custom":
             sym = op.attrs["symbol"]
             if sym not in _TORCH_CUSTOM_HANDLERS:

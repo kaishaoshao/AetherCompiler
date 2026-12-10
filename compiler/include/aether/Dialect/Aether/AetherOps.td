@@ -1,6 +1,6 @@
 //===----------------------------------------------------------------------===//
-// Layer 1: Aether Core Strict Graph Operations (LLM + MoE + Audio + Vision + Quant)
-// Strictly typed, zero implicit broadcasting, explicit weights & effect chains.
+// Layer 1: Aether Core Strict Graph Operations
+// (LLM + MoE + Audio + Vision + Quant + Multi-Device Collectives)
 //===----------------------------------------------------------------------===//
 
 #ifndef AETHER_DIALECT_AETHER_AETHEROPS_TD
@@ -251,7 +251,7 @@ def Aether_SliceOp : Aether_Op<"slice", [Pure]> {
   let hasVerifier = 1;
 }
 
-// 6. 副作用 Chain、可变 Buffer 与扩展 Custom Op
+// 6. 副作用 Chain、可变 Buffer、跨设备传输、分布式多卡集合通信与 Custom Op
 def Aether_ChainCreateOp : Aether_Op<"chain.create", [Pure]> {
   let summary = "Creates a new chain depending on input chains/values";
   let arguments = (ins Variadic<AnyType>:$inputs);
@@ -260,7 +260,7 @@ def Aether_ChainCreateOp : Aether_Op<"chain.create", [Pure]> {
 }
 
 def Aether_BufferSliceStoreOp : Aether_Op<"buffer.slice_store"> {
-  let summary = "In-place slice update into a mutable device buffer (e.g. KV Cache)";
+  let summary = "In-place slice update into a mutable device buffer (KV Cache / SSM State)";
   let arguments = (ins
     Aether_BufferType:$buffer,
     Aether_TensorType:$value,
@@ -278,8 +278,39 @@ def Aether_TransferOp : Aether_Op<"transfer", [Pure]> {
   let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
 }
 
+def Aether_AllReduceOp : Aether_Op<"collective.all_reduce", [Pure]> {
+  let summary = "Hardware-agnostic multi-device AllReduce (Modular MAX explicit-lane style)";
+  let arguments = (ins
+    Variadic<Aether_TensorType>:$inputs,
+    DefaultValuedStrAttr<StrAttr, "sum">:$reduce_op
+  );
+  let results = (outs Variadic<Aether_TensorType>:$results);
+  let hasVerifier = 1;
+}
+
+def Aether_AllGatherOp : Aether_Op<"collective.all_gather", [Pure]> {
+  let summary = "Hardware-agnostic multi-device AllGather along a normalized axis";
+  let arguments = (ins
+    Variadic<Aether_TensorType>:$inputs,
+    I64Attr:$axis
+  );
+  let results = (outs Variadic<Aether_TensorType>:$results);
+  let hasVerifier = 1;
+}
+
+def Aether_AllToAllOp : Aether_Op<"collective.all_to_all", [Pure]> {
+  let summary = "Hardware-agnostic multi-device AllToAll (for Expert Parallel MoE dispatch/combine)";
+  let arguments = (ins
+    Variadic<Aether_TensorType>:$inputs,
+    I64Attr:$split_axis,
+    I64Attr:$concat_axis
+  );
+  let results = (outs Variadic<Aether_TensorType>:$results);
+  let hasVerifier = 1;
+}
+
 def Aether_CustomOp : Aether_Op<"custom"> {
-  let summary = "First-class custom operation hook (FlashAttention / RoPE / MoE / future NPU kernels)";
+  let summary = "First-class custom operation hook (FlashAttention / RoPE / MoE / Mamba SSM / NPU kernels)";
   let arguments = (ins
     StrAttr:$symbol,
     Variadic<AnyType>:$operands,

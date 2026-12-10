@@ -29,8 +29,9 @@ struct ValidateDevicesPass
     bool hasError = false;
 
     module.walk([&](Operation *op) {
-      // 跳过容器/终结符以及显式跨设备算子 aether.transfer
-      if (isa<ModuleOp, GraphOp, OutputOp, TransferOp, ChainCreateOp>(op))
+      // 跳过容器/终结符以及显式跨设备边界算子（aether.transfer & aether.collective.*）
+      if (isa<ModuleOp, GraphOp, OutputOp, TransferOp, ChainCreateOp,
+              AllReduceOp, AllGatherOp, AllToAllOp>(op))
         return;
 
       std::optional<DeviceRefAttr> expectedDevice;

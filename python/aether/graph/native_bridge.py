@@ -71,6 +71,7 @@ def lower_ir_to_native_mlir(
     ir: GraphModuleIR,
     *,
     run_pipeline: bool = True,
+    opt_pipeline: bool = False,
     specialize: Mapping[str, int] | None = None,
     verify_roundtrip: bool = True,
 ) -> NativeMLIRArtifact:
@@ -271,6 +272,18 @@ def lower_ir_to_native_mlir(
             val_map[op.results[0]] = gb.emit_buffer_slice_store(
                 ins[0], ins[1], ins[2], int(op.attrs["axis"]), ins[3], f_name, f_line
             )
+        elif op_name == "aether.collective.all_reduce":
+            res_ids = gb.emit_all_reduce(ins, str(op.attrs.get("reduce_op", "sum")), f_name, f_line)
+            for rname, rid in zip(op.results, res_ids):
+                val_map[rname] = rid
+        elif op_name == "aether.collective.all_gather":
+            out_specs = []
+            for rty in op.result_types:
+                assert isinstance(rty, TensorType)
+                out_specs.append((_dims_to_cpp(rty), _dtype_to_cpp(rty.dtype), rty.device.kind, rty.device.id))
+            res_ids = gb.emit_all_gather(ins, int(op.attrs["axis"]), out_specs, f_name, f_line)
+            for rname, rid in zip(op.results, res_ids):
+                val_map[rname] = rid
         elif op_name == "aether.custom":
             out_specs = []
             for rty in op.result_types:
@@ -331,7 +344,9 @@ def lower_ir_to_native_mlir(
 
     # 3. 终结输出并运行 C++ MLIR-19 前端流水线 + 可选符号特化
     gb.finalize_outputs([val_map[o] for o in ir.output_names], "<output>", 0)
-    if run_pipeline:
+    if opt_pipeline:
+        gb.run_opt_pipeline()
+    elif run_pipeline:
         gb.run_frontend_pipeline()
     if specialize:
         spec_str = ",".join(f"{k}={int(v)}" for k, v in specialize.items())

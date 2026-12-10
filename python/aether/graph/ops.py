@@ -311,3 +311,34 @@ def custom(
         has_side_effect=has_side_effect,
     )
     return [v for v in res]  # type: ignore[return-value]
+
+
+def all_reduce(inputs: Sequence[TensorValue], reduce_op: str = "sum") -> list[TensorValue]:
+    """硬件无关多卡集合通信 AllReduce（每条逻辑设备 Lane 保持自身 DeviceRef）。"""
+    if len(inputs) < 2:
+        raise ValueError("all_reduce requires >= 2 device lanes")
+    out_types = [v.type for v in inputs]
+    res = Graph.current().emit_op(
+        "aether.collective.all_reduce", list(inputs), out_types, attrs={"reduce_op": reduce_op}
+    )
+    return [v for v in res]  # type: ignore[return-value]
+
+
+def all_gather(inputs: Sequence[TensorValue], axis: int = -1) -> list[TensorValue]:
+    """硬件无关多卡集合通信 AllGather。"""
+    if len(inputs) < 2:
+        raise ValueError("all_gather requires >= 2 device lanes")
+    rank = inputs[0].type.rank
+    norm_axis = axis + rank if axis < 0 else axis
+    total_dim: Dim = inputs[0].type.shape[norm_axis]
+    for v in inputs[1:]:
+        total_dim = AlgebraicDim.canonical("add", total_dim, v.type.shape[norm_axis])
+    out_types = []
+    for v in inputs:
+        shp = list(v.type.shape)
+        shp[norm_axis] = total_dim
+        out_types.append(TensorType(v.type.dtype, tuple(shp), device=v.type.device))
+    res = Graph.current().emit_op(
+        "aether.collective.all_gather", list(inputs), out_types, attrs={"axis": norm_axis}
+    )
+    return [v for v in res]  # type: ignore[return-value]
