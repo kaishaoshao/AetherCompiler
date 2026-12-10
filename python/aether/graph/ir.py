@@ -284,7 +284,7 @@ class GraphModuleIR:
                         f"{lhs_ty.shape[-1]} vs {rhs_ty.shape[-2]}"
                     )
 
-    def dump_mlir(self) -> str:
+    def dump_mlir(self, *, include_locations: bool = True) -> str:
         """输出与 Layer 1 TableGen 语法完全一致的文本 MLIR IR。"""
         lines: list[str] = [f"module @{self.name} {{"]
         syms = ", ".join(f'"{s}"' for s in self.sym_params)
@@ -306,7 +306,7 @@ class GraphModuleIR:
             attr_str = f" {{{', '.join(attr_parts)}}}" if attr_parts else ""
             in_tys = ", ".join(t.to_mlir() for t in op.operand_types)
             out_tys = ", ".join(t.to_mlir() for t in op.result_types)
-            loc_str = f' loc("{op.loc[0]}":{op.loc[1]}:0)'
+            loc_str = f' loc("{op.loc[0]}":{op.loc[1]}:0)' if include_locations else ""
             if op.name == "aether.constant.external":
                 wname = op.attrs["weight_name"]
                 lines.append(f'    {lhs_res} = aether.constant.external "{wname}" : {out_tys}{loc_str}')
@@ -328,5 +328,5 @@ class GraphModuleIR:
         return "\n".join(lines)
 
     def content_digest(self) -> str:
-        """确定性 SHA-256 指纹（编译缓存键）。"""
-        return hashlib.sha256(self.dump_mlir().encode("utf-8")).hexdigest()
+        """确定性语义 SHA-256 指纹（编译缓存键，自动剥离调用点调试行号以保证跨脚本稳定命中）。"""
+        return hashlib.sha256(self.dump_mlir(include_locations=False).encode("utf-8")).hexdigest()

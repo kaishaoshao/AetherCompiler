@@ -2,11 +2,11 @@
 
 **面向未知 NPU 中后端的商业级、教程化、高度模块化 AI 编译器前端（Modular / MAX 架构风格）**
 
-`dev/frontend` 从零独立构建，已实测将 **8 套真实开源模型权重（稠密 LLM / FP8 / W4A16 AWQ INT4 / 32 专家 MoE / 音频 Whisper / 视觉 ViT / O(1) 循环状态 Mamba SSM / 图文多模态 SmolVLM）** 与 **双黑盒工业生态（`torch.export` / `ONNX Opset 14–21`）** 统一下降到由 **原生 C++17 MLIR-19** 校验并导出的唯一硬件无关契约层（`aether` 方言 / `.aetherbc` 字节码），并配套 **多卡 TP/EP 切分**、**L3 水平 GEMM 融合优化** 与 **严格隔离的 `AetherToLinalg` 中后端对接模板**。
+`dev/frontend` 从零独立构建，已实测将 **8 套真实开源模型权重（稠密 LLM / FP8 / W4A16 AWQ INT4 / 32 专家 MoE / 音频 Whisper / 视觉 ViT / O(1) 循环状态 Mamba SSM / 图文多模态 SmolVLM）** 与 **双黑盒工业生态（`torch.export` / `ONNX Opset 14–21`）** 统一下降到由 **原生 C++17 MLIR-19** 校验并导出的唯一硬件无关契约层（`aether` 方言 / `.aetherbc` 字节码），并配套 **多卡 TP/EP 切分**、**L3 水平 GEMM 融合优化**、**SHA-256 `.aetherbc` 磁盘编译缓存**、**`scikit-build-core` 零配置 `pip install -e .` + `aether-compile` CLI**、**严格隔离的 `AetherToLinalg` 中后端对接模板** 以及 **GitHub Actions CI 自动化门禁**。
 
 ---
 
-## 全栈实测验证矩阵（`CTest 15/15` · `Pytest 36/36`）
+## 全栈实测验证矩阵（`CTest 15/15` · `Pytest 38/38`）
 
 | 架构 / 能力 | 真实开源权重 / 验证目标 | 原生 `.aetherbc` | 实测 Golden 对拍 & 输出 |
 | :--- | :--- | :---: | :--- |
@@ -20,10 +20,11 @@
 | **图文多模态 VLM** | `HuggingFaceTB/SmolVLM-256M-Instruct` (SigLIP+PixelShuffle+30L) | `19.8 + 26.5 KB` | Vision & 30L Decoder 均 `CosSim=1.000000, MaxDiff=0.00e+00` |
 | **多卡分布式 TP / EP** | 2-NPU TP SwiGLU & 2-NPU EP 32-Expert MoE | `1.4 / 2.1 KB` | `CosSim=1.000000, MaxDiff < 6e-07`（与单卡 Golden 一致） |
 | **L3 优化 & 中后端模板** | `--aether-opt-pipeline`（水平 GEMM 融合）+ `--aether-to-linalg` | `CTest 15/15` | 2 matmuls → 1 fused GEMM + 2 slices；零 `aether.*` 残留输出标准 `func + linalg` |
+| **商业打包与磁盘缓存** | `pip install -e .` + `aether-compile` + `CompileCache` | 原子落盘 + 往返校验 | 零 `PYTHONPATH` 导入 `aether._core`；二次编译 `cache_hit=true` 比特级一致 |
 
 ---
 
-## 快速构建与验证
+## 快速构建、一键安装与验证
 
 ```bash
 # 1. 编译 C++ MLIR-19 全栈（含独立隔离的 Conversion/AetherToLinalg）并运行 15/15 CTest
@@ -34,7 +35,20 @@ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 
-# 2. 运行全量 36 项 Python 验证门禁（含 8 套真实开源权重 + 200 轮 Fuzz + 原生 aether._core）
+# 2. 通过 scikit-build-core 一键 editable 安装（直接产出 aether._core + aether-compile CLI，无需 PYTHONPATH）
+CC=clang-19 CXX=clang++-19 CMAKE_ARGS="-DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir" \
+  .venv/bin/pip install --no-build-isolation --no-deps -e .
+
+# 3. 使用商业 CLI 一键编译模型为 `.aetherbc` 产物包（支持 L3 融合与 SHA-256 磁盘缓存）
+.venv/bin/aether-compile --model vit \
+  --model-dir /home/kaikai/learn/models/vit-tiny-patch16-224 \
+  --out-dir /tmp/vit_bundle --specialize batch=1 --opt-pipeline --cache-dir ~/.cache/aether_compiler
+
+# 4. 运行验证门禁
+# 4a) 轻量级原生门禁（无需 PyTorch 与本地权重，与 .github/workflows/ci.yml 一致）
+.venv/bin/python3 -m pytest -v tests/python/
+
+# 4b) 全量 38 项端到端门禁（含 8 套真实开源权重 + 200 轮 Fuzz + 磁盘缓存 + 原生 aether._core）
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
   /home/kaikai/work/venv-ta/bin/python3 -m pytest -v tests/python/
 ```
@@ -46,6 +60,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pyd
 - **架构与模块设计规范**：[docs/frontend/](docs/frontend/)
 - **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch12` 全栈 `[已验证]`）
 - **工程师 30 分钟扩展速查手册**：[tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md](tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md)
+- **CI 持续集成工作流**：[.github/workflows/ci.yml](.github/workflows/ci.yml)
 
 ## License
 

@@ -1,0 +1,55 @@
+name: AetherCompiler Frontend CI (MLIR-19 + CTest + Native Python)
+
+on:
+  push:
+    branches: ["dev/frontend", "main"]
+  pull_request:
+    branches: ["dev/frontend", "main"]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM/MLIR 19, Clang 19, CMake & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget lsb-release software-properties-common gnupg cmake ninja-build python3-dev python3-venv
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 19
+          sudo apt-get install -y libmlir-19-dev mlir-19-tools clang-19 lld-19
+
+      - name: Setup Python venv and build dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install "scikit-build-core>=0.9" "nanobind>=2.0" numpy pytest
+
+      - name: Configure and build C++ MLIR-19 targets (Dialects, Passes, Conversion, _core)
+        run: |
+          cmake -G Ninja -S . -B build \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir \
+            -DPython_EXECUTABLE="$(pwd)/.venv/bin/python3"
+          cmake --build build -j"$(nproc)"
+
+      - name: Run CTest (15/15 FileCheck + C++ .aetherbc round-trip + AetherToLinalg)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Editable install via scikit-build-core and verify aether-compile CLI
+        env:
+          CC: clang-19
+          CXX: clang++-19
+          CMAKE_ARGS: "-DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir"
+        run: |
+          .venv/bin/pip install --no-build-isolation --no-deps -e .
+          .venv/bin/python3 -c "import aether, aether._core as c; print('Loaded native _core:', c.__file__)"
+          .venv/bin/aether-compile --help
+
+      - name: Run Python verification gate (incl. 200-round Fuzz, Native _core & Disk Cache)
+        run: .venv/bin/python3 -m pytest -v tests/python/

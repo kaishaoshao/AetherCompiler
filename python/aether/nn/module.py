@@ -28,13 +28,26 @@ class CompiledModel:
         self,
         *,
         run_pipeline: bool = True,
+        opt_pipeline: bool = False,
         specialize: Mapping[str, int] | None = None,
         verify_roundtrip: bool = True,
+        cache_dir: str | Path | None = None,
     ) -> NativeMLIRArtifact:
-        """经由原生 C++ MLIR-19 (`aether._core`) 编译、验证、可选符号特化并产出 `.aetherbc` 字节码。"""
+        """经由原生 C++ MLIR-19 (`aether._core`) 编译、验证、可选 L3 优化/符号特化/磁盘缓存并产出 `.aetherbc` 字节码。"""
+        if cache_dir is not None:
+            from aether.cache import CompileCache
+
+            return CompileCache(cache_dir).get_or_compile(
+                self.ir,
+                run_pipeline=run_pipeline,
+                opt_pipeline=opt_pipeline,
+                specialize=specialize,
+                verify_on_hit=verify_roundtrip,
+            ).artifact
         return lower_ir_to_native_mlir(
             self.ir,
             run_pipeline=run_pipeline,
+            opt_pipeline=opt_pipeline,
             specialize=specialize,
             verify_roundtrip=verify_roundtrip,
         )
@@ -43,10 +56,18 @@ class CompiledModel:
         self,
         output_path: str | Path,
         *,
+        opt_pipeline: bool = False,
         specialize: Mapping[str, int] | None = None,
+        cache_dir: str | Path | None = None,
     ) -> NativeMLIRArtifact:
         """将当前模型直接固化为交付给未来 NPU 中后端的 `.aetherbc` 二进制契约文件。"""
-        artifact = self.export_native_mlir(run_pipeline=True, specialize=specialize, verify_roundtrip=True)
+        artifact = self.export_native_mlir(
+            run_pipeline=True,
+            opt_pipeline=opt_pipeline,
+            specialize=specialize,
+            verify_roundtrip=True,
+            cache_dir=cache_dir,
+        )
         artifact.save_bytecode(output_path)
         return artifact
 

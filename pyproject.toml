@@ -5,19 +5,23 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "aether-frontend"
 version = "0.1.0"
-description = "Modular AI Compiler Frontend targeting a unified hardware-agnostic MLIR graph IR"
+description = "Commercial-grade Modular AI Compiler Frontend targeting a unified hardware-agnostic MLIR-19 graph IR"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
 
+[project.scripts]
+aether-compile = "aether.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "numpy>=1.24", "nanobind>=2.0"]
-llm = ["torch>=2.2", "safetensors>=0.4"]
+llm = ["torch>=2.2", "safetensors>=0.4", "tokenizers>=0.19", "onnx>=1.16"]
 
 [tool.scikit-build]
 cmake.build-type = "RelWithDebInfo"
 wheel.packages = ["python/aether"]
+editable.rebuild = false
 
 [tool.pytest.ini_options]
 pythonpath = ["python"]

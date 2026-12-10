@@ -1,6 +1,6 @@
 # 附录 A：AetherCompiler Frontend 工程师 30 分钟扩展速查手册（Developer Playbook）
 
-本手册面向新加入编译器前端或模型团队的工程师，提供 4 类日常扩展任务的标准化 SOP 清单。
+本手册面向新加入编译器前端或模型团队的工程师，提供 5 类日常开发、扩展与交付任务的标准化 SOP 清单。
 
 ---
 
@@ -54,3 +54,20 @@
 1. 复制 `compiler/lib/Conversion/AetherToLinalg/` 为 `compiler/lib/Conversion/AetherToMyNPU/`；
 2. 严守**单向依赖**：绝不让 `Dialect/`、`Transforms/` 或 `bindings/` 依赖你的新 Conversion 库；
 3. 在 `tests/mlir/conversion/` 下添加芯片专属 Lowering `FileCheck` 测试。
+
+---
+
+## 场景 5：本地一键打包安装、磁盘缓存复用与 CI 门禁
+
+1. **零 `PYTHONPATH` 本地 Editable 安装**（自动编译并安装 `aether._core` 与 `aether-compile` 命令行入口）：
+   ```bash
+   CC=clang-19 CXX=clang++-19 CMAKE_ARGS="-DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir" \
+     .venv/bin/pip install --no-build-isolation --no-deps -e .
+   ```
+2. **启用 SHA-256 `.aetherbc` 磁盘编译缓存**：
+   - Python API：`compiled.export_native_mlir(opt_pipeline=True, cache_dir="~/.cache/aether_compiler")` 或 `CompileCache(cache_dir).get_or_compile(compiled.ir, ...)`；
+   - CLI 命令：`aether-compile --model <kind> --model-dir <dir> --out-dir <out> --cache-dir ~/.cache/aether_compiler`；
+   - 缓存键自动覆盖图结构摘要、`run_pipeline`、`opt_pipeline`、`specialize` 与契约版本，采用临时文件 + `os.replace` 原子写盘，并在命中时默认执行 C++ `verify_bytecode` 完整性校验。
+3. **提交前本地复现 CI 门禁**（与 `.github/workflows/ci.yml` 完全对齐）：
+   - `ctest --test-dir build --output-on-failure`（确保 15/15 全绿）；
+   - `.venv/bin/python3 -m pytest -v tests/python/`（确认无 `PYTHONPATH` 下原生扩展与缓存测试全绿）。
