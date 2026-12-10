@@ -144,6 +144,20 @@ static inline float read_src(const uint8_t* src, uint64_t idx, int src_dt) {
     return 0.0f;
 }
 
+static inline float pk_fp8_e4m3_to_f32(uint8_t b) {
+    uint32_t sign = (b & 0x80u) ? 0x80000000u : 0u;
+    uint32_t exp  = (b >> 3) & 0x0Fu;
+    uint32_t mant = b & 0x07u;
+    if (exp == 0u) {
+        if (mant == 0u) { float f; memcpy(&f, &sign, 4); return f; }
+        float v = (float)mant * 0.001953125f; // mant * 2^-9
+        return sign ? -v : v;
+    }
+    if (exp == 15u && mant == 7u) return 0.0f; // NaN -> 0
+    uint32_t f32_u = sign | ((exp + 120u) << 23) | (mant << 20);
+    float f; memcpy(&f, &f32_u, 4); return f;
+}
+
 static void quant_and_pack_f32(
     const float* vals,
     uint64_t total,
@@ -309,6 +323,85 @@ int32_t npu_fill_synthetic_tensor(
     free(tmp);
     return 0;
 }
+
+int32_t npu_pack_fp8_block_tensor(
+    const uint8_t* w_fp8,
+    uint64_t rows,
+    uint64_t cols,
+    const uint8_t* scale_inv,
+    int32_t scale_src_dt,
+    uint64_t sc_rows,
+    uint64_t sc_cols,
+    uint64_t blk_r,
+    uint64_t blk_c,
+    int32_t transpose_2d,
+    int32_t dst_dt,
+    int32_t group_size,
+    uint8_t* dst_data,
+    float* dst_scales
+) {
+    uint64_t total = rows * cols;
+    if (total == 0) return 0;
+    float* tmp = (float*)malloc((size_t)total * sizeof(float));
+    if (!tmp) return -1;
+    for (uint64_t r = 0; r < rows; ++r) {
+        uint64_t sr = (blk_r > 0) ? (r / blk_r) : 0;
+        if (sr >= sc_rows) sr = sc_rows - 1;
+        for (uint64_t c = 0; c < cols; ++c) {
+            uint64_t sc = (blk_c > 0) ? (c / blk_c) : 0;
+            if (sc >= sc_cols) sc = sc_cols - 1;
+            float s = read_src(scale_inv, sr * sc_cols + sc, scale_src_dt);
+            float v = pk_fp8_e4m3_to_f32(w_fp8[r * cols + c]) * s;
+            if (transpose_2d) tmp[c * rows + r] = v;
+            else tmp[r * cols + c] = v;
+        }
+    }
+    quant_and_pack_f32(tmp, total, dst_dt, group_size, dst_data, dst_scales);
+    free(tmp);
+    return 0;
+}
+
+int32_t npu_pack_awq_tensor(
+    const uint32_t* qweight,
+    const uint32_t* qzeros,
+    const uint8_t* scales,
+    int32_t scale_src_dt,
+    uint64_t in_features,
+    uint64_t out_features,
+    uint64_t awq_group_size,
+    int32_t dst_dt,
+    int32_t group_size,
+    uint8_t* dst_data,
+    float* dst_scales
+) {
+    // AutoAWQ GEMM packing order: 8 x 4-bit nibbles per uint32 -> [0, 2, 4, 6, 1, 3, 5, 7]
+    static const uint32_t AWQ_ORDER[8] = {0u, 2u, 4u, 6u, 1u, 3u, 5u, 7u};
+    uint64_t total = in_features * out_features;
+    if (total == 0) return 0;
+    uint64_t pack_cols = out_features / 8u;
+    uint64_t num_groups = (in_features + awq_group_size - 1u) / awq_group_size;
+    float* tmp = (float*)malloc((size_t)total * sizeof(float));
+    if (!tmp) return -1;
+    for (uint64_t k = 0; k < in_features; ++k) {
+        uint64_t g = k / awq_group_size;
+        if (g >= num_groups) g = num_groups - 1;
+        for (uint64_t j = 0; j < pack_cols; ++j) {
+            uint32_t qw = qweight[k * pack_cols + j];
+            uint32_t qz = qzeros[g * pack_cols + j];
+            uint64_t n_base = j * 8u;
+            for (uint32_t b = 0; b < 8u; ++b) {
+                uint32_t n = (uint32_t)(n_base + AWQ_ORDER[b]);
+                int32_t q = (int32_t)((qw >> (4u * b)) & 0x0Fu);
+                int32_t z = (int32_t)((qz >> (4u * b)) & 0x0Fu);
+                float sc = read_src(scales, g * out_features + n, scale_src_dt);
+                tmp[k * out_features + n] = (float)(q - z) * sc;
+            }
+        }
+    }
+    quant_and_pack_f32(tmp, total, dst_dt, group_size, dst_data, dst_scales);
+    free(tmp);
+    return 0;
+}
 """
 
 _CACHED_PACKER_LIB: Optional[ctypes.CDLL] = None
@@ -352,6 +445,19 @@ def _get_compiled_weight_packer_lib() -> ctypes.CDLL:
         ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.npu_fill_synthetic_tensor.restype = ctypes.c_int32
+    lib.npu_pack_fp8_block_tensor.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.npu_pack_fp8_block_tensor.restype = ctypes.c_int32
+    lib.npu_pack_awq_tensor.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.npu_pack_awq_tensor.restype = ctypes.c_int32
     _CACHED_PACKER_LIB = lib
     return lib
 
@@ -681,12 +787,66 @@ def pack_llm_weights_to_hbm_bin(
                         break
                 if found_name is not None:
                     raw, src_dt, raw_shape = safetensors_reader.read_raw_bytes(found_name)
-                    # HF linear weights are [out_features, in_features]; transpose to [in, out] unless transpose_b_flag
                     need_t = transpose_hf and (not transpose_b_flag) and len(raw_shape) == 2
-                    data_blob, sc_blob = pack_raw_tensor_c99(
-                        raw, src_dt, tuple(raw_shape), dst_dt,
-                        transpose_2d=need_t, group_size=group_size,
+                    if src_dt.upper() in ("F8_E4M3", "FP8_E4M3"):
+                        # HuggingFace / Qwen3 / DeepSeek FP8 Block-Scaled checkpoint (`weight_scale_inv`)
+                        sc_name = f"{found_name}_scale_inv"
+                        if not safetensors_reader.has_tensor(sc_name):
+                            raise KeyError(f"FP8 tensor '{found_name}' missing companion '{sc_name}'")
+                        sc_raw, sc_dt, sc_shape = safetensors_reader.read_raw_bytes(sc_name)
+                        qcfg = config.get("quantization_config") or {}
+                        blk = qcfg.get("weight_block_size", [128, 128])
+                        br, bc = int(blk[0]), int(blk[1])
+                        lib = _get_compiled_weight_packer_lib()
+                        dst_code = _dst_dtype_code(dst_dt)
+                        rows, cols = int(raw_shape[0]), int(raw_shape[1])
+                        data_b, scale_b = packed_tensor_sizes(rows * cols, dst_code, group_size)
+                        w_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+                        s_buf = (ctypes.c_uint8 * len(sc_raw)).from_buffer_copy(sc_raw)
+                        dst_buf = (ctypes.c_uint8 * max(1, data_b))()
+                        sc_buf = (ctypes.c_float * max(1, scale_b // 4))() if scale_b > 0 else None
+                        rc = lib.npu_pack_fp8_block_tensor(
+                            ctypes.byref(w_buf), rows, cols,
+                            ctypes.byref(s_buf), _src_dtype_code(sc_dt), int(sc_shape[0]), int(sc_shape[1]),
+                            br, bc, 1 if need_t else 0, dst_code, group_size,
+                            ctypes.byref(dst_buf), ctypes.byref(sc_buf) if sc_buf is not None else None,
+                        )
+                        if rc != 0:
+                            raise RuntimeError(f"C99 npu_pack_fp8_block_tensor failed with code {rc}")
+                        data_blob = ctypes.string_at(ctypes.addressof(dst_buf), data_b)
+                        sc_blob = ctypes.string_at(ctypes.addressof(sc_buf), scale_b) if sc_buf is not None else None
+                    else:
+                        # HF linear weights are [out_features, in_features]; transpose to [in, out] unless transpose_b_flag
+                        data_blob, sc_blob = pack_raw_tensor_c99(
+                            raw, src_dt, tuple(raw_shape), dst_dt,
+                            transpose_2d=need_t, group_size=group_size,
+                        )
+                elif any(c.endswith(".weight") and safetensors_reader.has_tensor(c[:-7] + ".qweight") for c in hf_names):
+                    # Pre-quantized AWQ GEMM INT4 checkpoint (`qweight`, `qzeros`, `scales`)
+                    awq_prefix = next(c[:-7] for c in hf_names if c.endswith(".weight") and safetensors_reader.has_tensor(c[:-7] + ".qweight"))
+                    qw_raw, _, qw_shape = safetensors_reader.read_raw_bytes(awq_prefix + ".qweight")
+                    qz_raw, _, _ = safetensors_reader.read_raw_bytes(awq_prefix + ".qzeros")
+                    sc_raw, sc_dt, sc_shape = safetensors_reader.read_raw_bytes(awq_prefix + ".scales")
+                    in_f, out_f = int(qw_shape[0]), int(sc_shape[1])
+                    qcfg = config.get("quantization_config") or {}
+                    awq_gs = int(qcfg.get("group_size", 128))
+                    lib = _get_compiled_weight_packer_lib()
+                    dst_code = _dst_dtype_code(dst_dt)
+                    data_b, scale_b = packed_tensor_sizes(in_f * out_f, dst_code, group_size)
+                    qw_buf = (ctypes.c_uint8 * len(qw_raw)).from_buffer_copy(qw_raw)
+                    qz_buf = (ctypes.c_uint8 * len(qz_raw)).from_buffer_copy(qz_raw)
+                    s_buf = (ctypes.c_uint8 * len(sc_raw)).from_buffer_copy(sc_raw)
+                    dst_buf = (ctypes.c_uint8 * max(1, data_b))()
+                    sc_buf = (ctypes.c_float * max(1, scale_b // 4))() if scale_b > 0 else None
+                    rc = lib.npu_pack_awq_tensor(
+                        ctypes.byref(qw_buf), ctypes.byref(qz_buf), ctypes.byref(s_buf), _src_dtype_code(sc_dt),
+                        in_f, out_f, awq_gs, dst_code, group_size,
+                        ctypes.byref(dst_buf), ctypes.byref(sc_buf) if sc_buf is not None else None,
                     )
+                    if rc != 0:
+                        raise RuntimeError(f"C99 npu_pack_awq_tensor failed with code {rc}")
+                    data_blob = ctypes.string_at(ctypes.addressof(dst_buf), data_b)
+                    sc_blob = ctypes.string_at(ctypes.addressof(sc_buf), scale_b) if sc_buf is not None else None
                 elif is_bias:
                     # Bias absent in checkpoint -> zero-fill cleanly
                     num_el = 1

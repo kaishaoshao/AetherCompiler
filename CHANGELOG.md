@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.30.0] - 2026-12-10
+
+### Added
+- **Pre-Quantized Checkpoint Loaders (AWQ INT4 GEMM & FP8 E4M3 Block-Scaled) + Vision Transformer (`ViTForImageClassification`) Cloud NPU Bring-Up (`compiler/backend/npu_weight_packer.py`, `runtime/npu_vit_runtime.py`, `tests/test_cloud_npu_awq_fp8_vit.py`)**:
+  - **C99 AWQ INT4 GEMM Unpacker (`npu_pack_awq_tensor`)**: Auto-detects HuggingFace AutoAWQ checkpoints (`qweight` `I32`, `qzeros` `I32`, `scales` `F16`, `group_size=128`, canonical bit-order `[0,2,4,6,1,3,5,7]`), unpacks in C99, and packs directly into any target NPU precision. Verified live on real **`Qwen2.5-0.5B-Instruct-AWQ`** (4-Core W4A8: compile `5.60s`, `weights.bin = 473.1 MB`, `TTFT = 2.297 ms`, Decode **`667.8 tok/s`**, fluent Chinese generation).
+  - **C99 FP8 E4M3 Block-Scaled Dequantizer (`npu_pack_fp8_block_tensor`)**: Auto-detects `F8_E4M3` weights with companion `[128, 128]` `weight_scale_inv` tensors (Qwen3-FP8 / DeepSeek-V3 style) and packs directly into any target NPU precision. Verified live on real **`Qwen3-0.6B-FP8`** (4-Core W8A8: compile `11.44s`, `weights.bin = 769.4 MB`, `TTFT = 3.011 ms`, Decode **`535.9 tok/s`**, fluent Chinese generation).
+  - **Vision Transformer Cloud NPU Runtime (`runtime/npu_vit_runtime.py`)**: Compiles standard unfused `ViTForImageClassification` graphs (`LayerNorm`, `GELU`, bidirectional `attention(causal=False)`) via the exact same model-agnostic `NpuMidendPipeline` + `CloudNpuCodegen` / `MultiCoreNpuCodegen`. Verified live on real **`vit-tiny-patch16-224`** (`21.9 MB`, 12 layers, 72 auto-fused `MatMul+Bias`, **18.1×** liveness HBM compression, `FP32` 1c==4c **`0.00e+00`** diff, `BF16` 4-Core **`0.468 ms` / `2,137 img/s`**).
+
+---
+
 ## [0.29.0] - 2026-12-09
 
 ### Added
