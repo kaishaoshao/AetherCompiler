@@ -1,4 +1,4 @@
-"""Hardware-agnostic virtual NPU TargetSpec & static Roofline analyzer."""
+"""Hardware-agnostic virtual NPU TargetSpec profiles & legacy IR Roofline wrapper."""
 
 from __future__ import annotations
 
@@ -18,14 +18,50 @@ class TargetSpec:
     device_kind: str = "npu"
     num_devices: int = 1
     supported_dtypes: frozenset[DType] = field(
-        default_factory=lambda: frozenset({DType.f32, DType.f16, DType.bf16, DType.i64})
+        default_factory=lambda: frozenset({DType.f32, DType.f16, DType.bf16, DType.fp8_e4m3fn, DType.i64, DType.i32})
     )
     peak_tflops: float = 256.0
     hbm_bandwidth_gbps: float = 1600.0
     hbm_capacity_gb: float = 64.0
+    sram_capacity_mb: float = 32.0
+    interconnect_bandwidth_gbps: float = 400.0
 
 
-VIRTUAL_NPU_V0 = TargetSpec(name="virtual_npu_v0")
+VIRTUAL_NPU_EDGE = TargetSpec(
+    name="virtual_npu_edge",
+    num_devices=1,
+    peak_tflops=32.0,
+    hbm_bandwidth_gbps=128.0,
+    hbm_capacity_gb=8.0,
+    sram_capacity_mb=8.0,
+    interconnect_bandwidth_gbps=32.0,
+)
+
+VIRTUAL_NPU_V0 = TargetSpec(
+    name="virtual_npu_v0",
+    num_devices=1,
+    peak_tflops=256.0,
+    hbm_bandwidth_gbps=1600.0,
+    hbm_capacity_gb=64.0,
+    sram_capacity_mb=32.0,
+    interconnect_bandwidth_gbps=400.0,
+)
+
+VIRTUAL_NPU_CLUSTER_8X = TargetSpec(
+    name="virtual_npu_cluster_8x",
+    num_devices=8,
+    peak_tflops=512.0,
+    hbm_bandwidth_gbps=3200.0,
+    hbm_capacity_gb=96.0,
+    sram_capacity_mb=64.0,
+    interconnect_bandwidth_gbps=900.0,
+)
+
+TARGET_PRESETS: dict[str, TargetSpec] = {
+    "edge": VIRTUAL_NPU_EDGE,
+    "v0": VIRTUAL_NPU_V0,
+    "cluster8x": VIRTUAL_NPU_CLUSTER_8X,
+}
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,7 @@
 
 ---
 
-## 全栈实测验证矩阵（`CTest 17/17` · `Pytest 45/45`）
+## 全栈实测验证矩阵（`CTest 17/17 (含 ASan+UBSan)` · `Pytest 49/49`）
 
 | 架构 / 能力 | 真实开源权重 / 验证目标 | 原生 `.aetherbc` | 实测 Golden 对拍 & 输出 |
 | :--- | :--- | :---: | :--- |
@@ -22,6 +22,7 @@
 | **L3 优化 & 中后端模板** | `--aether-opt-pipeline`（水平 GEMM 融合）+ `--aether-to-linalg` | `CTest 15/15` | 2 matmuls → 1 fused GEMM + 2 slices；零 `aether.*` 残留输出标准 `func + linalg` |
 | **商业打包与磁盘缓存** | `pip install -e .` + `aether-compile` + `CompileCache` | 原子落盘 + 往返校验 | 零 `PYTHONPATH` 导入 `aether._core`；二次编译 `cache_hit=true` 比特级一致 |
 | **ABI / 权重重排 / 单源构图** | `BytecodeDialectInterface v1.0` + `aether.weight_plan` + `aether.call` | `via_direct_builder=True` | L3 融合权重离线打包 Golden 对拍 `CosSim=1.000000`；16L 子图复用 `.aetherbc` 压缩 `1.58×` |
+| **芯片选型分析与商业加固** | `aether-analyze` + `AetherCompileError` + LRU/ABI 缓存 + ASan/UBSan | 零源码吃 `.aetherbc` | 8 套真实模型 SRAM/HBM/通信实测表；Clang-19 ASan+UBSan `17/17` 全绿；构图 `0.13s/28L` |
 
 ---
 
@@ -45,11 +46,14 @@ CC=clang-19 CXX=clang++-19 CMAKE_ARGS="-DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mli
   --model-dir /home/kaikai/learn/models/vit-tiny-patch16-224 \
   --out-dir /tmp/vit_bundle --specialize batch=1 --opt-pipeline --cache-dir ~/.cache/aether_compiler
 
+# 3b. 直接基于 `.aetherbc` 输出芯片选型静态分析报告（FLOPs / 峰值 SRAM 激活 / KV 状态 / 多卡通信）
+.venv/bin/aether-analyze --bytecode /tmp/vit_bundle/vit_classifier.aetherbc --bind batch=1 --target v0
+
 # 4. 运行验证门禁
 # 4a) 轻量级原生门禁（无需 PyTorch 与本地权重，与 .github/workflows/ci.yml 一致）
 .venv/bin/python3 -m pytest -v tests/python/
 
-# 4b) 全量 45 项端到端门禁（含 8 套真实开源权重 + 200 轮 Fuzz + 磁盘缓存 + 原生 aether._core）
+# 4b) 全量 49 项端到端门禁（含 8 套真实开源权重 + 200 轮 Fuzz + 磁盘缓存 + 原生 aether._core）
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
   /home/kaikai/work/venv-ta/bin/python3 -m pytest -v tests/python/
 ```
@@ -59,7 +63,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pyd
 ## 文档与四卷本教程导航
 
 - **架构与模块设计规范**：[docs/frontend/](docs/frontend/)
-- **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch13` 全栈 `[已验证]`）
+- **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch14` 全栈 `[已验证]`）
 - **工程师 30 分钟扩展速查手册**：[tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md](tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md)
 - **CI 持续集成工作流**：[.github/workflows/ci.yml](.github/workflows/ci.yml)
 

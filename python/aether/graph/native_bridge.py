@@ -436,16 +436,21 @@ def lower_ir_to_native_mlir(
     spec_str = ",".join(f"{k}={int(v)}" for k, v in specialize.items()) if specialize else ""
 
     # 1. Direct Single-Source C++ Fast Path（零 Python-IR 重翻译！）
+    from aether.diagnostics import AetherCompileError
+
     native_session = getattr(ir, "_native_session", None)
     if native_session is not None and not force_bridge:
         _ctx, gb = native_session
-        mlir_text, bc_bytes, digest, wp_list = gb.export_artifact(
-            bool(run_pipeline),
-            bool(opt_pipeline),
-            spec_str,
-            bool(inline_calls),
-            bool(verify_roundtrip),
-        )
+        try:
+            mlir_text, bc_bytes, digest, wp_list = gb.export_artifact(
+                bool(run_pipeline),
+                bool(opt_pipeline),
+                spec_str,
+                bool(inline_calls),
+                bool(verify_roundtrip),
+            )
+        except RuntimeError as exc:
+            raise AetherCompileError(str(exc), stage="C++ MLIR-19 Direct") from exc
         return NativeMLIRArtifact(
             mlir_text=mlir_text,
             bytecode=bc_bytes,
@@ -467,13 +472,16 @@ def lower_ir_to_native_mlir(
     main_outs = _lower_single_graph_into_gb(gb, ir)
     gb.finalize_outputs(main_outs, "<output>", 0)
 
-    mlir_text, bc_bytes, digest, wp_list = gb.export_artifact(
-        bool(run_pipeline),
-        bool(opt_pipeline),
-        spec_str,
-        bool(inline_calls),
-        bool(verify_roundtrip),
-    )
+    try:
+        mlir_text, bc_bytes, digest, wp_list = gb.export_artifact(
+            bool(run_pipeline),
+            bool(opt_pipeline),
+            spec_str,
+            bool(inline_calls),
+            bool(verify_roundtrip),
+        )
+    except RuntimeError as exc:
+        raise AetherCompileError(str(exc), stage="C++ MLIR-19 Bridge") from exc
     return NativeMLIRArtifact(
         mlir_text=mlir_text,
         bytecode=bc_bytes,

@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 aether-compile = "aether.cli:main"
+aether-analyze = "aether.target.analyzer:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "numpy>=1.24", "nanobind>=2.0"]

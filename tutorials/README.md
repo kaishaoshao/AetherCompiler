@@ -1,6 +1,6 @@
 # 《Aether AI 编译器前端开发实战》四卷本全书目录
 
-更新日期：2026-12-10 · **全栈 `[已验证]`**（Clang 19.1.7 + `libmlir-19-dev` · **CTest `17/17`** · **Pytest `45/45`** · **8 套真实开源模型端到端闭环**）
+更新日期：2026-12-11 · **全栈 `[已验证]`**（Clang 19.1.7 + `libmlir-19-dev` · **CTest `17/17`** · **Pytest `49/49`** · **8 套真实开源模型端到端闭环**）
 
 这是一套面向 AI 芯片 / 编译器前端工程师的**“商业单核 × 书籍化逐行注释代码精讲”**完整实战教程。全书直接基于本仓库 `compiler/`、`bindings/`、`python/aether/` 编写，目标是在**芯片 NPU 中后端尚未定型**的前提下，打造一套 Modular (MAX) 风格的商业级强类型 AI 编译器前端，将 **8 套真实开源模型**（稠密 LLM / FP8 / W4A16 AWQ INT4 / 32 专家 MoE / 音频 Whisper / 视觉 ViT / 循环状态 Mamba SSM / 图文多模态 SmolVLM）与 **双黑盒生态（`torch.export` / `ONNX`）** 统一下降到原生 C++ MLIR-19 `.aetherbc` 契约，并打通 **多卡 TP/EP 切分**、**L3 水平 GEMM 融合** 与 **严格隔离的 `aether → linalg` 中后端对接模板**。
 
@@ -46,11 +46,12 @@
 
 ---
 
-## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch13 + 附录）
+## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch14 + 附录）
 
 | 章节 | 内容与核心产物 | 状态 |
 | :---: | :--- | :---: |
 | **Ch11** | [11.1 节：前沿异构实战——`Mamba-130M`（O(1) SSM）与 `SmolVLM-256M`（图文 VLM）](ch11-mamba-ssm-and-smolvlm/01-mamba-ssm-and-smolvlm-multimodal.md) | `[已验证]` |
 | **Ch12** | [12.1 节：严格隔离的中后端参考 Lowering 模板（`AetherToLinalg`）](ch12-midend-lowering-template/01-aether-to-linalg-reference-lowering.md) | `[已验证]` |
 | **Ch13** | [13.1 节：商业 ABI 版本化、`aether.weight_plan`、真单源直连构图与 `aether.call`](ch13-commercial-abi-packer-direct-builder/01-weight-plan-abi-direct-builder-and-call.md) | `[已验证]` |
+| **Ch14** | [14.1 节：`.aetherbc` 芯片选型分析器、源码高亮诊断、缓存配额与 ASan/UBSan 封版](ch14-codesign-analyzer-diagnostics-asan/01-aetherbc-codesign-analyzer-and-hardening.md) | `[已验证]` |
 | **附录 A** | [工程师 30 分钟扩展速查手册（新模型 / 新算子 / 新 Pass / 新 NPU 后端 SOP）](APPENDIX_A_NEW_MODEL_PLAYBOOK.md) | `[已验证]` |

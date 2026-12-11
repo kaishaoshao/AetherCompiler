@@ -1,11 +1,16 @@
-"""Layer 6 MO Graph Interpreter & PrecisionDebugger (strictly consumes Layer 1 aether IR)."""
+"""Layer 6 Zero-Dependency Reference Graph Interpreter & PrecisionDebugger (strictly consumes Layer 1 aether IR).
+
+已同步全部 Route A + Route C Layer 1 算子（含 math/reduction/cast/concat/slice/layer_norm/
+multi-device collectives 与递归 `aether.call`），即使在无 PyTorch 的轻量环境下也可直接做精确数值对拍！
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable
 
-from aether.graph.dim import StaticDim, SymbolicDim
+from aether.graph.dim import AlgebraicDim, Dim, StaticDim, SymbolicDim
 from aether.graph.ir import GraphModuleIR, OpRecord
 from aether.graph.types import BufferType, ChainType, TensorType
 from aether.interpreter.array_ops import (
@@ -65,6 +70,95 @@ class PrecisionDebugger:
         return cosine_similarity(actual, golden), max_abs_diff(actual, golden)
 
 
+def _unravel(flat_idx: int, shape: tuple[int, ...]) -> list[int]:
+    coords = [0] * len(shape)
+    rem = flat_idx
+    for i in range(len(shape) - 1, -1, -1):
+        coords[i] = rem % shape[i]
+        rem //= shape[i]
+    return coords
+
+
+def _ravel(coords: list[int], shape: tuple[int, ...]) -> int:
+    idx = 0
+    stride = 1
+    for i in range(len(shape) - 1, -1, -1):
+        idx += coords[i] * stride
+        stride *= shape[i]
+    return idx
+
+
+def _ref_reduce(x: RefTensor, axis: int, keepdims: bool, is_mean: bool) -> RefTensor:
+    rank = len(x.shape)
+    ax = axis + rank if axis < 0 else axis
+    out_shape_list = [
+        1 if (i == ax and keepdims) else d
+        for i, d in enumerate(x.shape)
+        if i != ax or keepdims
+    ]
+    out_shape = tuple(out_shape_list)
+    out_size = math.prod(out_shape) if out_shape else 1
+    acc = [0.0] * out_size
+    ax_len = x.shape[ax]
+    for flat_i, val in enumerate(x.data):
+        coords = _unravel(flat_i, x.shape)
+        out_coords = [0 if (i == ax and keepdims) else coords[i] for i in range(rank) if i != ax or keepdims]
+        acc[_ravel(out_coords, out_shape)] += val
+    if is_mean and ax_len > 0:
+        acc = [v / ax_len for v in acc]
+    return RefTensor(acc, out_shape)
+
+
+def _ref_concat(tensors: list[RefTensor], axis: int) -> RefTensor:
+    rank = len(tensors[0].shape)
+    ax = axis + rank if axis < 0 else axis
+    out_shape = list(tensors[0].shape)
+    out_shape[ax] = sum(t.shape[ax] for t in tensors)
+    out_shape_t = tuple(out_shape)
+    out_data = [0.0] * math.prod(out_shape_t)
+    offset = 0
+    for t in tensors:
+        for flat_i, val in enumerate(t.data):
+            coords = _unravel(flat_i, t.shape)
+            coords[ax] += offset
+            out_data[_ravel(coords, out_shape_t)] = val
+        offset += t.shape[ax]
+    return RefTensor(out_data, out_shape_t)
+
+
+def _ref_slice(x: RefTensor, axis: int, start: int, end: int) -> RefTensor:
+    rank = len(x.shape)
+    ax = axis + rank if axis < 0 else axis
+    out_shape = list(x.shape)
+    out_shape[ax] = end - start
+    out_shape_t = tuple(out_shape)
+    out_data = [0.0] * math.prod(out_shape_t)
+    for flat_i in range(len(out_data)):
+        coords = _unravel(flat_i, out_shape_t)
+        src_coords = list(coords)
+        src_coords[ax] += start
+        out_data[flat_i] = x.data[_ravel(src_coords, x.shape)]
+    return RefTensor(out_data, out_shape_t)
+
+
+def _ref_layer_norm(x: RefTensor, w: RefTensor, b: RefTensor | None, eps: float) -> RefTensor:
+    last = x.shape[-1]
+    outer = len(x.data) // last
+    out = [0.0] * len(x.data)
+    for o in range(outer):
+        base = o * last
+        row = x.data[base : base + last]
+        mean = sum(row) / last
+        var = sum((v - mean) ** 2 for v in row) / last
+        inv = 1.0 / math.sqrt(var + eps)
+        for j in range(last):
+            val = (row[j] - mean) * inv * w.data[j]
+            if b is not None:
+                val += b.data[j]
+            out[base + j] = val
+    return RefTensor(out, x.shape)
+
+
 class AetherInterpreter:
     """拓扑执行 Layer 1 `aether` IR，并严格验证无隐式广播、符号一致与 Chain 保序。"""
 
@@ -92,23 +186,33 @@ class AetherInterpreter:
             raise ValueError(
                 f"Expected {len(non_chain_args)} runtime inputs, got {len(runtime_inputs)}"
             )
+
+        def _bind_dim(d: Dim, val: int) -> None:
+            if isinstance(d, StaticDim):
+                if d.value != val:
+                    raise ValueError(f"Static dim mismatch: expected {d.value}, got {val}")
+            elif isinstance(d, SymbolicDim):
+                if d.name in bindings and bindings[d.name] != val:
+                    raise ValueError(
+                        f"Conflicting binding for symbol '{d.name}': {bindings[d.name]} vs {val}"
+                    )
+                bindings[d.name] = val
+            elif isinstance(d, AlgebraicDim):
+                if d.op == "mul" and isinstance(d.rhs, StaticDim) and d.rhs.value != 0:
+                    if val % d.rhs.value != 0:
+                        raise ValueError(f"Runtime dim {val} not divisible by {d.rhs.value} for {d}")
+                    _bind_dim(d.lhs, val // d.rhs.value)
+                elif d.op == "add" and isinstance(d.rhs, StaticDim):
+                    _bind_dim(d.lhs, val - d.rhs.value)
+                elif d.op == "sub" and isinstance(d.rhs, StaticDim):
+                    _bind_dim(d.lhs, val + d.rhs.value)
+
         for (_, ty), arr in zip(non_chain_args, runtime_inputs):
             assert isinstance(ty, (TensorType, BufferType))
             if len(arr.shape) != ty.rank:
                 raise ValueError(f"Rank mismatch: expected {ty.rank}, got {len(arr.shape)}")
             for dim_expr, actual_dim in zip(ty.shape, arr.shape):
-                if isinstance(dim_expr, StaticDim):
-                    if dim_expr.value != actual_dim:
-                        raise ValueError(
-                            f"Static dim mismatch: expected {dim_expr.value}, got {actual_dim}"
-                        )
-                elif isinstance(dim_expr, SymbolicDim):
-                    if dim_expr.name in bindings and bindings[dim_expr.name] != actual_dim:
-                        raise ValueError(
-                            f"Conflicting binding for symbol '{dim_expr.name}': "
-                            f"{bindings[dim_expr.name]} vs {actual_dim}"
-                        )
-                    bindings[dim_expr.name] = actual_dim
+                _bind_dim(dim_expr, int(actual_dim))
         return bindings
 
     def execute(self, *inputs: RefTensor) -> list[RefTensor]:
@@ -147,14 +251,58 @@ class AetherInterpreter:
             return [self.weights[wname]]
         if op.name == "aether.add":
             return [ref_add(args[0], args[1])]
+        if op.name == "aether.sub":
+            assert args[0].shape == args[1].shape
+            return [RefTensor([a - b for a, b in zip(args[0].data, args[1].data)], args[0].shape)]
         if op.name == "aether.mul":
             return [ref_mul(args[0], args[1])]
+        if op.name == "aether.div":
+            assert args[0].shape == args[1].shape
+            return [RefTensor([a / b for a, b in zip(args[0].data, args[1].data)], args[0].shape)]
+        if op.name == "aether.scale":
+            f = float(op.attrs["factor"])
+            return [RefTensor([v * f for v in args[0].data], args[0].shape)]
         if op.name == "aether.silu":
             return [ref_silu(args[0])]
+        if op.name == "aether.relu":
+            return [RefTensor([max(0.0, v) for v in args[0].data], args[0].shape)]
+        if op.name == "aether.gelu":
+            approx = str(op.attrs.get("approximate", "none"))
+            if approx == "tanh":
+                c = math.sqrt(2.0 / math.pi)
+                data = [0.5 * v * (1.0 + math.tanh(c * (v + 0.044715 * v * v * v))) for v in args[0].data]
+            else:
+                data = [0.5 * v * (1.0 + math.erf(v / math.sqrt(2.0))) for v in args[0].data]
+            return [RefTensor(data, args[0].shape)]
+        if op.name == "aether.sigmoid":
+            return [RefTensor([1.0 / (1.0 + math.exp(-v)) for v in args[0].data], args[0].shape)]
+        if op.name == "aether.tanh":
+            return [RefTensor([math.tanh(v) for v in args[0].data], args[0].shape)]
+        if op.name == "aether.exp":
+            return [RefTensor([math.exp(v) for v in args[0].data], args[0].shape)]
+        if op.name == "aether.sqrt":
+            return [RefTensor([math.sqrt(v) for v in args[0].data], args[0].shape)]
+        if op.name == "aether.neg":
+            return [RefTensor([-v for v in args[0].data], args[0].shape)]
+        if op.name == "aether.cast":
+            res_ty = op.result_types[0]
+            assert isinstance(res_ty, TensorType)
+            if res_ty.dtype.value in ("i64", "i32", "i8", "u8"):
+                return [RefTensor([float(int(v)) for v in args[0].data], args[0].shape)]
+            if res_ty.dtype.value == "bool":
+                return [RefTensor([1.0 if v != 0.0 else 0.0 for v in args[0].data], args[0].shape)]
+            return [RefTensor(list(args[0].data), args[0].shape)]
+        if op.name == "aether.reduce_mean":
+            return [_ref_reduce(args[0], int(op.attrs["axis"]), bool(op.attrs.get("keepdims", True)), True)]
+        if op.name == "aether.reduce_sum":
+            return [_ref_reduce(args[0], int(op.attrs["axis"]), bool(op.attrs.get("keepdims", True)), False)]
         if op.name == "aether.matmul":
             return [ref_matmul(args[0], args[1])]
         if op.name == "aether.rms_norm":
             return [ref_rms_norm(args[0], args[1], float(op.attrs["eps"]))]
+        if op.name == "aether.layer_norm":
+            b = args[2] if op.attrs.get("has_bias", False) else None
+            return [_ref_layer_norm(args[0], args[1], b, float(op.attrs["eps"]))]
         if op.name == "aether.softmax":
             return [ref_softmax(args[0], int(op.attrs["axis"]))]
         if op.name == "aether.embedding":
@@ -171,6 +319,50 @@ class AetherInterpreter:
             return [args[0].reshape(target_shape)]
         if op.name == "aether.transpose":
             return [args[0].transpose(op.attrs["perm"])]
+        if op.name == "aether.concat":
+            return [_ref_concat(args, int(op.attrs["axis"]))]
+        if op.name == "aether.slice":
+            return [_ref_slice(args[0], int(op.attrs["axis"]), int(op.attrs["start"]), int(op.attrs["end"]))]
+        if op.name == "aether.transfer":
+            return [RefTensor(list(args[0].data), args[0].shape)]
+        if op.name == "aether.collective.all_reduce":
+            rop = str(op.attrs.get("reduce_op", "sum"))
+            n = len(args)
+            length = len(args[0].data)
+            if rop == "sum":
+                red = [sum(args[k].data[i] for k in range(n)) for i in range(length)]
+            elif rop == "mean":
+                red = [sum(args[k].data[i] for k in range(n)) / n for i in range(length)]
+            elif rop == "max":
+                red = [max(args[k].data[i] for k in range(n)) for i in range(length)]
+            else:
+                raise ValueError(f"Unsupported all_reduce op: {rop}")
+            return [RefTensor(list(red), args[0].shape) for _ in args]
+        if op.name == "aether.collective.all_gather":
+            gathered = _ref_concat(args, int(op.attrs["axis"]))
+            return [RefTensor(list(gathered.data), gathered.shape) for _ in args]
+        if op.name == "aether.collective.all_to_all":
+            n_lanes = len(args)
+            s_ax = int(op.attrs["split_axis"])
+            c_ax = int(op.attrs["concat_axis"])
+            chunk_len = args[0].shape[s_ax] // n_lanes
+            per_src = [
+                [_ref_slice(t, s_ax, i * chunk_len, (i + 1) * chunk_len) for i in range(n_lanes)]
+                for t in args
+            ]
+            return [
+                _ref_concat([per_src[src][dst] for src in range(n_lanes)], c_ax)
+                for dst in range(n_lanes)
+            ]
+        if op.name == "aether.call":
+            callee = str(op.attrs["callee"])
+            sub_ir = self.graph_ir.subgraphs[callee]
+            tensor_args = [
+                val for val, ty in zip(args, op.operand_types) if not isinstance(ty, ChainType)
+            ]
+            sub_outs = AetherInterpreter(sub_ir, weights=self.weights, debugger=self.debugger).execute(*tensor_args)
+            has_chain_out = any(isinstance(t, ChainType) for t in op.result_types)
+            return list(sub_outs) + (["<chain>"] if has_chain_out else [])
         if op.name == "aether.custom":
             sym = op.attrs["symbol"]
             if sym not in _CUSTOM_HANDLERS:

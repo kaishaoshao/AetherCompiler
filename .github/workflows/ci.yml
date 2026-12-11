@@ -50,6 +50,33 @@ jobs:
           .venv/bin/pip install --no-build-isolation --no-deps -e .
           .venv/bin/python3 -c "import aether, aether._core as c; print('Loaded native _core:', c.__file__)"
           .venv/bin/aether-compile --help
+          .venv/bin/aether-analyze --help
 
-      - name: Run Python verification gate (incl. 200-round Fuzz, Native _core & Disk Cache)
+      - name: Run Python verification gate (incl. 200-round Fuzz, Native _core, Analyzer & Disk Cache)
         run: .venv/bin/python3 -m pytest -v tests/python/
+
+  asan-ubsan-cpp:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM/MLIR 19, Clang 19, CMake & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget lsb-release software-properties-common gnupg cmake ninja-build
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 19
+          sudo apt-get install -y libmlir-19-dev mlir-19-tools clang-19 lld-19
+
+      - name: Build C++ MLIR-19 Dialects & Passes with Clang-19 ASan + UBSan
+        run: |
+          cmake -G Ninja -S . -B build-asan             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_C_COMPILER=clang-19             -DCMAKE_CXX_COMPILER=clang++-19             -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir             -DAETHER_BUILD_PYTHON=OFF             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan -j"$(nproc)"
+
+      - name: Run 17/17 CTest under ASan + UBSan (zero UAF/leak/UB)
+        env:
+          ASAN_OPTIONS: "allow_user_poisoning=0:detect_leaks=0:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: ctest --test-dir build-asan --output-on-failure

@@ -27,3 +27,14 @@
 5. **`tutorials/05_eager_compile_and_interpreter/`**：`RealizationContext`（Eager/Lazy/Compile）、`aether.nn` 与 `aether.interpreter` 精度调试
 6. **`tutorials/06_llm_end_to_end/`**：**LLM 端到端实战**（Mini-Llama & Qwen2.5-0.5B Prefill + Decode + KV Cache Buffer + SafeTensors）
 7. **`tutorials/07_importers_and_custom_ops/`**：`torch.export` / `ONNX` 导入统一降阶、`aether.custom` 扩展与虚拟芯片 Roofline 分析
+
+
+---
+
+## 3. `v0.1.0-frontend` 实际交付同步记录（2026-12-11）
+
+相比最初 Phase 0 规划，当前 `dev/frontend` 已**超额完成 Phase 0 ~ Phase 3 全部前端里程碑**并达到封版就绪状态：
+- **核心架构与单源契约**：完整实现 L0 `aether_sh` / L1 `aether`（含 `BytecodeDialectInterface` ABI v1.0、`aether.weight_plan`、`aether.call`、多卡集合通信 `all_reduce/all_gather/all_to_all`、量化 `quant.dequantize`）/ L2 `aether_r` / L3 硬件无关优化流水线（含水平 GEMM 融合与子图内联），Python `Graph` 默认直连 C++ MLIR-19 `OpBuilder` 构图（`via_direct_builder=True`），并附带严格隔离的中后端参考模板 `compiler/lib/Conversion/AetherToLinalg/`。
+- **实测模型矩阵（8 套真实开源权重）**：`Qwen3-0.6B`、`Qwen3-0.6B-FP8`、`Qwen2.5-0.5B-Instruct-AWQ`、`Granite-3.1-1B-A400M`（32 专家 MoE）、`Whisper-tiny`（Encoder+Decoder）、`ViT-tiny-224`、`Mamba-130M`（O(1) SSM）、`SmolVLM-256M`（图文 VLM），全部实测 Golden 对拍 `CosSim = 1.000000` 并导出原生 `.aetherbc`。
+- **生态与商业工程工具链**：`torch.export`（含复合 `SymInt` SymPy AST 映射）与 36 算子 `ONNX` 导入器；`aether-compile` + `aether-analyze` 双 CLI；带 ABI 失效与 LRU 配额的 `CompileCache`；基于 `ScopedDiagCapture` 的源码高亮 `AetherCompileError`；离线权重打包器 `apply_weight_plan`；GitHub Actions CI（常规 + Clang-19 ASan/UBSan 双任务）。
+- **四卷本教程体系**：已从最初规划的 7 章扩展为 **15 篇全栈 `[已验证]` 实战教程**（[tutorials/README.md](../../tutorials/README.md)，`Ch00`–`Ch14` + 附录 A 工程师速查手册）。

@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-import inspect
+import sys
 from typing import Any, Iterator, Sequence
 
 from aether.graph.ir import GraphModuleIR, OpRecord, TypeLike
@@ -52,11 +52,14 @@ class ChainValue(Value):
 
 
 def capture_user_loc() -> tuple[str, int]:
-    """回溯调用栈，捕获第一个不属于 aether/ 内部模块的用户 Python 文件与行号。"""
-    for frame in inspect.stack()[2:]:
-        norm = frame.filename.replace("\\", "/")
+    """零磁盘 I/O 回溯 CPython 帧链表，捕获第一个不属于 aether/ 内部模块的用户 Python 文件与行号。"""
+    frame = sys._getframe(2)
+    while frame is not None:
+        fname = frame.f_code.co_filename
+        norm = fname.replace("\\", "/")
         if "/python/aether/" not in norm and not norm.endswith("/aether/graph/ops.py"):
-            return frame.filename, frame.lineno
+            return fname, frame.f_lineno
+        frame = frame.f_back
     return "<unknown>", 0
 
 

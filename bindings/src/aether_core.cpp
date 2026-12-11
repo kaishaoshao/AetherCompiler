@@ -12,8 +12,10 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Verifier.h"
+#include "llvm/ADT/DenseMap.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -39,6 +41,114 @@ struct AetherPyContext {
     ctx.getOrLoadDialect<aether::r::AetherRDialect>();
   }
 };
+
+/// 捕获 MLIR Verifier / Pass 错误诊断（携带 FileLineColLoc），透传给 Python 源码高亮诊断器。
+struct ScopedDiagCapture {
+  std::string messages;
+  ScopedDiagnosticHandler handler;
+
+  explicit ScopedDiagCapture(MLIRContext *ctx)
+      : handler(ctx, [this](Diagnostic &diag) -> LogicalResult {
+          llvm::raw_string_ostream os(messages);
+          if (auto flc = llvm::dyn_cast<FileLineColLoc>(diag.getLocation())) {
+            os << flc.getFilename().str() << ":" << flc.getLine() << ":"
+               << flc.getColumn() << ": ";
+          }
+          os << "error: " << diag.str() << "\n";
+          for (const auto &note : diag.getNotes())
+            os << "note: " << note.str() << "\n";
+          os.flush();
+          return success();
+        }) {}
+
+  std::string formatError(const std::string &headline) const {
+    if (messages.empty()) return headline;
+    return headline + "\n" + messages;
+  }
+};
+
+static std::string dimAttrToString(Attribute attr) {
+  if (auto c = llvm::dyn_cast<aether::sh::ConstDimAttr>(attr))
+    return std::to_string(c.getValue());
+  if (auto s = llvm::dyn_cast<aether::sh::SymDimAttr>(attr))
+    return s.getName().str();
+  if (auto e = llvm::dyn_cast<aether::sh::ExprDimAttr>(attr))
+    return e.getKind().str() + "(" + dimAttrToString(e.getLhs()) + ", " +
+           dimAttrToString(e.getRhs()) + ")";
+  return "?";
+}
+
+static std::string elemTypeToString(Type t) {
+  if (t.isF32()) return "f32";
+  if (t.isF16()) return "f16";
+  if (t.isBF16()) return "bf16";
+  if (llvm::isa<Float8E4M3FNType>(t)) return "f8e4m3fn";
+  if (t.isInteger(64)) return "i64";
+  if (t.isInteger(32)) return "i32";
+  if (auto it = llvm::dyn_cast<IntegerType>(t)) {
+    if (it.getWidth() == 8 && it.isUnsigned()) return "u8";
+    if (it.getWidth() == 8) return "i8";
+    if (it.getWidth() == 1) return "bool";
+  }
+  return "f32";
+}
+
+static nb::dict valueTypeToDict(Type ty, int64_t valId) {
+  nb::dict d;
+  d["id"] = valId;
+  if (auto t = llvm::dyn_cast<aether::TensorType>(ty)) {
+    d["kind"] = "tensor";
+    nb::list dims;
+    for (Attribute dim : t.getShape().getDims())
+      dims.append(dimAttrToString(dim));
+    d["dims"] = dims;
+    d["dtype"] = elemTypeToString(t.getElementType());
+    d["device"] = nb::make_tuple(t.getDevice().getKind().str(), t.getDevice().getId());
+  } else if (auto b = llvm::dyn_cast<aether::BufferType>(ty)) {
+    d["kind"] = "buffer";
+    nb::list dims;
+    for (Attribute dim : b.getShape().getDims())
+      dims.append(dimAttrToString(dim));
+    d["dims"] = dims;
+    d["dtype"] = elemTypeToString(b.getElementType());
+    d["device"] = nb::make_tuple(b.getDevice().getKind().str(), b.getDevice().getId());
+  } else if (llvm::isa<aether::ChainType>(ty)) {
+    d["kind"] = "chain";
+  } else {
+    d["kind"] = "opaque";
+  }
+  return d;
+}
+
+static nb::object mlirAttrToPy(Attribute attr) {
+  if (auto b = llvm::dyn_cast<BoolAttr>(attr))
+    return nb::bool_(b.getValue());
+  if (auto i = llvm::dyn_cast<IntegerAttr>(attr))
+    return nb::int_(i.getValue().getSExtValue());
+  if (auto f = llvm::dyn_cast<FloatAttr>(attr))
+    return nb::float_(f.getValueAsDouble());
+  if (auto s = llvm::dyn_cast<StringAttr>(attr))
+    return nb::str(s.getValue().str().c_str());
+  if (auto sym = llvm::dyn_cast<FlatSymbolRefAttr>(attr))
+    return nb::str(sym.getValue().str().c_str());
+  if (auto dense = llvm::dyn_cast<DenseI64ArrayAttr>(attr)) {
+    nb::list lst;
+    for (int64_t v : dense.asArrayRef()) lst.append(v);
+    return lst;
+  }
+  if (auto arr = llvm::dyn_cast<ArrayAttr>(attr)) {
+    nb::list lst;
+    for (Attribute e : arr) lst.append(mlirAttrToPy(e));
+    return lst;
+  }
+  if (auto dict = llvm::dyn_cast<DictionaryAttr>(attr)) {
+    nb::dict d;
+    for (NamedAttribute na : dict)
+      d[na.getName().str().c_str()] = mlirAttrToPy(na.getValue());
+    return d;
+  }
+  return nb::none();
+}
 
 /// 将字符串 dtype 映射为标准 MLIR Element Type（含 FP8 E4M3FN 与量化整型）。
 static Type parseElementType(MLIRContext *ctx, const std::string &dtype) {
@@ -721,12 +831,13 @@ struct PyGraphBuilder {
   }
 
   void inlineCalls() {
+    ScopedDiagCapture diag(&pyCtx->ctx);
     PassManager pm(&pyCtx->ctx);
     pm.addPass(aether::createInlineCalls());
     if (failed(pm.run(*module)))
-      throw std::runtime_error("Aether inline-calls pass failed");
+      throw std::runtime_error(diag.formatError("Aether inline-calls pass failed"));
     if (failed(verify(*module)))
-      throw std::runtime_error("Aether IR verification failed after inline-calls");
+      throw std::runtime_error(diag.formatError("Aether IR verification failed after inline-calls"));
   }
 
   /// 直接在 C++ 侧克隆 ModuleOp 后执行完整编译、可选内联/融合/特化并产出 `.aetherbc`，
@@ -734,6 +845,7 @@ struct PyGraphBuilder {
   nb::tuple exportArtifact(bool runPipeline, bool optPipeline,
                            const std::string &specializeSpec,
                            bool doInlineCalls, bool verifyRoundtrip) const {
+    ScopedDiagCapture diag(&pyCtx->ctx);
     OwningOpRef<ModuleOp> cloned = module.get().clone();
     PassManager pm(&pyCtx->ctx);
     if (doInlineCalls)
@@ -749,9 +861,9 @@ struct PyGraphBuilder {
       pm.addPass(aether::createSpecializeShapes(opts));
     }
     if (failed(pm.run(*cloned)))
-      throw std::runtime_error("Aether direct C++ export pipeline failed");
+      throw std::runtime_error(diag.formatError("Aether direct C++ export pipeline failed"));
     if (failed(verify(*cloned)))
-      throw std::runtime_error("Aether direct C++ IR verification failed");
+      throw std::runtime_error(diag.formatError("Aether direct C++ IR verification failed"));
 
     std::string irText;
     llvm::raw_string_ostream irOs(irText);
@@ -786,32 +898,35 @@ struct PyGraphBuilder {
   }
 
   void runOptPipeline() {
+    ScopedDiagCapture diag(&pyCtx->ctx);
     PassManager pm(&pyCtx->ctx);
     aether::buildOptPipeline(pm);
     if (failed(pm.run(*module)))
-      throw std::runtime_error("Aether opt pipeline failed");
+      throw std::runtime_error(diag.formatError("Aether opt pipeline failed"));
     if (failed(verify(*module)))
-      throw std::runtime_error("Aether IR verification failed after opt pipeline");
+      throw std::runtime_error(diag.formatError("Aether IR verification failed after opt pipeline"));
   }
 
   void runFrontendPipeline() {
+    ScopedDiagCapture diag(&pyCtx->ctx);
     PassManager pm(&pyCtx->ctx);
     aether::buildFrontendPipeline(pm);
     if (failed(pm.run(*module)))
-      throw std::runtime_error("Aether frontend pipeline failed");
+      throw std::runtime_error(diag.formatError("Aether frontend pipeline failed"));
     if (failed(verify(*module)))
-      throw std::runtime_error("Aether IR verification failed after pipeline");
+      throw std::runtime_error(diag.formatError("Aether IR verification failed after pipeline"));
   }
 
   void specializeShapes(const std::string &bindingsSpec) {
+    ScopedDiagCapture diag(&pyCtx->ctx);
     PassManager pm(&pyCtx->ctx);
     aether::SpecializeShapesOptions opts;
     opts.bindings = bindingsSpec;
     pm.addPass(aether::createSpecializeShapes(opts));
     if (failed(pm.run(*module)))
-      throw std::runtime_error("Aether shape specialization failed");
+      throw std::runtime_error(diag.formatError("Aether shape specialization failed"));
     if (failed(verify(*module)))
-      throw std::runtime_error("Aether IR verification failed after specialization");
+      throw std::runtime_error(diag.formatError("Aether IR verification failed after specialization"));
   }
 
   std::string dumpIR() const {
@@ -905,6 +1020,94 @@ static nb::dict getDialectAbiVersion() {
   return d;
 }
 
+/// 直接反序列化 `.aetherbc` 并返回完整结构化图描述符，供芯片选型分析器 (`aether-analyze`) 零源码静态分析！
+static nb::dict inspectBytecode(AetherPyContext *pyCtx, const nb::bytes &data) {
+  ScopedDiagCapture diag(&pyCtx->ctx);
+  llvm::StringRef ref(data.c_str(), data.size());
+  auto mod = aether::contract::readAetherBytecode(&pyCtx->ctx, ref);
+  if (!mod || failed(verify(*mod)))
+    throw std::runtime_error(diag.formatError("Invalid or corrupt .aetherbc bytecode"));
+
+  auto digest = aether::contract::computeContentDigest(*mod);
+  if (failed(digest))
+    throw std::runtime_error("Failed to compute content digest");
+
+  nb::dict report;
+  report["dialect_abi"] = getDialectAbiVersion();
+  report["content_digest"] = *digest;
+  report["bytecode_bytes"] = static_cast<int64_t>(data.size());
+  report["weight_plan"] = PyGraphBuilder::weightPlanFromModule(*mod);
+
+  nb::list graphsList;
+  mod->walk([&](aether::GraphOp graphOp) {
+    nb::dict gDict;
+    gDict["name"] = graphOp.getSymName().str();
+    nb::list syms;
+    for (Attribute a : graphOp.getSymParams()) {
+      if (auto s = llvm::dyn_cast<StringAttr>(a))
+        syms.append(s.getValue().str());
+    }
+    gDict["sym_params"] = syms;
+
+    llvm::DenseMap<Value, int64_t> idMap;
+    int64_t nextId = 0;
+    nb::list inputsList;
+    nb::list opsList;
+    nb::list outputsList;
+
+    if (!graphOp.getBody().empty()) {
+      Block &entry = graphOp.getBody().front();
+      for (BlockArgument arg : entry.getArguments()) {
+        int64_t id = nextId++;
+        idMap[arg] = id;
+        inputsList.append(valueTypeToDict(arg.getType(), id));
+      }
+      for (Operation &op : entry) {
+        if (auto outOp = dyn_cast<aether::OutputOp>(op)) {
+          for (Value v : outOp.getOperands()) {
+            auto it = idMap.find(v);
+            outputsList.append(it != idMap.end() ? it->second : -1);
+          }
+          continue;
+        }
+        nb::dict opDict;
+        opDict["name"] = op.getName().getStringRef().str();
+        nb::list operandIds;
+        for (Value v : op.getOperands()) {
+          auto it = idMap.find(v);
+          operandIds.append(it != idMap.end() ? it->second : -1);
+        }
+        opDict["operands"] = operandIds;
+
+        nb::list resList;
+        for (OpResult r : op.getResults()) {
+          int64_t id = nextId++;
+          idMap[r] = id;
+          resList.append(valueTypeToDict(r.getType(), id));
+        }
+        opDict["results"] = resList;
+
+        nb::dict attrsDict;
+        for (NamedAttribute na : op.getAttrs()) {
+          nb::object pyVal = mlirAttrToPy(na.getValue());
+          if (!pyVal.is_none())
+            attrsDict[na.getName().str().c_str()] = pyVal;
+        }
+        opDict["attrs"] = attrsDict;
+        opsList.append(opDict);
+      }
+    }
+
+    gDict["inputs"] = inputsList;
+    gDict["ops"] = opsList;
+    gDict["outputs"] = outputsList;
+    graphsList.append(gDict);
+  });
+
+  report["graphs"] = graphsList;
+  return report;
+}
+
 } // namespace
 
 NB_MODULE(_core, m) {
@@ -977,5 +1180,6 @@ NB_MODULE(_core, m) {
 
   m.def("verify_bytecode", &verifyBytecode);
   m.def("extract_weight_plan_from_bytecode", &extractWeightPlanFromBytecode);
+  m.def("inspect_bytecode", &inspectBytecode);
   m.def("get_dialect_abi_version", &getDialectAbiVersion);
 }
