@@ -6,7 +6,7 @@
 
 ---
 
-## 全栈实测验证矩阵（`CTest 25/25 (含 Clang-19 ASan+UBSan)` · `13 套真实模型（8 本地 + 5 远端 2026 旗舰）`）
+## 全栈实测验证矩阵（`CTest 26/26 (含 Clang-19 ASan+UBSan)` · `13 套真实模型` · `.aetherbc → LLVM .so 真机闭环`）
 
 | 架构 / 能力 | 真实开源权重 / 验证目标 | 原生 `.aetherbc` | 实测 Golden 对拍 & 输出 |
 | :--- | :--- | :---: | :--- |
@@ -31,7 +31,7 @@
 ## 快速构建、一键安装与验证
 
 ```bash
-# 1. 编译 C++ MLIR-19 全栈（含独立隔离的 Conversion/AetherToLinalg）并运行 25/25 CTest
+# 1. 编译 C++ MLIR-19 全栈（含独立隔离的 Conversion/AetherToLinalg）并运行 26/26 CTest
 bash scripts/setup_mlir19.sh
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
@@ -72,7 +72,8 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pyd
 
 - **架构与模块设计规范**：[docs/frontend/](docs/frontend/)
 - **版本发布说明（`v0.1.0-frontend`）**：[docs/frontend/RELEASE_NOTES_v0.1.0-frontend.md](docs/frontend/RELEASE_NOTES_v0.1.0-frontend.md)
-- **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch16` 全栈 `[已验证]`）
+- **独立中后端交接样板（`.aetherbc` → LLVM `.so`）**：[midend-demo/README.md](midend-demo/README.md)
+- **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch17` 全栈 `[已验证]`）
 - **工程师 30 分钟扩展速查手册**：[tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md](tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md)
 - **CI 持续集成工作流**：[.github/workflows/ci.yml](.github/workflows/ci.yml)
 

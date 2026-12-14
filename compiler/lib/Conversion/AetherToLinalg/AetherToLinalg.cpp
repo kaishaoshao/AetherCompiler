@@ -1,9 +1,20 @@
 //===----------------------------------------------------------------------===//
-// Reference Midend Lowering Template: Layer 1 `aether` -> MLIR `func + linalg`
+// Reference Midend Lowering Template: Layer 1 `aether` -> MLIR `func + linalg + scf`
 //
 // 文件隔离原则（Strict Layer Isolation）：
-//   - 本目录只消费 Layer 1 `aether` 稳定契约，严禁被 L0-L3 前端库反向依赖；
+//   - 本目录只消费 Layer 1 `aether` 稳定契约（含 `.aetherbc`），严禁被 L0-L3 前端库反向依赖；
 //   - 未来 NPU 中后端团队可直接复制本目录为 `Conversion/AetherToMyNPU/` 快速对接。
+//
+// 支持的工业级中后端 Lowering 能力：
+//   1. External Weight Hoisting：`aether.constant.external` 自动提升为 `func.func` 末尾参数，
+//      并在函数属性记录 `aether.weight_args` / `aether.num_user_inputs` 供 Runtime 零拷贝绑定；
+//   2. 3D 融合专家 `aether.grouped_matmul` -> `scf.for + scf.if + extract_slice + linalg.matmul + insert_slice`
+//      （100% 原地可 bufferize，零循环内堆分配，原生跳过空专家）；
+//   3. `aether.quant.dequantize` (`fp8_block` / `fp8_ue8m0`) -> `linalg.generic`
+//      （UE8M0 采用零 libm 依赖的 IEEE-754 单指令 `bitcast<f32>(zext(e) << 23)` 精确解码 2^(e-127)）；
+//   4. `aether.rms_norm`, `aether.matmul` (2D & 3D batch), `aether.broadcast_to`, `aether.slice`,
+//      `aether.transpose`, `aether.cast`, `aether.silu`, `aether.relu`, `aether.scale`,
+//      `aether.add/sub/mul/div`, `aether.assume`（编译期已验证，中后端零开销擦除）。
 //===----------------------------------------------------------------------===//
 
 #include "aether/Conversion/Passes.h"
@@ -14,10 +25,12 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "llvm/ADT/MapVector.h"
 
 namespace aether {
 namespace conversion {
@@ -32,6 +45,18 @@ using namespace aether;
 
 namespace {
 
+/// 将 Aether 标量元素类型映射为标准 MLIR / LLVM 兼容的无符号标量类型。
+static Type convertElementType(Type elemTy) {
+  MLIRContext *ctx = elemTy.getContext();
+  if (llvm::isa<aether::Float8E8M0FNUType, aether::Float4E2M1FNType>(elemTy))
+    return IntegerType::get(ctx, 8);
+  if (auto intTy = llvm::dyn_cast<IntegerType>(elemTy)) {
+    if (!intTy.isSignless())
+      return IntegerType::get(ctx, intTy.getWidth());
+  }
+  return elemTy;
+}
+
 /// 将 `!aether.tensor<#aether_sh.shape<...>, T, dev>` 转换为标准 `tensor<...xT>`。
 /// 静态常量维保留为具体整数，符号维 / 代数维映射为标准 MLIR 动态维 `?`。
 static RankedTensorType convertAetherTensorType(aether::TensorType ty) {
@@ -42,7 +67,7 @@ static RankedTensorType convertAetherTensorType(aether::TensorType ty) {
     else
       shape.push_back(ShapedType::kDynamic);
   }
-  return RankedTensorType::get(shape, ty.getElementType());
+  return RankedTensorType::get(shape, convertElementType(ty.getElementType()));
 }
 
 static Value createEmptyLike(OpBuilder &b, Location loc, RankedTensorType outTy,
@@ -55,6 +80,77 @@ static Value createEmptyLike(OpBuilder &b, Location loc, RankedTensorType outTy,
     }
   }
   return b.create<tensor::EmptyOp>(loc, outTy, dynDims);
+}
+
+/// 预处理：
+///   1. 剥离纯图中的 `!aether.chain` 副作用序令牌（上游 `mlir-opt` 不认识 `!aether.chain`）；
+///   2. 将 `aether.graph` 内的全部 `aether.constant.external` 提升为函数末尾输入参数，
+///      并通过 `aether.weight_args` + `aether.num_user_inputs` 暴露给下游中后端 Runtime！
+static void hoistExternalWeightsToGraphArgs(ModuleOp module) {
+  MLIRContext *ctx = module.getContext();
+  Builder b(ctx);
+  module.walk([&](aether::GraphOp graphOp) {
+    if (graphOp.getBody().empty())
+      return;
+    Block &entry = graphOp.getBody().front();
+
+    // Step A: 剥离 aether.output 与 Graph 签名中的 !aether.chain
+    if (auto outOp = llvm::dyn_cast<aether::OutputOp>(entry.getTerminator())) {
+      SmallVector<Value> nonChainOuts;
+      SmallVector<Type> nonChainOutTypes;
+      for (Value v : outOp.getOperands()) {
+        if (!llvm::isa<aether::ChainType>(v.getType())) {
+          nonChainOuts.push_back(v);
+          nonChainOutTypes.push_back(v.getType());
+        }
+      }
+      if (nonChainOuts.size() != outOp.getNumOperands()) {
+        OpBuilder ob(outOp);
+        ob.create<aether::OutputOp>(outOp.getLoc(), nonChainOuts);
+        outOp.erase();
+      }
+      SmallVector<Type> nonChainInTypes;
+      for (int i = static_cast<int>(entry.getNumArguments()) - 1; i >= 0; --i) {
+        BlockArgument arg = entry.getArgument(i);
+        if (llvm::isa<aether::ChainType>(arg.getType()) && arg.use_empty()) {
+          entry.eraseArgument(i);
+        }
+      }
+      for (BlockArgument arg : entry.getArguments())
+        nonChainInTypes.push_back(arg.getType());
+      graphOp.setFunctionTypeAttr(
+          TypeAttr::get(b.getFunctionType(nonChainInTypes, nonChainOutTypes)));
+    }
+
+    // Step B: 收集并提升全部 aether.constant.external 为函数末尾输入参数
+    llvm::MapVector<StringRef, SmallVector<aether::ConstantExternalOp>> grouped;
+    for (Operation &op : entry) {
+      if (auto ext = llvm::dyn_cast<aether::ConstantExternalOp>(op))
+        grouped[ext.getWeightName()].push_back(ext);
+    }
+    if (grouped.empty())
+      return;
+
+    auto origFnTy = graphOp.getFunctionType();
+    int64_t numUserInputs = static_cast<int64_t>(origFnTy.getNumInputs());
+    SmallVector<Type> newInputs(origFnTy.getInputs().begin(), origFnTy.getInputs().end());
+    SmallVector<Attribute> weightNames;
+
+    for (auto &[wname, ops] : grouped) {
+      Type wTy = ops.front().getResult().getType();
+      BlockArgument arg = entry.addArgument(wTy, ops.front().getLoc());
+      newInputs.push_back(wTy);
+      weightNames.push_back(b.getStringAttr(wname));
+      for (auto ext : ops) {
+        ext.getResult().replaceAllUsesWith(arg);
+        ext.erase();
+      }
+    }
+
+    graphOp.setFunctionTypeAttr(TypeAttr::get(b.getFunctionType(newInputs, origFnTy.getResults())));
+    graphOp->setAttr("aether.weight_args", b.getArrayAttr(weightNames));
+    graphOp->setAttr("aether.num_user_inputs", b.getI64IntegerAttr(numUserInputs));
+  });
 }
 
 struct LowerGraphOp : public OpConversionPattern<aether::GraphOp> {
@@ -72,6 +168,10 @@ struct LowerGraphOp : public OpConversionPattern<aether::GraphOp> {
     auto newFnTy = rewriter.getFunctionType(newInputs, newOutputs);
     auto funcOp = rewriter.create<func::FuncOp>(op.getLoc(), op.getSymName(), newFnTy);
     funcOp->setAttr("aether.sym_params", op.getSymParamsAttr());
+    if (auto wa = op->getAttr("aether.weight_args"))
+      funcOp->setAttr("aether.weight_args", wa);
+    if (auto nui = op->getAttr("aether.num_user_inputs"))
+      funcOp->setAttr("aether.num_user_inputs", nui);
 
     rewriter.inlineRegionBefore(op.getBody(), funcOp.getBody(), funcOp.end());
     TypeConverter::SignatureConversion sigConv(origFnTy.getNumInputs());
@@ -95,6 +195,16 @@ struct LowerOutputOp : public OpConversionPattern<aether::OutputOp> {
   }
 };
 
+struct LowerAssumeOp : public OpConversionPattern<aether::AssumeOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::AssumeOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 template <typename AetherOp, typename ArithOp>
 struct LowerBinaryElemOp : public OpConversionPattern<AetherOp> {
   using OpConversionPattern<AetherOp>::OpConversionPattern;
@@ -110,8 +220,8 @@ struct LowerBinaryElemOp : public OpConversionPattern<AetherOp> {
     SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
 
     auto generic = rewriter.create<linalg::GenericOp>(
-        op.getLoc(), outTy, ValueRange{adaptor.getLhs(), adaptor.getRhs()}, ValueRange{init},
-        maps, iters,
+        op.getLoc(), outTy, ValueRange{adaptor.getLhs(), adaptor.getRhs()},
+        ValueRange{init}, maps, iters,
         [&](OpBuilder &nb, Location loc, ValueRange args) {
           Value res = nb.create<ArithOp>(loc, args[0], args[1]);
           nb.create<linalg::YieldOp>(loc, res);
@@ -199,29 +309,414 @@ struct LowerSiluOp : public OpConversionPattern<aether::SiluOp> {
   }
 };
 
-struct LowerMatmul2DOp : public OpConversionPattern<aether::MatmulOp> {
+struct LowerCastOp : public OpConversionPattern<aether::CastOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::CastOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto inTy = cast<RankedTensorType>(adaptor.getInput().getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    if (inTy == outTy) {
+      rewriter.replaceOp(op, adaptor.getInput());
+      return success();
+    }
+    int64_t rank = outTy.getRank();
+    Value init = createEmptyLike(rewriter, op.getLoc(), outTy, adaptor.getInput());
+    auto idMap = rewriter.getMultiDimIdentityMap(rank);
+    SmallVector<AffineMap> maps(2, idMap);
+    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+
+    Type srcElem = inTy.getElementType();
+    Type dstElem = outTy.getElementType();
+    auto generic = rewriter.create<linalg::GenericOp>(
+        op.getLoc(), outTy, ValueRange{adaptor.getInput()}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location loc, ValueRange args) {
+          Value v = args[0];
+          Value res = v;
+          if (isa<FloatType>(srcElem) && isa<FloatType>(dstElem)) {
+            if (srcElem.getIntOrFloatBitWidth() < dstElem.getIntOrFloatBitWidth())
+              res = nb.create<arith::ExtFOp>(loc, dstElem, v);
+            else if (srcElem.getIntOrFloatBitWidth() > dstElem.getIntOrFloatBitWidth())
+              res = nb.create<arith::TruncFOp>(loc, dstElem, v);
+          } else if (isa<IntegerType>(srcElem) && isa<FloatType>(dstElem)) {
+            res = nb.create<arith::SIToFPOp>(loc, dstElem, v);
+          } else if (isa<FloatType>(srcElem) && isa<IntegerType>(dstElem)) {
+            res = nb.create<arith::FPToSIOp>(loc, dstElem, v);
+          }
+          nb.create<linalg::YieldOp>(loc, res);
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
+struct LowerBroadcastToOp : public OpConversionPattern<aether::BroadcastToOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::BroadcastToOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto inTy = cast<RankedTensorType>(adaptor.getInput().getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    if (inTy == outTy) {
+      rewriter.replaceOp(op, adaptor.getInput());
+      return success();
+    }
+    int64_t inRank = inTy.getRank();
+    int64_t outRank = outTy.getRank();
+    if (inRank > outRank)
+      return rewriter.notifyMatchFailure(op, "broadcast_to input rank exceeds output rank");
+
+    // 仅支持静态输出维或从输入同维继承的动态维
+    SmallVector<Value> dynDims;
+    int64_t offset = outRank - inRank;
+    for (int64_t i = 0; i < outRank; ++i) {
+      if (outTy.isDynamicDim(i)) {
+        int64_t inIdx = i - offset;
+        if (inIdx < 0 || inTy.getDimSize(inIdx) == 1)
+          return rewriter.notifyMatchFailure(op, "cannot infer dynamic broadcast dim without runtime value");
+        dynDims.push_back(rewriter.create<tensor::DimOp>(op.getLoc(), adaptor.getInput(), inIdx));
+      }
+    }
+    Value init = rewriter.create<tensor::EmptyOp>(op.getLoc(), outTy, dynDims);
+
+    SmallVector<AffineExpr> inExprs;
+    for (int64_t i = 0; i < inRank; ++i) {
+      if (inTy.getDimSize(i) == 1 && outTy.getDimSize(i + offset) != 1)
+        inExprs.push_back(rewriter.getAffineConstantExpr(0));
+      else
+        inExprs.push_back(rewriter.getAffineDimExpr(i + offset));
+    }
+    auto inMap = AffineMap::get(outRank, 0, inExprs, rewriter.getContext());
+    auto outMap = rewriter.getMultiDimIdentityMap(outRank);
+    SmallVector<AffineMap> maps = {inMap, outMap};
+    SmallVector<utils::IteratorType> iters(outRank, utils::IteratorType::parallel);
+
+    auto generic = rewriter.create<linalg::GenericOp>(
+        op.getLoc(), outTy, ValueRange{adaptor.getInput()}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location loc, ValueRange args) {
+          nb.create<linalg::YieldOp>(loc, args[0]);
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
+struct LowerSliceOp : public OpConversionPattern<aether::SliceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::SliceOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto inTy = cast<RankedTensorType>(adaptor.getInput().getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    int64_t rank = inTy.getRank();
+    int64_t axis = op.getAxis();
+    int64_t start = op.getStart();
+    int64_t end = op.getEnd();
+
+    SmallVector<OpFoldResult> offsets, sizes, strides;
+    for (int64_t i = 0; i < rank; ++i) {
+      strides.push_back(rewriter.getIndexAttr(1));
+      if (i == axis) {
+        offsets.push_back(rewriter.getIndexAttr(start));
+        sizes.push_back(rewriter.getIndexAttr(end - start));
+      } else {
+        offsets.push_back(rewriter.getIndexAttr(0));
+        if (inTy.isDynamicDim(i))
+          sizes.push_back(rewriter.create<tensor::DimOp>(op.getLoc(), adaptor.getInput(), i).getResult());
+        else
+          sizes.push_back(rewriter.getIndexAttr(inTy.getDimSize(i)));
+      }
+    }
+    auto slice = rewriter.create<tensor::ExtractSliceOp>(
+        op.getLoc(), outTy, adaptor.getInput(), offsets, sizes, strides);
+    rewriter.replaceOp(op, slice.getResult());
+    return success();
+  }
+};
+
+struct LowerRMSNormOp : public OpConversionPattern<aether::RMSNormOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::RMSNormOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto inTy = cast<RankedTensorType>(adaptor.getInput().getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    int64_t rank = inTy.getRank();
+    if (rank < 2)
+      return rewriter.notifyMatchFailure(op, "rms_norm reference lowering expects rank >= 2");
+
+    Type elemTy = outTy.getElementType();
+    Type f32Ty = rewriter.getF32Type();
+    SmallVector<int64_t> redShape(inTy.getShape().drop_back());
+    auto redTy = RankedTensorType::get(redShape, f32Ty);
+
+    SmallVector<Value> redDynDims;
+    for (int64_t i = 0; i < rank - 1; ++i) {
+      if (inTy.isDynamicDim(i))
+        redDynDims.push_back(rewriter.create<tensor::DimOp>(loc, adaptor.getInput(), i));
+    }
+    Value redEmpty = rewriter.create<tensor::EmptyOp>(loc, redTy, redDynDims);
+    Value zeroF32 = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0f));
+    Value redInit = rewriter.create<linalg::FillOp>(loc, zeroF32, redEmpty).getResult(0);
+
+    SmallVector<AffineExpr> redExprs;
+    for (int64_t i = 0; i < rank - 1; ++i)
+      redExprs.push_back(rewriter.getAffineDimExpr(i));
+    auto inMap = rewriter.getMultiDimIdentityMap(rank);
+    auto redMap = AffineMap::get(rank, 0, redExprs, rewriter.getContext());
+    SmallVector<utils::IteratorType> redIters(rank - 1, utils::IteratorType::parallel);
+    redIters.push_back(utils::IteratorType::reduction);
+
+    auto sumSq = rewriter.create<linalg::GenericOp>(
+        loc, redTy, ValueRange{adaptor.getInput()}, ValueRange{redInit},
+        ArrayRef<AffineMap>{inMap, redMap}, redIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          if (x.getType() != f32Ty)
+            x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          Value sq = nb.create<arith::MulFOp>(nloc, x, x);
+          Value acc = nb.create<arith::AddFOp>(nloc, args[1], sq);
+          nb.create<linalg::YieldOp>(nloc, acc);
+        });
+
+    Value dIdx = rewriter.create<tensor::DimOp>(loc, adaptor.getInput(), rank - 1);
+    Value dI64 = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(), dIdx);
+    Value dF32 = rewriter.create<arith::SIToFPOp>(loc, f32Ty, dI64);
+    Value epsF32 = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getF32FloatAttr(op.getEps().convertToFloat()));
+
+    Value outEmpty = createEmptyLike(rewriter, loc, outTy, adaptor.getInput());
+    auto wMap = AffineMap::get(rank, 0, {rewriter.getAffineDimExpr(rank - 1)}, rewriter.getContext());
+    SmallVector<utils::IteratorType> parIters(rank, utils::IteratorType::parallel);
+
+    auto normed = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ValueRange{adaptor.getInput(), sumSq.getResult(0), adaptor.getWeight()},
+        ValueRange{outEmpty}, ArrayRef<AffineMap>{inMap, redMap, wMap, inMap}, parIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          Value w = args[2];
+          if (x.getType() != f32Ty)
+            x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          if (w.getType() != f32Ty)
+            w = nb.create<arith::ExtFOp>(nloc, f32Ty, w);
+          Value meanSq = nb.create<arith::DivFOp>(nloc, args[1], dF32);
+          Value denom = nb.create<arith::AddFOp>(nloc, meanSq, epsF32);
+          Value invRms = nb.create<math::RsqrtOp>(nloc, denom);
+          Value scaled = nb.create<arith::MulFOp>(nloc, nb.create<arith::MulFOp>(nloc, x, invRms), w);
+          if (elemTy != f32Ty)
+            scaled = nb.create<arith::TruncFOp>(nloc, elemTy, scaled);
+          nb.create<linalg::YieldOp>(nloc, scaled);
+        });
+    rewriter.replaceOp(op, normed.getResults());
+    return success();
+  }
+};
+
+struct LowerMatmulOp : public OpConversionPattern<aether::MatmulOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult matchAndRewrite(aether::MatmulOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
     auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
-    if (outTy.getRank() != 2)
-      return rewriter.notifyMatchFailure(op, "reference lowering handles 2D matmul");
+    int64_t rank = outTy.getRank();
+    if (rank != 2 && rank != 3)
+      return rewriter.notifyMatchFailure(op, "reference lowering handles 2D and 3D batched matmul");
 
     SmallVector<Value> dynDims;
-    if (outTy.isDynamicDim(0))
-      dynDims.push_back(rewriter.create<tensor::DimOp>(op.getLoc(), adaptor.getLhs(), 0));
-    if (outTy.isDynamicDim(1))
-      dynDims.push_back(rewriter.create<tensor::DimOp>(op.getLoc(), adaptor.getRhs(), 1));
+    if (rank == 2) {
+      if (outTy.isDynamicDim(0))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, adaptor.getLhs(), 0));
+      if (outTy.isDynamicDim(1))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, adaptor.getRhs(), 1));
+    } else {
+      if (outTy.isDynamicDim(0))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, adaptor.getLhs(), 0));
+      if (outTy.isDynamicDim(1))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, adaptor.getLhs(), 1));
+      if (outTy.isDynamicDim(2))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, adaptor.getRhs(), 2));
+    }
 
-    Value empty = rewriter.create<tensor::EmptyOp>(op.getLoc(), outTy, dynDims);
+    Value empty = rewriter.create<tensor::EmptyOp>(loc, outTy, dynDims);
     Value zero = rewriter.create<arith::ConstantOp>(
-        op.getLoc(), rewriter.getFloatAttr(outTy.getElementType(), 0.0));
-    Value filled = rewriter.create<linalg::FillOp>(op.getLoc(), zero, empty).getResult(0);
-    auto mm = rewriter.create<linalg::MatmulOp>(
-        op.getLoc(), TypeRange{outTy}, ValueRange{adaptor.getLhs(), adaptor.getRhs()},
-        ValueRange{filled});
-    rewriter.replaceOp(op, mm.getResults());
+        loc, rewriter.getFloatAttr(outTy.getElementType(), 0.0));
+    Value filled = rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
+    if (rank == 2) {
+      auto mm = rewriter.create<linalg::MatmulOp>(
+          loc, TypeRange{outTy}, ValueRange{adaptor.getLhs(), adaptor.getRhs()},
+          ValueRange{filled});
+      rewriter.replaceOp(op, mm.getResults());
+    } else {
+      auto bmm = rewriter.create<linalg::BatchMatmulOp>(
+          loc, TypeRange{outTy}, ValueRange{adaptor.getLhs(), adaptor.getRhs()},
+          ValueRange{filled});
+      rewriter.replaceOp(op, bmm.getResults());
+    }
+    return success();
+  }
+};
+
+struct LowerGroupedMatmulOp : public OpConversionPattern<aether::GroupedMatmulOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::GroupedMatmulOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto lhs = adaptor.getLhs();
+    auto rhs = adaptor.getRhs();
+    auto offsets = adaptor.getExpertOffsets();
+
+    auto lhsTy = cast<RankedTensorType>(lhs.getType());
+    auto rhsTy = cast<RankedTensorType>(rhs.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+
+    SmallVector<Value> outDynDims;
+    if (outTy.isDynamicDim(0))
+      outDynDims.push_back(rewriter.create<tensor::DimOp>(loc, lhs, 0));
+    if (outTy.isDynamicDim(1))
+      outDynDims.push_back(rewriter.create<tensor::DimOp>(loc, rhs, 2));
+
+    Value empty = rewriter.create<tensor::EmptyOp>(loc, outTy, outDynDims);
+    Value zero = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getFloatAttr(outTy.getElementType(), 0.0));
+    Value filled = rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
+
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value numExperts = rewriter.create<tensor::DimOp>(loc, rhs, 0);
+    Value kDimVal = rewriter.create<tensor::DimOp>(loc, lhs, 1);
+    Value nDimVal = rewriter.create<tensor::DimOp>(loc, rhs, 2);
+
+    int64_t kStatic = lhsTy.getDimSize(1);
+    int64_t nStatic = rhsTy.getDimSize(2);
+    auto xSliceTy = RankedTensorType::get({ShapedType::kDynamic, kStatic}, lhsTy.getElementType());
+    auto wSliceTy = RankedTensorType::get({kStatic, nStatic}, rhsTy.getElementType());
+    auto ySliceTy = RankedTensorType::get({ShapedType::kDynamic, nStatic}, outTy.getElementType());
+
+    auto loop = rewriter.create<scf::ForOp>(
+        loc, c0, numExperts, c1, ValueRange{filled},
+        [&](OpBuilder &lb, Location lloc, Value e, ValueRange iterArgs) {
+          Value acc = iterArgs[0];
+          Value ePlus1 = lb.create<arith::AddIOp>(lloc, e, c1);
+          Value sInt = lb.create<tensor::ExtractOp>(lloc, offsets, ValueRange{e});
+          Value tInt = lb.create<tensor::ExtractOp>(lloc, offsets, ValueRange{ePlus1});
+          Value sIdx = lb.create<arith::IndexCastOp>(lloc, lb.getIndexType(), sInt);
+          Value tIdx = lb.create<arith::IndexCastOp>(lloc, lb.getIndexType(), tInt);
+          Value len = lb.create<arith::SubIOp>(lloc, tIdx, sIdx);
+          Value hasToks = lb.create<arith::CmpIOp>(lloc, arith::CmpIPredicate::sgt, len, c0);
+
+          auto ifOp = lb.create<scf::IfOp>(
+              lloc, hasToks,
+              [&](OpBuilder &tb, Location tloc) {
+                OpFoldResult kSize = ShapedType::isDynamic(kStatic)
+                                         ? OpFoldResult(kDimVal)
+                                         : OpFoldResult(tb.getIndexAttr(kStatic));
+                OpFoldResult nSize = ShapedType::isDynamic(nStatic)
+                                         ? OpFoldResult(nDimVal)
+                                         : OpFoldResult(tb.getIndexAttr(nStatic));
+
+                Value xSlice = tb.create<tensor::ExtractSliceOp>(
+                    tloc, xSliceTy, lhs,
+                    ArrayRef<OpFoldResult>{sIdx, tb.getIndexAttr(0)},
+                    ArrayRef<OpFoldResult>{len, kSize},
+                    ArrayRef<OpFoldResult>{tb.getIndexAttr(1), tb.getIndexAttr(1)});
+                Value wSlice = tb.create<tensor::ExtractSliceOp>(
+                    tloc, wSliceTy, rhs,
+                    ArrayRef<OpFoldResult>{e, tb.getIndexAttr(0), tb.getIndexAttr(0)},
+                    ArrayRef<OpFoldResult>{tb.getIndexAttr(1), kSize, nSize},
+                    ArrayRef<OpFoldResult>{tb.getIndexAttr(1), tb.getIndexAttr(1), tb.getIndexAttr(1)});
+                // 原地提取目标切片作为 linalg.matmul 的 outs，配合 one-shot-bufferize 达成零循环内堆分配！
+                Value dstSlice = tb.create<tensor::ExtractSliceOp>(
+                    tloc, ySliceTy, acc,
+                    ArrayRef<OpFoldResult>{sIdx, tb.getIndexAttr(0)},
+                    ArrayRef<OpFoldResult>{len, nSize},
+                    ArrayRef<OpFoldResult>{tb.getIndexAttr(1), tb.getIndexAttr(1)});
+                Value yMm = tb.create<linalg::MatmulOp>(
+                    tloc, TypeRange{ySliceTy}, ValueRange{xSlice, wSlice}, ValueRange{dstSlice}).getResult(0);
+                Value updated = tb.create<tensor::InsertSliceOp>(
+                    tloc, yMm, acc,
+                    ArrayRef<OpFoldResult>{sIdx, tb.getIndexAttr(0)},
+                    ArrayRef<OpFoldResult>{len, nSize},
+                    ArrayRef<OpFoldResult>{tb.getIndexAttr(1), tb.getIndexAttr(1)});
+                tb.create<scf::YieldOp>(tloc, updated);
+              },
+              [&](OpBuilder &eb, Location eloc) {
+                eb.create<scf::YieldOp>(eloc, acc);
+              });
+          lb.create<scf::YieldOp>(lloc, ifOp.getResults());
+        });
+
+    rewriter.replaceOp(op, loop.getResults());
+    return success();
+  }
+};
+
+struct LowerQuantDequantizeOp : public OpConversionPattern<aether::QuantDequantizeOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::QuantDequantizeOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    StringRef scheme = op.getScheme();
+    if ((scheme != "fp8_block" && scheme != "fp8_ue8m0") || op.getZeros())
+      return rewriter.notifyMatchFailure(
+          op, "reference linalg lowering handles 2D fp8_block / fp8_ue8m0 without zeros");
+
+    auto gs = op.getGroupShape();
+    auto qw = adaptor.getQweight();
+    auto sc = adaptor.getScales();
+    auto qwTy = cast<RankedTensorType>(qw.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    if (qwTy.getRank() != 2 || gs.size() != 2)
+      return rewriter.notifyMatchFailure(op, "expected rank-2 qweight and 2D group_shape");
+
+    Location loc = op.getLoc();
+    Value init = createEmptyLike(rewriter, loc, outTy, qw);
+    Value cBh = rewriter.create<arith::ConstantIndexOp>(loc, gs[0]);
+    Value cBw = rewriter.create<arith::ConstantIndexOp>(loc, gs[1]);
+    Type f32Ty = rewriter.getF32Type();
+    Type dstElem = outTy.getElementType();
+    bool isUE8M0 = (scheme == "fp8_ue8m0");
+
+    auto idMap = rewriter.getMultiDimIdentityMap(2);
+    SmallVector<AffineMap> maps(2, idMap);
+    SmallVector<utils::IteratorType> iters(2, utils::IteratorType::parallel);
+
+    auto generic = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ValueRange{qw}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value i = nb.create<linalg::IndexOp>(nloc, 0);
+          Value j = nb.create<linalg::IndexOp>(nloc, 1);
+          Value si = nb.create<arith::DivUIOp>(nloc, i, cBh);
+          Value sj = nb.create<arith::DivUIOp>(nloc, j, cBw);
+          Value sRaw = nb.create<tensor::ExtractOp>(nloc, sc, ValueRange{si, sj});
+
+          Value sF32 = sRaw;
+          if (isUE8M0 && sRaw.getType().isInteger(8)) {
+            // IEEE-754 单指令精确解码 2^(e - 127): bitcast<f32>(zext(e) << 23)
+            Value e32 = nb.create<arith::ExtUIOp>(nloc, nb.getI32Type(), sRaw);
+            Value c23 = nb.create<arith::ConstantIntOp>(nloc, 23, 32);
+            Value bits = nb.create<arith::ShLIOp>(nloc, e32, c23);
+            sF32 = nb.create<arith::BitcastOp>(nloc, f32Ty, bits);
+          } else if (isa<FloatType>(sRaw.getType()) && sRaw.getType() != f32Ty) {
+            sF32 = nb.create<arith::ExtFOp>(nloc, f32Ty, sRaw);
+          }
+
+          Value qVal = args[0];
+          Value qF32 = qVal;
+          if (isa<FloatType>(qVal.getType()) && qVal.getType() != f32Ty) {
+            qF32 = nb.create<arith::ExtFOp>(nloc, f32Ty, qVal);
+          } else if (isa<IntegerType>(qVal.getType())) {
+            qF32 = nb.create<arith::SIToFPOp>(nloc, f32Ty, qVal);
+          }
+
+          Value prod = nb.create<arith::MulFOp>(nloc, qF32, sF32);
+          if (dstElem != f32Ty)
+            prod = nb.create<arith::TruncFOp>(nloc, dstElem, prod);
+          nb.create<linalg::YieldOp>(nloc, prod);
+        });
+    rewriter.replaceOp(op, generic.getResults());
     return success();
   }
 };
@@ -244,6 +739,8 @@ struct LowerTransposeOp : public OpConversionPattern<aether::TransposeOp> {
 struct ConvertAetherToLinalgPass
     : public aether::conversion::impl::ConvertAetherToLinalgBase<ConvertAetherToLinalgPass> {
   void runOnOperation() override {
+    hoistExternalWeightsToGraphArgs(getOperation());
+
     MLIRContext *ctx = &getContext();
     TypeConverter converter;
     converter.addConversion([](Type t) { return t; });
@@ -254,17 +751,19 @@ struct ConvertAetherToLinalgPass
     ConversionTarget target(*ctx);
     target.addLegalDialect<arith::ArithDialect, func::FuncDialect,
                            linalg::LinalgDialect, math::MathDialect,
-                           tensor::TensorDialect>();
+                           scf::SCFDialect, tensor::TensorDialect>();
     target.addIllegalDialect<aether::AetherDialect>();
 
     RewritePatternSet patterns(ctx);
-    patterns.add<LowerGraphOp, LowerOutputOp,
+    patterns.add<LowerGraphOp, LowerOutputOp, LowerAssumeOp,
                  LowerBinaryElemOp<aether::AddOp, arith::AddFOp>,
                  LowerBinaryElemOp<aether::SubOp, arith::SubFOp>,
                  LowerBinaryElemOp<aether::MulOp, arith::MulFOp>,
                  LowerBinaryElemOp<aether::DivOp, arith::DivFOp>,
-                 LowerScaleOp, LowerReluOp, LowerSiluOp,
-                 LowerMatmul2DOp, LowerTransposeOp>(converter, ctx);
+                 LowerScaleOp, LowerReluOp, LowerSiluOp, LowerCastOp,
+                 LowerBroadcastToOp, LowerSliceOp, LowerRMSNormOp,
+                 LowerMatmulOp, LowerGroupedMatmulOp,
+                 LowerQuantDequantizeOp, LowerTransposeOp>(converter, ctx);
 
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns))))
       signalPassFailure();

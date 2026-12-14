@@ -11,6 +11,7 @@ add_mlir_library(AetherToLinalg
   MLIRFuncDialect
   MLIRLinalgDialect
   MLIRMathDialect
+  MLIRSCFDialect
   MLIRTensorDialect
   MLIRIR
   MLIRPass

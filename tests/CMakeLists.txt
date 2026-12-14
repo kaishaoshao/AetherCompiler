@@ -62,6 +62,11 @@ if(FILECHECK_BIN)
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg.mlir --aether-frontend-pipeline --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg.mlir"
   )
 
+  add_test(
+    NAME mlir_conv_aether_to_linalg_frontier_2026
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_frontier_2026.mlir --aether-opt-pipeline --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_frontier_2026.mlir"
+  )
+
   set(_negative_mlir_tests
     validate_device_mismatch
     verify_invalid_matmul_k
