@@ -479,6 +479,63 @@ class AetherInterpreter:
             sub_outs = AetherInterpreter(sub_ir, weights=self.weights, debugger=self.debugger).execute(*tensor_args)
             has_chain_out = any(isinstance(t, ChainType) for t in op.result_types)
             return list(sub_outs) + (["<chain>"] if has_chain_out else [])
+        if op.name == "aether.paged_kv_write":
+            key, val, k_cache, v_cache, slot_mapping = args[0], args[1], args[2], args[3], args[4]
+            num_toks, n_kv, hd = key.shape
+            _, blk_sz, _, _ = k_cache.shape
+            stride_slot = n_kv * hd
+            for t in range(num_toks):
+                slot = int(round(slot_mapping.data[t]))
+                if slot < 0:
+                    continue
+                b_id = slot // blk_sz
+                b_off = slot % blk_sz
+                dst_base = (b_id * blk_sz + b_off) * stride_slot
+                src_base = t * stride_slot
+                for j in range(stride_slot):
+                    k_cache.data[dst_base + j] = key.data[src_base + j]
+                    v_cache.data[dst_base + j] = val.data[src_base + j]
+            return ["<chain>"]
+        if op.name == "aether.paged_attention":
+            q, k_cache, v_cache, bt, ctx_lens, cu_q = (
+                args[0], args[1], args[2], args[3], args[4], args[5]
+            )
+            scale = float(op.attrs["scale"])
+            causal = bool(op.attrs.get("causal", True))
+            num_toks, n_heads, hd = q.shape
+            _, blk_sz, n_kv, _ = k_cache.shape
+            max_blks = bt.shape[1]
+            rep = n_heads // n_kv
+            out_data = [0.0] * (num_toks * n_heads * hd)
+            for s_idx in range(ctx_lens.shape[0]):
+                q_s = int(round(cu_q.data[s_idx]))
+                q_e = int(round(cu_q.data[s_idx + 1]))
+                q_len = q_e - q_s
+                c_len = int(round(ctx_lens.data[s_idx]))
+                for qi in range(q_len):
+                    tok_pos = q_s + qi
+                    max_k = (c_len - q_len + qi + 1) if causal else c_len
+                    for h_i in range(n_heads):
+                        kv_h = h_i // rep
+                        q_base = (tok_pos * n_heads + h_i) * hd
+                        scores = []
+                        for ki in range(max_k):
+                            b_id = int(round(bt.data[s_idx * max_blks + (ki // blk_sz)]))
+                            b_off = ki % blk_sz
+                            k_base = ((b_id * blk_sz + b_off) * n_kv + kv_h) * hd
+                            dot = sum(q.data[q_base + d] * k_cache.data[k_base + d] for d in range(hd))
+                            scores.append(dot * scale)
+                        m_s = max(scores)
+                        exps = [math.exp(sv - m_s) for sv in scores]
+                        inv_sum = 1.0 / sum(exps)
+                        for ki in range(max_k):
+                            w = exps[ki] * inv_sum
+                            b_id = int(round(bt.data[s_idx * max_blks + (ki // blk_sz)]))
+                            b_off = ki % blk_sz
+                            v_base = ((b_id * blk_sz + b_off) * n_kv + kv_h) * hd
+                            for d in range(hd):
+                                out_data[q_base + d] += w * v_cache.data[v_base + d]
+            return [RefTensor(out_data, (num_toks, n_heads, hd)), "<chain>"]
         if op.name == "aether.custom":
             sym = op.attrs["symbol"]
             if sym not in _CUSTOM_HANDLERS:

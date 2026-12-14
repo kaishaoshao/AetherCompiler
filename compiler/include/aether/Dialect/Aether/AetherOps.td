@@ -342,6 +342,37 @@ def Aether_BufferSliceStoreOp : Aether_Op<"buffer.slice_store"> {
   let results = (outs Aether_ChainType:$out_chain);
 }
 
+def Aether_PagedKVWriteOp : Aether_Op<"paged_kv_write"> {
+  let summary = "Scatter ragged K/V tokens [num_tokens, n_kv, hd] into paged KV block pool via slot_mapping";
+  let arguments = (ins
+    Aether_TensorType:$key,
+    Aether_TensorType:$value,
+    Aether_BufferType:$k_cache,
+    Aether_BufferType:$v_cache,
+    Aether_TensorType:$slot_mapping,
+    Aether_ChainType:$in_chain
+  );
+  let results = (outs Aether_ChainType:$out_chain);
+  let hasVerifier = 1;
+}
+
+def Aether_PagedAttentionOp : Aether_Op<"paged_attention"> {
+  let summary = "Continuous-batching ragged Prefill+Decode Paged Attention over mutable KV block pool";
+  let arguments = (ins
+    Aether_TensorType:$query,
+    Aether_BufferType:$k_cache,
+    Aether_BufferType:$v_cache,
+    Aether_TensorType:$block_tables,
+    Aether_TensorType:$context_lens,
+    Aether_TensorType:$cu_seqlens_q,
+    Aether_ChainType:$in_chain,
+    F32Attr:$scale,
+    BoolAttr:$causal
+  );
+  let results = (outs Aether_TensorType:$result, Aether_ChainType:$out_chain);
+  let hasVerifier = 1;
+}
+
 def Aether_TransferOp : Aether_Op<"transfer", [Pure]> {
   let summary = "Explicit cross-device tensor transfer";
   let arguments = (ins Aether_TensorType:$input);

@@ -233,6 +233,23 @@ def _analyze_graph_desc(
                 + _nbytes(val_info[operands[2]], bindings)
                 + _nbytes(results[0], bindings)
             )
+        elif name == "aether.paged_kv_write":
+            # Key + Value written into paged KV block pool (2x read + 2x write)
+            activation_rw_bytes += 2 * (
+                _nbytes(val_info[operands[0]], bindings)
+                + _nbytes(val_info[operands[1]], bindings)
+            )
+        elif name == "aether.paged_attention":
+            q_shp = _eval_shape(val_info[operands[0]], bindings)
+            kc_shp = _eval_shape(val_info[operands[1]], bindings)
+            num_toks, n_heads, hd = q_shp[0], q_shp[1], q_shp[2]
+            n_kv = kc_shp[2]
+            avg_ctx = int(kv_cache_len or bindings.get("ctx_len", bindings.get("seq_len", 128)))
+            flops_cat["attention"] = flops_cat.get("attention", 0) + 4 * num_toks * avg_ctx * n_heads * hd
+            elem_b = _DTYPE_BYTES.get(str(val_info[operands[1]].get("dtype", "bf16")), 2.0)
+            num_seqs = _eval_shape(val_info[operands[4]], bindings)[0]
+            kv_read_bytes = int(2 * num_seqs * avg_ctx * n_kv * hd * elem_b)
+            activation_rw_bytes += _nbytes(val_info[operands[0]], bindings) + _nbytes(results[0], bindings) + kv_read_bytes
         elif name == "aether.conv1d":
             x_shp = _eval_shape(val_info[operands[0]], bindings)
             w_shp = _eval_shape(val_info[operands[1]], bindings)

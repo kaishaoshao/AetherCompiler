@@ -483,6 +483,89 @@ LogicalResult AssumeOp::verify() {
   return success();
 }
 
+LogicalResult PagedKVWriteOp::verify() {
+  auto kTy = cast<TensorType>(getKey().getType());
+  auto vTy = cast<TensorType>(getValue().getType());
+  auto kcTy = cast<BufferType>(getKCache().getType());
+  auto vcTy = cast<BufferType>(getVCache().getType());
+  auto slotTy = cast<TensorType>(getSlotMapping().getType());
+
+  if (kTy != vTy)
+    return emitOpError("aether.paged_kv_write requires identical key and value types");
+  if (kcTy != vcTy)
+    return emitOpError("aether.paged_kv_write requires identical k_cache and v_cache buffer types");
+  if (kTy.getDevice() != kcTy.getDevice() || kTy.getDevice() != slotTy.getDevice())
+    return emitOpError("aether.paged_kv_write operands must reside on the same device");
+  if (kTy.getShape().getRank() != 3)
+    return emitOpError("aether.paged_kv_write requires rank-3 key/value [num_tokens, n_kv, head_dim]");
+  if (kcTy.getShape().getRank() != 4)
+    return emitOpError("aether.paged_kv_write requires rank-4 k_cache/v_cache [num_blocks, block_size, n_kv, head_dim]");
+  if (slotTy.getShape().getRank() != 1)
+    return emitOpError("aether.paged_kv_write requires rank-1 slot_mapping [num_tokens]");
+  if (!slotTy.getElementType().isInteger(32) && !slotTy.getElementType().isInteger(64))
+    return emitOpError("aether.paged_kv_write slot_mapping must be i32 or i64");
+  if (kTy.getElementType() != kcTy.getElementType())
+    return emitOpError("aether.paged_kv_write key/value and cache element types must match");
+  auto kDims = kTy.getShape().getDims();
+  auto cDims = kcTy.getShape().getDims();
+  if (slotTy.getShape().getDims()[0] != kDims[0])
+    return emitOpError("aether.paged_kv_write slot_mapping length must match num_tokens");
+  if (kDims[1] != cDims[2] || kDims[2] != cDims[3])
+    return emitOpError("aether.paged_kv_write [n_kv, head_dim] must match cache dims [2, 3]");
+  return success();
+}
+
+LogicalResult PagedAttentionOp::verify() {
+  auto qTy = cast<TensorType>(getQuery().getType());
+  auto resTy = cast<TensorType>(getResult().getType());
+  auto kcTy = cast<BufferType>(getKCache().getType());
+  auto vcTy = cast<BufferType>(getVCache().getType());
+  auto btTy = cast<TensorType>(getBlockTables().getType());
+  auto clTy = cast<TensorType>(getContextLens().getType());
+  auto cuTy = cast<TensorType>(getCuSeqlensQ().getType());
+
+  if (qTy != resTy)
+    return emitOpError("aether.paged_attention requires query and result types to match");
+  if (kcTy != vcTy)
+    return emitOpError("aether.paged_attention requires identical k_cache and v_cache buffer types");
+  if (qTy.getDevice() != kcTy.getDevice() || qTy.getDevice() != btTy.getDevice() ||
+      qTy.getDevice() != clTy.getDevice() || qTy.getDevice() != cuTy.getDevice())
+    return emitOpError("aether.paged_attention operands must reside on the same device");
+  if (qTy.getShape().getRank() != 3)
+    return emitOpError("aether.paged_attention requires rank-3 query [num_tokens, n_heads, head_dim]");
+  if (kcTy.getShape().getRank() != 4)
+    return emitOpError("aether.paged_attention requires rank-4 k_cache/v_cache [num_blocks, block_size, n_kv, head_dim]");
+  if (btTy.getShape().getRank() != 2 || clTy.getShape().getRank() != 1 || cuTy.getShape().getRank() != 1)
+    return emitOpError("aether.paged_attention requires block_tables[S, max_blk], context_lens[S], cu_seqlens_q[S+1]");
+  auto isInt32Or64 = [](Type t) { return t.isInteger(32) || t.isInteger(64); };
+  if (!isInt32Or64(btTy.getElementType()) || !isInt32Or64(clTy.getElementType()) ||
+      !isInt32Or64(cuTy.getElementType()))
+    return emitOpError("aether.paged_attention index tables must be i32 or i64");
+  if (qTy.getElementType() != kcTy.getElementType())
+    return emitOpError("aether.paged_attention query and cache element types must match");
+
+  auto qDims = qTy.getShape().getDims();
+  auto cDims = kcTy.getShape().getDims();
+  if (qDims[2] != cDims[3])
+    return emitOpError("aether.paged_attention head_dim mismatch between query and cache");
+  if (auto nq = llvm::dyn_cast<aether::sh::ConstDimAttr>(qDims[1])) {
+    if (auto nkv = llvm::dyn_cast<aether::sh::ConstDimAttr>(cDims[2])) {
+      if (nkv.getValue() <= 0 || nq.getValue() % nkv.getValue() != 0)
+        return emitOpError("aether.paged_attention num_heads must be divisible by num_kv_heads");
+    }
+  }
+  if (btTy.getShape().getDims()[0] != clTy.getShape().getDims()[0])
+    return emitOpError("aether.paged_attention block_tables and context_lens num_seqs mismatch");
+  if (auto ns = llvm::dyn_cast<aether::sh::ConstDimAttr>(clTy.getShape().getDims()[0])) {
+    if (auto cu = llvm::dyn_cast<aether::sh::ConstDimAttr>(cuTy.getShape().getDims()[0])) {
+      if (cu.getValue() != ns.getValue() + 1)
+        return emitOpError("aether.paged_attention cu_seqlens_q length must equal num_seqs + 1 (")
+               << (ns.getValue() + 1) << "), got " << cu.getValue();
+    }
+  }
+  return success();
+}
+
 LogicalResult CallOp::verify() {
   Operation *symTableOp = SymbolTable::getNearestSymbolTable(getOperation());
   if (!symTableOp)

@@ -621,6 +621,29 @@ struct PyGraphBuilder {
         builder.getI64IntegerAttr(axis), values.at(inChain)));
   }
 
+  size_t emitPagedKVWrite(size_t key, size_t val, size_t kCache, size_t vCache,
+                          size_t slotMapping, size_t inChain,
+                          const std::string &file, int line) {
+    return pushValue(builder.create<aether::PagedKVWriteOp>(
+        makeLoc(file, line), aether::ChainType::get(&pyCtx->ctx),
+        values.at(key), values.at(val), values.at(kCache), values.at(vCache),
+        values.at(slotMapping), values.at(inChain)));
+  }
+
+  std::vector<size_t> emitPagedAttention(
+      size_t query, size_t kCache, size_t vCache, size_t blockTables,
+      size_t contextLens, size_t cuSeqlensQ, size_t inChain,
+      float scale, bool causal, const std::string &file, int line) {
+    auto op = builder.create<aether::PagedAttentionOp>(
+        makeLoc(file, line), values.at(query).getType(),
+        aether::ChainType::get(&pyCtx->ctx),
+        values.at(query), values.at(kCache), values.at(vCache),
+        values.at(blockTables), values.at(contextLens), values.at(cuSeqlensQ),
+        values.at(inChain), builder.getF32FloatAttr(scale),
+        builder.getBoolAttr(causal));
+    return {pushValue(op.getResult()), pushValue(op.getOutChain())};
+  }
+
   /// 发射通用 aether.custom 算子（支持张量/Chain 多输出与任意 dict 参数）。
   std::vector<size_t> emitCustom(
       const std::string &symbol,
@@ -1325,6 +1348,8 @@ NB_MODULE(_core, m) {
       .def("emit_rebind", &PyGraphBuilder::emitRebind)
       .def("emit_chain_create", &PyGraphBuilder::emitChainCreate)
       .def("emit_buffer_slice_store", &PyGraphBuilder::emitBufferSliceStore)
+      .def("emit_paged_kv_write", &PyGraphBuilder::emitPagedKVWrite)
+      .def("emit_paged_attention", &PyGraphBuilder::emitPagedAttention)
       .def("emit_custom", &PyGraphBuilder::emitCustom)
       .def("emit_relaxed_add", &PyGraphBuilder::emitRelaxedAdd)
       .def("emit_relaxed_mul", &PyGraphBuilder::emitRelaxedMul)

@@ -16,6 +16,7 @@ if(FILECHECK_BIN)
     collective_all_reduce
     cond_and_while
     frontier_2026_types_and_grouped_matmul
+    paged_kv_and_attention
   )
   foreach(_t ${_positive_mlir_tests})
     add_test(
@@ -77,6 +78,7 @@ if(FILECHECK_BIN)
     verify_invalid_cond
     neg_assume_contradiction
     verify_invalid_grouped_matmul
+    verify_invalid_paged_attention
   )
   foreach(_t ${_negative_mlir_tests})
     if(_t STREQUAL "validate_device_mismatch")

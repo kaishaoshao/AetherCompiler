@@ -4,6 +4,16 @@
 
 ---
 
+## [Unreleased]（`dev/frontend` 持续演进中）
+
+### Added
+- **商业在线服务一等原语（Ch18）**：新增 `aether.paged_kv_write` 与 `aether.paged_attention`（显式 `!aether.chain` 偏序 + C++ GQA/Shape 强校验器 + 双解释器参考实现 + `aether-analyze` 注意力 FLOPs/KV 带宽建模）。
+- **连续批处理、投机回滚与多租户 LoRA 模块（`python/aether/nn/serving.py`）**：新增 `PagedKVCacheBlockManager`（支持混合 Prefill+Decode 与投机解码 `rollback`）、`PagedGQAAttention` 与零自定义算子的 `MultiTenantLoRALinear`（基于 `aether.grouped_matmul`）。
+- **黑盒导入器扩容**：`torch.export` 扩展至 **50 算子**（新增 `rms_norm` / `rsqrt` / `pow` / `expand` / `split` / `chunk` / `clone` 及标量字面量与 `operator.getitem` 修复，支持标准 HuggingFace `RMSNorm+SwiGLU` 零 Fallback 导入）；`ONNX` 扩展至 **42 算子**（新增 `RMSNormalization` / `SimplifiedLayerNormalization` / `QuickGelu` / `Reciprocal` / `Expand` / `CastLike`）。
+- **质量门禁升级**：`CTest 28/28` + `Clang-19 ASan/UBSan 28/28` 全绿。
+
+---
+
 ## [v0.1.0]（仅前端部分 / Frontend-Only） - 2026-12-14
 
 > **版本范围说明**：`v0.1.0` 仅包含 **AetherCompiler 编译器前端（Frontend）全栈能力** 以及严格隔离的 **中后端交接契约样板（`Conversion/AetherToLinalg` & `midend-demo/`）**，**不包含**特定自研 NPU 的中后端 Tiling、片上 SRAM 调度、DMA 异步双缓冲或硬件指令集 Codegen。前后端唯一交接边界为冻结的 **`.aetherbc`（ABI v1.0）** 与 **`weights_plan.json`**。

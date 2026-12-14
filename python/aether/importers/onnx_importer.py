@@ -55,6 +55,12 @@ SUPPORTED_ONNX_OPS = frozenset({
     "Identity",
     "Dropout",
     "Shape",
+    "SimplifiedLayerNormalization",
+    "RMSNormalization",
+    "Reciprocal",
+    "Expand",
+    "CastLike",
+    "QuickGelu",
 })
 
 
@@ -444,6 +450,35 @@ def from_onnx(
                 if axis != 0:
                     raise NotImplementedError("ONNX Gather currently supports axis=0 (embedding)")
                 env[outs[0]] = ops.embedding(get_val(ins[1]), get_val(ins[0]))
+            elif op_t in ("SimplifiedLayerNormalization", "RMSNormalization"):
+                eps = float(_get_attr(node, "epsilon", 1e-6))
+                env[outs[0]] = ops.rms_norm(get_val(ins[0]), get_val(ins[1]), eps=eps)
+            elif op_t == "Reciprocal":
+                x_val = get_val(ins[0])
+                cn = f"_onnx_one_{len(weights)}"
+                weights[cn] = np.array([1.0], dtype=np.float32)
+                one = ops.constant_external(Weight(cn, x_val.type.dtype, (1,), device=dev))
+                env[outs[0]] = ops.div(one, x_val)
+            elif op_t == "Expand":
+                x_val = get_val(ins[0])
+                tgt = [int(v) for v in np.asarray(const_arrays[ins[1]]).reshape(-1).tolist()]
+                # ONNX Expand broadcasts with max(in_dim, tgt_dim) semantics
+                in_s = list(x_val.type.shape)
+                pad_in = [StaticDim(1)] * max(0, len(tgt) - len(in_s)) + in_s
+                pad_tg = [1] * max(0, len(in_s) - len(tgt)) + tgt
+                out_dims = [
+                    d if (not isinstance(d, StaticDim) or (t == 1 and d.value > 1)) else StaticDim(t)
+                    for d, t in zip(pad_in, pad_tg)
+                ]
+                env[outs[0]] = ops.broadcast_to(x_val, out_dims)
+            elif op_t == "CastLike":
+                x_val = get_val(ins[0])
+                like_val = get_val(ins[1])
+                env[outs[0]] = ops.cast(x_val, like_val.type.dtype) if x_val.type.dtype != like_val.type.dtype else x_val
+            elif op_t == "QuickGelu":
+                alpha = float(_get_attr(node, "alpha", 1.702))
+                x_val = get_val(ins[0])
+                env[outs[0]] = ops.mul(x_val, ops.sigmoid(ops.scale(x_val, alpha)))
             else:
                 raise NotImplementedError(f"ONNX op '{op_t}' is not yet lowered by Aether")
 

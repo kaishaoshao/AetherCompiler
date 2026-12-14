@@ -507,6 +507,57 @@ class AetherTorchInterpreter:
             has_chain_out = any(isinstance(t, ChainType) for t in op.result_types)
             return list(sub_outs) + (["<chain>"] if has_chain_out else [])
 
+        if op.name == "aether.paged_kv_write":
+            key, val, k_cache, v_cache, slot_mapping = args[0], args[1], args[2], args[3], args[4]
+            block_size = int(k_cache.shape[1])
+            slots = slot_mapping.long()
+            valid = slots >= 0
+            if bool(valid.any().item()):
+                v_slots = slots[valid]
+                blk_ids = torch.div(v_slots, block_size, rounding_mode="floor")
+                blk_offs = torch.remainder(v_slots, block_size)
+                k_cache[blk_ids, blk_offs] = key[valid]
+                v_cache[blk_ids, blk_offs] = val[valid]
+            return ["<chain>"]
+
+        if op.name == "aether.paged_attention":
+            query, k_cache, v_cache, block_tables, context_lens, cu_seqlens_q = (
+                args[0], args[1], args[2], args[3], args[4], args[5]
+            )
+            scale = float(op.attrs["scale"])
+            causal = bool(op.attrs.get("causal", True))
+            num_tokens, n_heads, head_dim = query.shape
+            block_size = int(k_cache.shape[1])
+            n_kv = int(k_cache.shape[2])
+            rep = n_heads // n_kv
+
+            out = torch.empty_like(query)
+            cu_list = [int(v) for v in cu_seqlens_q.detach().cpu().tolist()]
+            ctx_list = [int(v) for v in context_lens.detach().cpu().tolist()]
+            for s_idx, ctx_len in enumerate(ctx_list):
+                q_start, q_end = cu_list[s_idx], cu_list[s_idx + 1]
+                q_len = q_end - q_start
+                if q_len == 0:
+                    continue
+                n_blks = (ctx_len + block_size - 1) // block_size
+                blks = block_tables[s_idx, :n_blks].long()
+                k_seq = k_cache[blks].reshape(n_blks * block_size, n_kv, head_dim)[:ctx_len]
+                v_seq = v_cache[blks].reshape(n_blks * block_size, n_kv, head_dim)[:ctx_len]
+                if rep > 1:
+                    k_seq = k_seq.repeat_interleave(rep, dim=1)
+                    v_seq = v_seq.repeat_interleave(rep, dim=1)
+                qt = query[q_start:q_end].transpose(0, 1).float()
+                kt = k_seq.transpose(0, 1).float()
+                vt = v_seq.transpose(0, 1).float()
+                scores = torch.matmul(qt, kt.transpose(-2, -1)) * scale
+                if causal and q_len > 1:
+                    q_abs = torch.arange(ctx_len - q_len, ctx_len, device=query.device)[:, None]
+                    k_abs = torch.arange(0, ctx_len, device=query.device)[None, :]
+                    scores = scores.masked_fill((k_abs > q_abs)[None, :, :], float("-inf"))
+                probs = F.softmax(scores, dim=-1)
+                out[q_start:q_end] = torch.matmul(probs, vt).transpose(0, 1).to(query.dtype)
+            return [out, "<chain>"]
+
         if op.name == "aether.custom":
             sym = op.attrs["symbol"]
             if sym not in _TORCH_CUSTOM_HANDLERS:

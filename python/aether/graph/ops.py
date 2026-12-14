@@ -342,6 +342,66 @@ def buffer_slice_store(
     )
 
 
+def paged_kv_write(
+    key: TensorValue,
+    value: TensorValue,
+    k_cache: BufferValue,
+    v_cache: BufferValue,
+    slot_mapping: TensorValue,
+) -> None:
+    """将 Ragged 连续批处理 K/V (`[num_tokens, n_kv, head_dim]`) 按 `slot_mapping` 散射写入分页 KV Block 池。"""
+    if key.type.rank != 3 or value.type.rank != 3:
+        raise ValueError("paged_kv_write requires rank-3 key/value [num_tokens, n_kv, head_dim]")
+    if k_cache.type.rank != 4 or v_cache.type.rank != 4:
+        raise ValueError("paged_kv_write requires rank-4 k_cache/v_cache [num_blocks, block_size, n_kv, head_dim]")
+    if slot_mapping.type.rank != 1 or slot_mapping.type.dtype not in (DType.i32, DType.i64):
+        raise ValueError("paged_kv_write requires rank-1 i32/i64 slot_mapping [num_tokens]")
+    Graph.current().emit_op(
+        "aether.paged_kv_write",
+        [key, value, k_cache, v_cache, slot_mapping],
+        [],
+        has_side_effect=True,
+    )
+
+
+def paged_attention(
+    query: TensorValue,
+    k_cache: BufferValue,
+    v_cache: BufferValue,
+    block_tables: TensorValue,
+    context_lens: TensorValue,
+    cu_seqlens_q: TensorValue,
+    *,
+    scale: float | None = None,
+    causal: bool = True,
+) -> TensorValue:
+    """连续批处理（混合 Prefill + Decode）统一分页注意力契约。
+
+    Operands:
+      - `query`       : `[num_tokens, n_heads, head_dim]`
+      - `k_cache/v_cache`: `[num_blocks, block_size, n_kv, head_dim]` (`BufferValue`)
+      - `block_tables`: `[num_seqs, max_blocks_per_seq]` (`i32`/`i64`)
+      - `context_lens`: `[num_seqs]` (`i32`/`i64`)
+      - `cu_seqlens_q`: `[num_seqs + 1]` (`i32`/`i64` CSR 前缀和)
+    """
+    if query.type.rank != 3:
+        raise ValueError("paged_attention requires rank-3 query [num_tokens, n_heads, head_dim]")
+    if k_cache.type.rank != 4 or v_cache.type.rank != 4:
+        raise ValueError("paged_attention requires rank-4 k_cache/v_cache")
+    if scale is None:
+        hd = query.type.shape[2]
+        if not isinstance(hd, StaticDim):
+            raise ValueError("paged_attention requires explicit scale when head_dim is symbolic")
+        scale = float(hd.value) ** -0.5
+    return Graph.current().emit_op(
+        "aether.paged_attention",
+        [query, k_cache, v_cache, block_tables, context_lens, cu_seqlens_q],
+        [query.type],
+        attrs={"scale": float(scale), "causal": bool(causal)},
+        has_side_effect=True,
+    )[0]  # type: ignore[return-value]
+
+
 def assume(symbol: str | Dim, predicate: str, rhs: int) -> None:
     """声明 L0 符号维度约束（支持 ge / le / gt / lt / eq / divisible_by）。"""
     sym_name = str(symbol)

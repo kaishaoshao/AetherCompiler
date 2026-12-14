@@ -364,6 +364,28 @@ def emit_op_to_native_builder(
         ]
     if op_name == "aether.buffer.slice_store":
         return [gb.emit_buffer_slice_store(ins[0], ins[1], ins[2], int(attrs["axis"]), ins[3], f_name, f_line)]
+    if op_name == "aether.paged_kv_write":
+        return [
+            gb.emit_paged_kv_write(
+                ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], f_name, f_line
+            )
+        ]
+    if op_name == "aether.paged_attention":
+        return list(
+            gb.emit_paged_attention(
+                ins[0],
+                ins[1],
+                ins[2],
+                ins[3],
+                ins[4],
+                ins[5],
+                ins[6],
+                float(attrs["scale"]),
+                bool(attrs.get("causal", True)),
+                f_name,
+                f_line,
+            )
+        )
     if op_name == "aether.collective.all_reduce":
         return list(gb.emit_all_reduce(ins, str(attrs.get("reduce_op", "sum")), f_name, f_line))
     if op_name == "aether.collective.all_gather":
