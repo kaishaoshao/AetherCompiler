@@ -106,6 +106,51 @@ LogicalResult MatmulOp::verify() {
   return success();
 }
 
+LogicalResult GroupedMatmulOp::verify() {
+  auto lhsTy = cast<TensorType>(getLhs().getType());
+  auto rhsTy = cast<TensorType>(getRhs().getType());
+  auto offTy = cast<TensorType>(getExpertOffsets().getType());
+  auto resTy = cast<TensorType>(getResult().getType());
+
+  if (lhsTy.getDevice() != rhsTy.getDevice() ||
+      lhsTy.getDevice() != offTy.getDevice() ||
+      lhsTy.getDevice() != resTy.getDevice())
+    return emitOpError("aether.grouped_matmul operands and result must reside on the same device");
+
+  auto lDims = lhsTy.getShape().getDims();
+  auto rDims = rhsTy.getShape().getDims();
+  auto oDims = offTy.getShape().getDims();
+  auto resDims = resTy.getShape().getDims();
+  if (lDims.size() != 2)
+    return emitOpError("aether.grouped_matmul requires rank-2 lhs [M, K]");
+  if (rDims.size() != 3)
+    return emitOpError("aether.grouped_matmul requires rank-3 rhs [E, K, N]");
+  if (oDims.size() != 1)
+    return emitOpError("aether.grouped_matmul requires rank-1 expert_offsets [E+1]");
+  if (resDims.size() != 2)
+    return emitOpError("aether.grouped_matmul requires rank-2 result [M, N]");
+
+  if (lhsTy.getElementType() != rhsTy.getElementType() ||
+      lhsTy.getElementType() != resTy.getElementType())
+    return emitOpError("aether.grouped_matmul requires lhs, rhs, and result element types to match");
+  if (!offTy.getElementType().isInteger(32) && !offTy.getElementType().isInteger(64))
+    return emitOpError("aether.grouped_matmul expert_offsets must be i32 or i64");
+
+  if (lDims[1] != rDims[1])
+    return emitOpError("aether.grouped_matmul contraction dim K mismatch: ")
+           << lDims[1] << " vs " << rDims[1];
+  if (resDims[0] != lDims[0] || resDims[1] != rDims[2])
+    return emitOpError("aether.grouped_matmul result shape must be [M, N]");
+  if (auto eConst = llvm::dyn_cast<aether::sh::ConstDimAttr>(rDims[0])) {
+    if (auto offConst = llvm::dyn_cast<aether::sh::ConstDimAttr>(oDims[0])) {
+      if (offConst.getValue() != eConst.getValue() + 1)
+        return emitOpError("aether.grouped_matmul expert_offsets length must equal E + 1 (")
+               << (eConst.getValue() + 1) << "), got " << offConst.getValue();
+    }
+  }
+  return success();
+}
+
 LogicalResult RMSNormOp::verify() {
   auto inTy = cast<TensorType>(getInput().getType());
   auto wTy = cast<TensorType>(getWeight().getType());

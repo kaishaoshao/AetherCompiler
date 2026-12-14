@@ -187,6 +187,18 @@ def Aether_MatmulOp : Aether_Op<"matmul", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Aether_GroupedMatmulOp : Aether_Op<"grouped_matmul", [Pure]> {
+  let summary = "3D fused-expert MoE Grouped GEMM: lhs[M, K] x rhs[E, K, N] indexed by CSR expert_offsets[E+1]";
+  let arguments = (ins
+    Aether_TensorType:$lhs,
+    Aether_TensorType:$rhs,
+    Aether_TensorType:$expert_offsets
+  );
+  let results = (outs Aether_TensorType:$result);
+  let assemblyFormat = "$lhs `,` $rhs `,` $expert_offsets attr-dict `:` `(` type($lhs) `,` type($rhs) `,` type($expert_offsets) `)` `->` type($result)";
+  let hasVerifier = 1;
+}
+
 def Aether_RMSNormOp : Aether_Op<"rms_norm", [Pure]> {
   let summary = "Numerically stable RMS normalization over the last axis";
   let arguments = (ins Aether_TensorType:$input, Aether_TensorType:$weight, F32Attr:$eps);

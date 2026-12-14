@@ -52,7 +52,8 @@
 | **规约与归一化** | `reduce_mean`, `reduce_sum`, `rms_norm`, `layer_norm`, `softmax` | 校验归一化 `axis ∈ [0, rank)` 与 `keepdims` 输出符号形状严格一致 |
 | **矩阵、卷积与查表** | `matmul`, `conv1d`, `conv2d`, `embedding` | `matmul` 校验 Rank ≥ 2、Batch 前缀一致、K 维严格相等 |
 | **形状变换** | `broadcast_to`, `reshape`, `transpose`, `concat`, `slice` | `reshape` 禁止 `-1`；`transpose` 校验完整置换；`slice` 校验 `0 <= start < end` |
-| **低比特量化** | `quant.dequantize` | 硬件无关反量化契约（支持 `fp8_block` / `awq_int4` / `symmetric_int8` / `affine_int4`） |
+| **低比特量化** | `quant.dequantize` | 硬件无关反量化契约（支持 `fp8_block` / `fp8_ue8m0` / `mxfp4` / `awq_int4` / `symmetric_int8` / `affine_int4`，配套一等类型 `!aether.fp8_e8m0fnu` 与 `!aether.fp4_e2m1fn`） |
+| **3D 融合 MoE** | `grouped_matmul` | `lhs[M,K] x rhs[E,K,N]` 配合 CSR `expert_offsets[E+1]`（支持空专家与活跃 FLOPs 精确统计） |
 | **显式状态与通信** | `chain.create`, `buffer.slice_store`, `transfer`, `collective.all_reduce`, `collective.all_gather`, `collective.all_to_all` | 集合通信校验 ≥ 2 个不重复设备 Lane 且轴/形状合法 |
 | **高阶融合扩展钩子** | `aether.custom` | 透传 `symbol` 与类型化 `DictionaryAttr` 参数（GQA/RoPE/MoE/Mamba SSM 等） |
 

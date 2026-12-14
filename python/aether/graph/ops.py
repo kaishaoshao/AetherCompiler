@@ -82,6 +82,51 @@ def matmul(lhs: TensorValue, rhs: TensorValue) -> TensorValue:
     return Graph.current().emit_op("aether_r.matmul", [lhs, rhs], [out_ty])[0]  # type: ignore[return-value]
 
 
+def grouped_matmul(
+    lhs: TensorValue,
+    rhs: TensorValue,
+    expert_offsets: TensorValue,
+) -> TensorValue:
+    """3D 融合专家 MoE 分组矩阵乘：`lhs[M, K] x rhs[E, K, N]`（按 CSR `expert_offsets[E+1]` 切分）。
+
+    直接契合 Qwen4 / DeepSeek-V4 / Kimi-K3.1 将 E 个专家打包为单个 3D Tensor 的工业格式：
+      - `expert_offsets` 长度为 `E + 1`，单调非减，满足 `offsets[0] == 0, offsets[E] == M`；
+      - 第 `e` 个专家处理 `lhs[offsets[e] : offsets[e+1], :] @ rhs[e, :, :]`。
+    """
+    if lhs.type.rank != 2:
+        raise ValueError(f"grouped_matmul requires rank-2 lhs [M, K], got {lhs.type.shape}")
+    if rhs.type.rank != 3:
+        raise ValueError(f"grouped_matmul requires rank-3 rhs [E, K, N], got {rhs.type.shape}")
+    if expert_offsets.type.rank != 1:
+        raise ValueError(
+            f"grouped_matmul requires rank-1 expert_offsets [E+1], got {expert_offsets.type.shape}"
+        )
+    if expert_offsets.type.dtype not in (DType.i32, DType.i64):
+        raise ValueError(
+            f"grouped_matmul expert_offsets must be i32 or i64, got {expert_offsets.type.dtype}"
+        )
+    if lhs.type.dtype != rhs.type.dtype:
+        raise ValueError(
+            f"grouped_matmul requires matching lhs/rhs dtypes, got {lhs.type.dtype} vs {rhs.type.dtype}"
+        )
+    if lhs.type.shape[1] != rhs.type.shape[1]:
+        raise ValueError(
+            f"grouped_matmul K dim mismatch: {lhs.type.shape[1]} vs {rhs.type.shape[1]}"
+        )
+    if isinstance(rhs.type.shape[0], StaticDim) and isinstance(
+        expert_offsets.type.shape[0], StaticDim
+    ):
+        if expert_offsets.type.shape[0].value != rhs.type.shape[0].value + 1:
+            raise ValueError(
+                f"grouped_matmul expert_offsets length must equal E+1 ({rhs.type.shape[0].value + 1}), "
+                f"got {expert_offsets.type.shape[0].value}"
+            )
+    out_ty = TensorType(lhs.type.dtype, (lhs.type.shape[0], rhs.type.shape[2]), device=lhs.type.device)
+    return Graph.current().emit_op(
+        "aether.grouped_matmul", [lhs, rhs, expert_offsets], [out_ty]
+    )[0]  # type: ignore[return-value]
+
+
 def rms_norm(x: TensorValue, weight: TensorValue, eps: float = 1e-6) -> TensorValue:
     return Graph.current().emit_op(
         "aether.rms_norm", [x, weight], [x.type], attrs={"eps": float(eps)}

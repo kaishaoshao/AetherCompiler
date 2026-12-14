@@ -1,6 +1,6 @@
 # 05. 分阶段商业实施路线图与教程化开发计划（v1.1 实装状态）
 
-> **当前总览（2026-12-14）**：**Phase 0 ~ Phase 3 全部前端架构、商业工程加固与进阶 IR 里程碑已 100% 完成并验收通过**（`CTest 22/22` + `Clang-19 ASan/UBSan 22/22` + `Pytest 54/54` + 8 套真实开源模型 + `Ch00`–`Ch15` 实战教程）。
+> **当前总览（2026-12-14）**：**Phase 0 ~ Phase 4（含 2026 前沿模型硬件原语）全部前端架构、商业工程加固与进阶 IR 里程碑已 100% 完成并验收通过**（`CTest 25/25` + `Clang-19 ASan/UBSan 25/25` + 8 套本地真实模型 + 5 套 2026 旗舰模型 Blackwell GPU 实测 + `Ch00`–`Ch16` 实战教程）。
 
 ---
 
@@ -22,4 +22,4 @@
 - **卷一 · 编译器底座（`Ch00–Ch03`）**：Modular 风格七层架构、CMake/Ninja/MLIR-19、三层方言、Frontend Pipeline、`nanobind` 与 Python SDK；
 - **卷二 · 验证门禁与主流模型（`Ch04–Ch07`）**：解释器与六维验证（200 轮 Fuzz）、`Qwen3-0.6B`、`DeepSeek MoE` & `torch.export`、`RealizationContext` & `ONNX`、`Whisper-tiny`、`Granite-3.1` 32 专家 MoE；
 - **卷三 · 商业进阶特性（`Ch08–Ch10`）**：原生 MLIR-19 合流与 FP8/AWQ 量化、`ViT-tiny` 与公共积木/CLI、2-NPU TP/EP 多卡切分与 L3 水平 GEMM 融合；
-- **卷四 · 前沿架构、中后端模板与进阶 IR（`Ch11–Ch15` + 附录 A）**：`Mamba-130M` & `SmolVLM-256M`、`AetherToLinalg` 隔离中后端模板、ABI v1.0 / `weight_plan` / 单源构图 / `aether.call`、`.aetherbc` 芯片选型分析器与 ASan/UBSan、结构化控制流 `cond`/`while` + L0 `assume` + AMP + 黑盒自动切图 Fallback、工程师 30 分钟扩展速查手册。
+- **卷四 · 前沿架构、中后端模板与进阶 IR（`Ch11–Ch16` + 附录 A）**：`Mamba-130M` & `SmolVLM-256M`、`AetherToLinalg` 隔离中后端模板、ABI v1.0 / `weight_plan` / 单源构图 / `aether.call`、`.aetherbc` 芯片选型分析器与 ASan/UBSan、结构化控制流 `cond`/`while` + L0 `assume` + AMP + 黑盒自动切图 Fallback、2026 前沿原语（`!aether.fp8_e8m0fnu` / `!aether.fp4_e2m1fn` / 量化转置穿透折叠 / 3D `aether.grouped_matmul`）、工程师 30 分钟扩展速查手册。

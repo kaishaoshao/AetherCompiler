@@ -86,4 +86,18 @@ def Aether_OpaqueType : TypeDef<Aether_Dialect, "Opaque"> {
   let assemblyFormat = "`<` $name `,` $device `>`";
 }
 
+// 5. OCP Microscaling / Blackwell 2026 前沿微缩尺度纯指数类型: !aether.fp8_e8m0fnu
+//    8-bit 无符号纯指数缩放因子 2^(e - 127)（DeepSeek-V4/V4.1, Kimi-K3.1, SafeTensors F8_E8M0 原生格式）
+def Aether_Float8E8M0FNUType : TypeDef<Aether_Dialect, "Float8E8M0FNU"> {
+  let mnemonic = "fp8_e8m0fnu";
+  let summary = "OCP MX 8-bit unsigned pure-exponent scale type (UE8M0, 2^(e-127))";
+}
+
+// 6. OCP MXFP4 / NVFP4 4-bit 浮点元素类型: !aether.fp4_e2m1fn
+//    1 sign + 2 exp + 1 mantissa，精确表示 ±{0, 0.5, 1, 1.5, 2, 3, 4, 6}（DeepSeek-V4 / Kimi-K3.1 专家权重）
+def Aether_Float4E2M1FNType : TypeDef<Aether_Dialect, "Float4E2M1FN"> {
+  let mnemonic = "fp4_e2m1fn";
+  let summary = "OCP MXFP4/NVFP4 4-bit floating-point element type (E2M1FN)";
+}
+
 #endif // AETHER_DIALECT_AETHER_AETHERTYPES_TD

@@ -83,11 +83,15 @@ static std::string elemTypeToString(Type t) {
   if (t.isF16()) return "f16";
   if (t.isBF16()) return "bf16";
   if (llvm::isa<Float8E4M3FNType>(t)) return "f8e4m3fn";
+  if (llvm::isa<Float8E5M2Type>(t)) return "f8e5m2";
+  if (llvm::isa<aether::Float8E8M0FNUType>(t)) return "fp8_e8m0fnu";
+  if (llvm::isa<aether::Float4E2M1FNType>(t)) return "fp4_e2m1fn";
   if (t.isInteger(64)) return "i64";
   if (t.isInteger(32)) return "i32";
   if (auto it = llvm::dyn_cast<IntegerType>(t)) {
     if (it.getWidth() == 8 && it.isUnsigned()) return "u8";
     if (it.getWidth() == 8) return "i8";
+    if (it.getWidth() == 4) return "i4";
     if (it.getWidth() == 1) return "bool";
   }
   return "f32";
@@ -156,11 +160,19 @@ static Type parseElementType(MLIRContext *ctx, const std::string &dtype) {
   if (dtype == "f32") return b.getF32Type();
   if (dtype == "f16") return b.getF16Type();
   if (dtype == "bf16") return b.getBF16Type();
-  if (dtype == "f8e4m3fn" || dtype == "fp8") return Float8E4M3FNType::get(ctx);
+  if (dtype == "f8e4m3fn" || dtype == "fp8_e4m3fn" || dtype == "fp8")
+    return Float8E4M3FNType::get(ctx);
+  if (dtype == "f8e5m2" || dtype == "fp8_e5m2")
+    return Float8E5M2Type::get(ctx);
+  if (dtype == "fp8_e8m0fnu" || dtype == "f8e8m0fnu" || dtype == "ue8m0")
+    return aether::Float8E8M0FNUType::get(ctx);
+  if (dtype == "fp4_e2m1fn" || dtype == "f4e2m1fn" || dtype == "fp4")
+    return aether::Float4E2M1FNType::get(ctx);
   if (dtype == "i64") return b.getI64Type();
   if (dtype == "i32") return b.getI32Type();
   if (dtype == "i8") return b.getI8Type();
   if (dtype == "u8") return IntegerType::get(ctx, 8, IntegerType::Unsigned);
+  if (dtype == "i4") return b.getIntegerType(4);
   if (dtype == "bool") return b.getI1Type();
   throw std::invalid_argument("Unsupported dtype: " + dtype);
 }
@@ -438,6 +450,16 @@ struct PyGraphBuilder {
     auto outTy = makeTensorType(outDims, dtype, devKind, devId);
     return pushValue(builder.create<aether::MatmulOp>(
         makeLoc(file, line), outTy, values.at(lhs), values.at(rhs)));
+  }
+
+  size_t emitGroupedMatmul(size_t lhs, size_t rhs, size_t expertOffsets,
+                           const std::vector<std::string> &outDims,
+                           const std::string &dtype, const std::string &devKind,
+                           int devId, const std::string &file, int line) {
+    auto outTy = makeTensorType(outDims, dtype, devKind, devId);
+    return pushValue(builder.create<aether::GroupedMatmulOp>(
+        makeLoc(file, line), outTy, values.at(lhs), values.at(rhs),
+        values.at(expertOffsets)));
   }
 
   size_t emitRMSNorm(size_t x, size_t w, float eps,
@@ -1286,6 +1308,7 @@ NB_MODULE(_core, m) {
       .def("emit_reduce_sum", &PyGraphBuilder::emitReduceSum)
       .def("emit_cast", &PyGraphBuilder::emitCast)
       .def("emit_matmul", &PyGraphBuilder::emitMatmul)
+      .def("emit_grouped_matmul", &PyGraphBuilder::emitGroupedMatmul)
       .def("emit_rms_norm", &PyGraphBuilder::emitRMSNorm)
       .def("emit_layer_norm", &PyGraphBuilder::emitLayerNorm)
       .def("emit_conv1d", &PyGraphBuilder::emitConv1d)

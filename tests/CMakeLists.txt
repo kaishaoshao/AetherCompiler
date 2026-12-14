@@ -15,6 +15,7 @@ if(FILECHECK_BIN)
     opt_elim_identity_and_transpose
     collective_all_reduce
     cond_and_while
+    frontier_2026_types_and_grouped_matmul
   )
   foreach(_t ${_positive_mlir_tests})
     add_test(
@@ -26,6 +27,7 @@ if(FILECHECK_BIN)
   set(_opt_pipeline_tests
     opt_fold_weight_transpose
     opt_fuse_horizontal_matmul
+    opt_fold_quant_transpose
   )
   foreach(_t ${_opt_pipeline_tests})
     add_test(
@@ -69,6 +71,7 @@ if(FILECHECK_BIN)
     verify_invalid_call
     verify_invalid_cond
     neg_assume_contradiction
+    verify_invalid_grouped_matmul
   )
   foreach(_t ${_negative_mlir_tests})
     if(_t STREQUAL "validate_device_mismatch")

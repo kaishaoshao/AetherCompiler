@@ -47,6 +47,8 @@ def dequantize_reference(
 
     支持：
       - `fp8_block`      : Qwen3-FP8 / DeepSeek-V3 官方 2D 块量化 FP8 E4M3FN (`weight * repeat_2d(scale_inv)`)
+      - `fp8_ue8m0`      : DeepSeek-V4 / V4.1 官方 2D 块量化 FP8 E4M3FN + OCP UE8M0 (`F8_E8M0` / `u8` 2^(e-127))
+      - `mxfp4`          : OCP Microscaling MXFP4 (`fp4_e2m1fn` 打包于 `u8` + `fp8_e8m0fnu` 按 group_k=32 缩放)
       - `awq_int4`       : AutoAWQ / Qwen2.5-AWQ 官方 GEMM INT4 打包格式 (`[0, 2, 4, 6, 1, 3, 5, 7]` 交织解包)
       - `symmetric_int8` : W8 对称按通道/分组量化 (`qweight.float() * scales`)
       - `affine_int4`    : 通用非对称分组 INT4 量化 (`(qweight - zeros) * scales`)
@@ -55,13 +57,44 @@ def dequantize_reference(
 
     target_dt = out_dtype or torch.float32
 
-    if scheme == "fp8_block":
+    def _decode_ue8m0_scales(sc_tensor: torch.Tensor) -> torch.Tensor:
+        if sc_tensor.dtype == torch.uint8:
+            return torch.pow(2.0, sc_tensor.float() - 127.0)
+        # PyTorch 2.14+ 原生 torch.float8_e8m0fnu 调用 .float() 即精确解码为 2^(e - 127)
+        return sc_tensor.float()
+
+    if scheme in ("fp8_block", "fp8_ue8m0"):
         # qweight: [out, in] float8_e4m3fn; scales: [ceil(out/bh), ceil(in/bw)]
         bh, bw = int(group_shape[0]), int(group_shape[1])
         out_f, in_f = qweight.shape
-        sc = scales.float().repeat_interleave(bh, dim=0).repeat_interleave(bw, dim=1)
+        sc_f32 = _decode_ue8m0_scales(scales) if scheme == "fp8_ue8m0" else scales.float()
+        sc = sc_f32.repeat_interleave(bh, dim=0).repeat_interleave(bw, dim=1)
         sc = sc[:out_f, :in_f]
         return (qweight.float() * sc).to(target_dt)
+
+    if scheme == "mxfp4":
+        # OCP MXFP4 E2M1FN 4-bit 浮点查找表：低 4 位为偶元素，高 4 位为奇元素
+        lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=qweight.device,
+            dtype=torch.float32,
+        )
+        if qweight.dtype == torch.uint8:
+            lo = (qweight & 0x0F).long()
+            hi = ((qweight >> 4) & 0x0F).long()
+            nibbles = torch.stack([lo, hi], dim=-1).reshape(*qweight.shape[:-1], qweight.shape[-1] * 2)
+            vals = lut[nibbles]
+        elif qweight.dtype in (torch.int8, torch.int16, torch.int32, torch.int64):
+            vals = lut[(qweight.long() & 0x0F)]
+        else:
+            vals = qweight.float()
+
+        sc_f32 = _decode_ue8m0_scales(scales)
+        group_k = int(group_shape[-1]) if group_shape else 32
+        sc_full = sc_f32.repeat_interleave(group_k, dim=-1)[..., : vals.shape[-1]]
+        if len(group_shape) >= 2 and int(group_shape[-2]) > 1:
+            sc_full = sc_full.repeat_interleave(int(group_shape[-2]), dim=-2)[..., : vals.shape[-2], :]
+        return (vals * sc_full).to(target_dt)
 
     if scheme == "awq_int4":
         # AutoAWQ GEMM pack order: 8 个 4-bit 打包进 1 个 int32，位序为 [0, 2, 4, 6, 1, 3, 5, 7]
@@ -262,6 +295,24 @@ class AetherTorchInterpreter:
                 f"Strict aether.matmul batch mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
             )
             return [torch.matmul(args[0], args[1])]
+
+        if op.name == "aether.grouped_matmul":
+            lhs, rhs, offsets = args[0], args[1], args[2]
+            assert lhs.ndim == 2 and rhs.ndim == 3 and offsets.ndim == 1
+            m_tot, k_dim = lhs.shape
+            n_exp, k_rhs, n_dim = rhs.shape
+            assert k_dim == k_rhs and offsets.shape[0] == n_exp + 1
+            offs = [int(v) for v in offsets.detach().cpu().tolist()]
+            assert offs[0] == 0 and offs[-1] == m_tot, (
+                f"Invalid expert_offsets bounds: first={offs[0]}, last={offs[-1]}, M={m_tot}"
+            )
+            out = torch.empty((m_tot, n_dim), dtype=lhs.dtype, device=lhs.device)
+            for e in range(n_exp):
+                s, t = offs[e], offs[e + 1]
+                assert t >= s, f"expert_offsets must be non-decreasing at expert {e}: {s} -> {t}"
+                if t > s:
+                    out[s:t] = torch.matmul(lhs[s:t], rhs[e])
+            return [out]
 
         if op.name == "aether.rms_norm":
             x, w = args[0], args[1]

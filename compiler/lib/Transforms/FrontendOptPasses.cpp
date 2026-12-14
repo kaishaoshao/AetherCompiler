@@ -191,11 +191,86 @@ struct FoldWeightTransposePattern : public OpRewritePattern<TransposeOp> {
   }
 };
 
+struct FoldQuantDequantizeTransposePattern : public OpRewritePattern<TransposeOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(TransposeOp op, PatternRewriter &rewriter) const override {
+    auto perm = op.getPerm();
+    if (perm.size() != 2 || perm[0] != 1 || perm[1] != 0)
+      return failure();
+
+    auto deqOp = op.getInput().getDefiningOp<QuantDequantizeOp>();
+    if (!deqOp || deqOp.getZeros())
+      return failure();
+
+    StringRef scheme = deqOp.getScheme();
+    if (scheme != "fp8_block" && scheme != "fp8_ue8m0")
+      return failure();
+
+    auto gs = deqOp.getGroupShape();
+    if (gs.size() != 2)
+      return failure();
+
+    auto qwExt = deqOp.getQweight().getDefiningOp<ConstantExternalOp>();
+    auto scExt = deqOp.getScales().getDefiningOp<ConstantExternalOp>();
+    if (!qwExt || !scExt)
+      return failure();
+
+    auto qwTy = cast<aether::TensorType>(qwExt.getResult().getType());
+    auto scTy = cast<aether::TensorType>(scExt.getResult().getType());
+    auto qwDims = qwTy.getShape().getDims();
+    auto scDims = scTy.getShape().getDims();
+    if (qwDims.size() != 2 || scDims.size() != 2)
+      return failure();
+
+    MLIRContext *ctx = rewriter.getContext();
+    auto qwTransShape = aether::sh::ShapeAttr::get(ctx, {qwDims[1], qwDims[0]});
+    auto scTransShape = aether::sh::ShapeAttr::get(ctx, {scDims[1], scDims[0]});
+    auto qwTransTy = aether::TensorType::get(
+        ctx, qwTransShape, qwTy.getElementType(), qwTy.getDevice(), qwTy.getMetadata());
+    auto scTransTy = aether::TensorType::get(
+        ctx, scTransShape, scTy.getElementType(), scTy.getDevice(), scTy.getMetadata());
+
+    std::string qwFolded = qwExt.getWeightName().str() + "#transpose_1_0";
+    std::string scFolded = scExt.getWeightName().str() + "#transpose_1_0";
+
+    if (auto mod = op->getParentOfType<ModuleOp>()) {
+      auto permAttr = rewriter.getDenseI64ArrayAttr({1, 0});
+      SmallVector<NamedAttribute> qwPlan = {
+          rewriter.getNamedAttr("dst", rewriter.getStringAttr(qwFolded)),
+          rewriter.getNamedAttr("op", rewriter.getStringAttr("transpose")),
+          rewriter.getNamedAttr("perm", permAttr),
+          rewriter.getNamedAttr(
+              "sources", rewriter.getArrayAttr({rewriter.getStringAttr(qwExt.getWeightName())})),
+      };
+      appendWeightPlanEntry(mod, rewriter.getDictionaryAttr(qwPlan));
+
+      SmallVector<NamedAttribute> scPlan = {
+          rewriter.getNamedAttr("dst", rewriter.getStringAttr(scFolded)),
+          rewriter.getNamedAttr("op", rewriter.getStringAttr("transpose")),
+          rewriter.getNamedAttr("perm", permAttr),
+          rewriter.getNamedAttr(
+              "sources", rewriter.getArrayAttr({rewriter.getStringAttr(scExt.getWeightName())})),
+      };
+      appendWeightPlanEntry(mod, rewriter.getDictionaryAttr(scPlan));
+    }
+
+    auto qwNew = rewriter.create<ConstantExternalOp>(
+        qwExt.getLoc(), qwTransTy, rewriter.getStringAttr(qwFolded));
+    auto scNew = rewriter.create<ConstantExternalOp>(
+        scExt.getLoc(), scTransTy, rewriter.getStringAttr(scFolded));
+    SmallVector<int64_t> gsTrans = {gs[1], gs[0]};
+    rewriter.replaceOpWithNewOp<QuantDequantizeOp>(
+        op, op.getResult().getType(), qwNew.getResult(), scNew.getResult(), Value(),
+        deqOp.getSchemeAttr(), deqOp.getBitsAttr(), rewriter.getDenseI64ArrayAttr(gsTrans));
+    return success();
+  }
+};
+
 struct FoldExternalWeightTransposePass
     : public aether::impl::FoldExternalWeightTransposeBase<FoldExternalWeightTransposePass> {
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<FoldWeightTransposePattern>(&getContext());
+    patterns.add<FoldWeightTransposePattern, FoldQuantDequantizeTransposePattern>(&getContext());
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
   }

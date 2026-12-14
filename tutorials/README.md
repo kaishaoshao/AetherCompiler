@@ -46,7 +46,7 @@
 
 ---
 
-## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch15 + 附录）
+## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch16 + 附录）
 
 | 章节 | 内容与核心产物 | 状态 |
 | :---: | :--- | :---: |
@@ -55,4 +55,5 @@
 | **Ch13** | [13.1 节：商业 ABI 版本化、`aether.weight_plan`、真单源直连构图与 `aether.call`](ch13-commercial-abi-packer-direct-builder/01-weight-plan-abi-direct-builder-and-call.md) | `[已验证]` |
 | **Ch14** | [14.1 节：`.aetherbc` 芯片选型分析器、源码高亮诊断、缓存配额与 ASan/UBSan 封版](ch14-codesign-analyzer-diagnostics-asan/01-aetherbc-codesign-analyzer-and-hardening.md) | `[已验证]` |
 | **Ch15** | [15.1 节：进阶 IR——`cond`/`while` 控制流、L0 `assume` 约束、自动混合精度与黑盒自动切图](ch15-control-flow-constraints-and-partitioning/01-cond-while-assume-and-hybrid-partitioning.md) | `[已验证]` |
+| **Ch16** | [2026 前沿原语：`!aether.fp8_e8m0fnu` / `!aether.fp4_e2m1fn`、量化转置穿透折叠与 3D `aether.grouped_matmul`](ch16-frontier-2026-microscaling-and-grouped-matmul/README.md) | `[已验证]` |
 | **附录 A** | [工程师 30 分钟扩展速查手册（新模型 / 新算子 / 新 Pass / 新 NPU 后端 SOP）](APPENDIX_A_NEW_MODEL_PLAYBOOK.md) | `[已验证]` |

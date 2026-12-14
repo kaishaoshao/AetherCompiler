@@ -11,7 +11,7 @@ flowchart LR
     IN["Input IR<br/>(aether_r + aether)"] --> C0["SimplifyWithConstraints<br/>校矛盾 + 整除/上下界归约"]
     C0 --> S1["LegalizeRelaxedOps<br/>100% 消除 aether_r"]
     S1 --> OPT{"是否开启<br/>--aether-opt-pipeline?"}
-    OPT -- "是" --> F1["FoldExternalWeightTranspose<br/>写 aether.weight_plan(transpose)"]
+    OPT -- "是" --> F1["FoldExternalWeightTranspose（含穿透 `aether.quant.dequantize` 同步折叠量化权重与 `UE8M0` scale 并交换 `group_shape` 的 `FoldQuantDequantizeTransposePattern`）<br/>写 aether.weight_plan(transpose)"]
     F1 --> F2["FuseHorizontalMatmul<br/>QKV/Gate+Up 合并 + 写 weight_plan(concat)"]
     F2 --> S2
     OPT -- "否" --> S2["EliminateIdentityOps<br/>消冗余 Broadcast/Reshape/Cast/Scale/Transpose"]

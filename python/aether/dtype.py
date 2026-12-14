@@ -14,6 +14,8 @@ class DType(str, Enum):
     bf16 = "bf16"
     fp8_e4m3fn = "fp8_e4m3fn"
     fp8_e5m2 = "fp8_e5m2"
+    fp8_e8m0fnu = "fp8_e8m0fnu"
+    fp4_e2m1fn = "fp4_e2m1fn"
     i64 = "i64"
     i32 = "i32"
     i8 = "i8"
@@ -29,6 +31,8 @@ class DType(str, Enum):
             DType.bf16: 2.0,
             DType.fp8_e4m3fn: 1.0,
             DType.fp8_e5m2: 1.0,
+            DType.fp8_e8m0fnu: 1.0,
+            DType.fp4_e2m1fn: 0.5,
             DType.i64: 8.0,
             DType.i32: 4.0,
             DType.i8: 1.0,

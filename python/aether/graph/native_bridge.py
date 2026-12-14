@@ -67,6 +67,8 @@ def try_load_native_core():
 def _dtype_to_cpp(dtype: DType) -> str:
     if dtype == DType.fp8_e4m3fn:
         return "f8e4m3fn"
+    if dtype == DType.fp8_e5m2:
+        return "f8e5m2"
     return dtype.value
 
 
@@ -193,6 +195,22 @@ def emit_op_to_native_builder(
         return [
             gb.emit_matmul(
                 ins[0], ins[1], _dims_to_cpp(ty), _dtype_to_cpp(ty.dtype), ty.device.kind, ty.device.id, f_name, f_line
+            )
+        ]
+    if op_name == "aether.grouped_matmul":
+        ty = result_types[0]
+        assert isinstance(ty, TensorType)
+        return [
+            gb.emit_grouped_matmul(
+                ins[0],
+                ins[1],
+                ins[2],
+                _dims_to_cpp(ty),
+                _dtype_to_cpp(ty.dtype),
+                ty.device.kind,
+                ty.device.id,
+                f_name,
+                f_line,
             )
         ]
     if op_name == "aether.rms_norm":

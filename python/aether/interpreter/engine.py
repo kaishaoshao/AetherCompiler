@@ -298,6 +298,68 @@ class AetherInterpreter:
             return [_ref_reduce(args[0], int(op.attrs["axis"]), bool(op.attrs.get("keepdims", True)), False)]
         if op.name == "aether.matmul":
             return [ref_matmul(args[0], args[1])]
+        if op.name == "aether.grouped_matmul":
+            lhs, rhs, offsets = args[0], args[1], args[2]
+            m_tot, k_dim = lhs.shape
+            n_exp, k_rhs, n_dim = rhs.shape
+            assert k_dim == k_rhs and offsets.shape == (n_exp + 1,)
+            offs = [int(round(v)) for v in offsets.data]
+            assert offs[0] == 0 and offs[-1] == m_tot
+            out_data = [0.0] * (m_tot * n_dim)
+            for e in range(n_exp):
+                s, t = offs[e], offs[e + 1]
+                for row in range(s, t):
+                    for col in range(n_dim):
+                        acc = 0.0
+                        l_base = row * k_dim
+                        r_base = e * k_dim * n_dim + col
+                        for kk in range(k_dim):
+                            acc += lhs.data[l_base + kk] * rhs.data[r_base + kk * n_dim]
+                        out_data[row * n_dim + col] = acc
+            return [RefTensor(out_data, (m_tot, n_dim))]
+        if op.name == "aether.quant.dequantize":
+            qw, sc = args[0], args[1]
+            scheme = str(op.attrs["scheme"])
+            gs = [int(x) for x in op.attrs.get("group_shape", [1, 32])]
+            if scheme in ("fp8_block", "fp8_ue8m0"):
+                bh, bw = gs[0], gs[1]
+                out_f, in_f = qw.shape
+                sc_h, sc_w = sc.shape
+                out_data = []
+                for r in range(out_f):
+                    sr = min(r // bh, sc_h - 1)
+                    for c in range(in_f):
+                        sc_c = min(c // bw, sc_w - 1)
+                        sv = sc.data[sr * sc_w + sc_c]
+                        if scheme == "fp8_ue8m0":
+                            sv = 2.0 ** (float(sv) - 127.0)
+                        out_data.append(float(qw.data[r * in_f + c]) * float(sv))
+                return [RefTensor(out_data, (out_f, in_f))]
+            if scheme == "mxfp4":
+                lut = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+                gk = gs[-1]
+                out_f = qw.shape[0]
+                packed_w = qw.shape[1]
+                res_ty = op.result_types[0]
+                in_f = int(res_ty.shape[1].value)
+                packed = (packed_w * 2 == in_f)
+                sc_w = sc.shape[1]
+                out_data = []
+                for r in range(out_f):
+                    row_vals: list[float] = []
+                    if packed:
+                        for b_idx in range(packed_w):
+                            byte_v = int(qw.data[r * packed_w + b_idx]) & 0xFF
+                            row_vals.append(lut[byte_v & 0x0F])
+                            row_vals.append(lut[(byte_v >> 4) & 0x0F])
+                    else:
+                        for c in range(in_f):
+                            row_vals.append(lut[int(qw.data[r * in_f + c]) & 0x0F])
+                    for c in range(in_f):
+                        sv = 2.0 ** (float(sc.data[r * sc_w + min(c // gk, sc_w - 1)]) - 127.0)
+                        out_data.append(row_vals[c] * sv)
+                return [RefTensor(out_data, (out_f, in_f))]
+            raise NotImplementedError(f"AetherInterpreter quant.dequantize scheme '{scheme}' not implemented")
         if op.name == "aether.rms_norm":
             return [ref_rms_norm(args[0], args[1], float(op.attrs["eps"]))]
         if op.name == "aether.layer_norm":

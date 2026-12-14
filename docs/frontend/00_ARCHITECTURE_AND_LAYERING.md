@@ -1,6 +1,6 @@
 # 00. Aether Frontend 总体架构与严格模块化分层规范
 
-> **状态**：正式实装版（**v1.1** · 对应 `dev/frontend` 全栈实测状态：`CTest 22/22` + `Clang-19 ASan/UBSan 22/22` + `Pytest 54/54` + 8 套真实模型 + `Ch00`–`Ch15` 教程）
+> **状态**：正式实装版（**v1.2** · 对应 `dev/frontend` 全栈实测状态：`CTest 25/25` + `Clang-19 ASan/UBSan 25/25` + 8 套本地真实模型 + 5 套 2026 旗舰模型 Blackwell GPU 实测 + `Ch00`–`Ch16` 教程）
 > **适用分支**：`dev/frontend`（从零独立开发，不受历史实验分支约束）
 > **核心使命**：将来自不同入口的 AI 模型（白盒 `aether.nn`/`aether.graph` 与黑盒 `torch.export`/`ONNX`）统一下沉到一个**强类型、符号化、硬件无关、可解释执行、ABI 版本化**的标准图 IR 契约层（`aether` 方言 / `.aetherbc` 字节码），为未来未知的 NPU 中后端提供零返工的稳定输入。
 
@@ -16,7 +16,7 @@
 2. **真单源直连构图（Single Source of Truth）**：Python `Graph(..., native_direct=True)` 在构图期直接驱动 C++ MLIR-19 `mlir::OpBuilder` 发射节点，并通过 `PyGraphBuilder::exportArtifact` 在 C++ 侧克隆 `ModuleOp` 执行 Pass 与导出，彻底消除双轨漂移与二次翻译开销。
 3. **显式语义与零隐式魔法**：广播、跨设备传输（`aether.transfer`）、多卡集合通信（`aether.collective.*`）、状态修改副作用（`!aether.chain`）、控制流区域（`aether.cond`/`aether.while`）与权重重排计划（`aether.weight_plan`）全部在 Layer 1 显式建模。
 4. **单向依赖隔离（Strict One-Way Dependency DAG）**：中后端参考模板（`compiler/lib/Conversion/AetherToLinalg/`）严格单向依赖 `AetherDialect`，前端 L0–L4 与 `bindings/` 对中后端实现零反向依赖。
-5. **教程化与商业验证双闭环**：每一层代码均配套逐行精讲教程（`Ch00`–`Ch15` + 附录 A）与全自动 CTest / ASan+UBSan / Pytest / 200 轮 Fuzz / 8 套真实权重 Golden 对拍门禁。
+5. **教程化与商业验证双闭环**：每一层代码均配套逐行精讲教程（`Ch00`–`Ch16` + 附录 A）与全自动 CTest / ASan+UBSan / Pytest / 200 轮 Fuzz / 真实权重 Golden 对拍门禁。
 
 ---
 
@@ -102,5 +102,5 @@ AetherCompiler/
 │   ├── target/                             # TargetSpec 虚拟芯片画像 · analyzer.py(.aetherbc 芯片选型分析器)
 │   ├── diagnostics.py · cache.py · cli.py  # 源码高亮诊断 · LRU/ABI 磁盘缓存 · aether-compile CLI
 ├── tests/{mlir, python}/                   # 22 项 CTest (含 FileCheck/Contract) + 54 项 Pytest
-└── tutorials/                              # 四卷本全栈实战教程（Ch00–Ch15 + 附录 A）
+└── tutorials/                              # 四卷本全栈实战教程（Ch00–Ch16 + 附录 A）
 ```

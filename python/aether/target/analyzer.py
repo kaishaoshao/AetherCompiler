@@ -18,16 +18,20 @@ from typing import Any, Mapping
 
 from aether.target.spec import TARGET_PRESETS, VIRTUAL_NPU_V0, TargetSpec
 
-_DTYPE_BYTES: dict[str, int] = {
-    "f32": 4,
-    "f16": 2,
-    "bf16": 2,
-    "f8e4m3fn": 1,
-    "i64": 8,
-    "i32": 4,
-    "i8": 1,
-    "u8": 1,
-    "bool": 1,
+_DTYPE_BYTES: dict[str, float] = {
+    "f32": 4.0,
+    "f16": 2.0,
+    "bf16": 2.0,
+    "f8e4m3fn": 1.0,
+    "f8e5m2": 1.0,
+    "fp8_e8m0fnu": 1.0,
+    "fp4_e2m1fn": 0.5,
+    "i64": 8.0,
+    "i32": 4.0,
+    "i8": 1.0,
+    "u8": 1.0,
+    "i4": 0.5,
+    "bool": 1.0,
 }
 
 
@@ -219,6 +223,16 @@ def _analyze_graph_desc(
             m, k, n = l_shp[-2], l_shp[-1], r_shp[-1]
             flops_cat["matmul"] += 2 * batch * m * k * n
             activation_rw_bytes += _nbytes(val_info[operands[0]], bindings) + _nbytes(results[0], bindings)
+        elif name == "aether.grouped_matmul":
+            l_shp = _eval_shape(val_info[operands[0]], bindings)
+            r_shp = _eval_shape(val_info[operands[1]], bindings)
+            m, k, n = l_shp[0], l_shp[1], r_shp[2]
+            flops_cat["moe"] = flops_cat.get("moe", 0) + 2 * m * k * n
+            activation_rw_bytes += (
+                _nbytes(val_info[operands[0]], bindings)
+                + _nbytes(val_info[operands[2]], bindings)
+                + _nbytes(results[0], bindings)
+            )
         elif name == "aether.conv1d":
             x_shp = _eval_shape(val_info[operands[0]], bindings)
             w_shp = _eval_shape(val_info[operands[1]], bindings)

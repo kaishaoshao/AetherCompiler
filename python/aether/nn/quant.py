@@ -28,6 +28,8 @@ class FP8BlockLinear(Module):
         *,
         block_size: tuple[int, int] = (128, 128),
         act_dtype: DType = DType.f32,
+        scale_dtype: DType | None = None,
+        scheme: str | None = None,
         device: DeviceRef | None = None,
     ):
         dev = device or DeviceRef.NPU(0)
@@ -35,13 +37,17 @@ class FP8BlockLinear(Module):
         self.out_features = out_features
         self.block_size = block_size
         self.act_dtype = act_dtype
+        self.scale_dtype = scale_dtype or act_dtype
+        self.scheme = scheme or (
+            "fp8_ue8m0" if self.scale_dtype == DType.fp8_e8m0fnu else "fp8_block"
+        )
 
         bh, bw = block_size
         sh = math.ceil(out_features / bh)
         sw = math.ceil(in_features / bw)
 
         self.qweight = Weight(weight_name, DType.fp8_e4m3fn, (out_features, in_features), device=dev)
-        self.scale_inv = Weight(scale_inv_name, act_dtype, (sh, sw), device=dev)
+        self.scale_inv = Weight(scale_inv_name, self.scale_dtype, (sh, sw), device=dev)
         self.bias = Weight(bias_name, act_dtype, (out_features,), device=dev) if bias_name else None
 
     def forward(self, x: TensorValue) -> TensorValue:
@@ -51,7 +57,7 @@ class FP8BlockLinear(Module):
             qw,
             sc,
             None,
-            scheme="fp8_block",
+            scheme=self.scheme,
             bits=8,
             group_shape=list(self.block_size),
             out_shape=(self.out_features, self.in_features),
@@ -115,3 +121,111 @@ class AWQInt4Linear(Module):
         if self.bias is not None:
             y = ops.add(y, ops.constant_external(self.bias))
         return y
+
+
+class MXFP4Linear(Module):
+    """OCP Microscaling MXFP4 (`fp4_e2m1fn` + `fp8_e8m0fnu`, group=32) 量化线性层。
+
+    直接匹配 DeepSeek-V4 / DeepSeek-V4.1 / Kimi-K3.1 / NVIDIA Blackwell 原生 MXFP4 权重契约：
+      - qweight : `[out_features, in_features // 2]` (`u8` 打包，每字节低/高 4-bit 各存 1 个 E2M1FN 元素)
+                  或逻辑声明 `[out_features, in_features]` (`fp4_e2m1fn`)；
+      - scales  : `[out_features, ceil(in_features / group_size)]` (`fp8_e8m0fnu` 纯指数 2^(e-127))。
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        weight_name: str,
+        scale_name: str,
+        bias_name: str | None = None,
+        *,
+        group_size: int = 32,
+        packed_u8: bool = True,
+        act_dtype: DType = DType.bf16,
+        device: DeviceRef | None = None,
+    ):
+        if packed_u8 and in_features % 2 != 0:
+            raise ValueError(f"MXFP4 packed_u8 requires even in_features, got {in_features}")
+        dev = device or DeviceRef.NPU(0)
+        self.in_features = in_features
+        self.out_features = out_features
+        self.group_size = group_size
+        self.act_dtype = act_dtype
+
+        qw_dtype = DType.u8 if packed_u8 else DType.fp4_e2m1fn
+        qw_shape = (out_features, in_features // 2) if packed_u8 else (out_features, in_features)
+        sc_shape = (out_features, math.ceil(in_features / group_size))
+
+        self.qweight = Weight(weight_name, qw_dtype, qw_shape, device=dev)
+        self.scales = Weight(scale_name, DType.fp8_e8m0fnu, sc_shape, device=dev)
+        self.bias = Weight(bias_name, act_dtype, (out_features,), device=dev) if bias_name else None
+
+    def forward(self, x: TensorValue) -> TensorValue:
+        qw = ops.constant_external(self.qweight)
+        sc = ops.constant_external(self.scales)
+        w_deq = ops.quant_dequantize(
+            qw,
+            sc,
+            None,
+            scheme="mxfp4",
+            bits=4,
+            group_shape=[1, self.group_size],
+            out_shape=(self.out_features, self.in_features),
+            out_dtype=self.act_dtype,
+        )
+        y = ops.matmul(x, ops.transpose(w_deq, [1, 0]))
+        if self.bias is not None:
+            y = ops.add(y, ops.constant_external(self.bias))
+        return y
+
+
+class GroupedExpertSwiGLU(Module):
+    """基于 `aether.grouped_matmul` 的 3D 融合专家 MoE SwiGLU 模块（直接匹配 Qwen4-35B-A3B 布局）。
+
+    SafeTensors 权重原生布局（无需拆分 256 个独立权重名！）：
+      - `gate_up_proj`: `[num_experts, 2 * intermediate_size, hidden_size]`
+      - `down_proj`   : `[num_experts, hidden_size, intermediate_size]`
+    前端构图时显式表达 `transpose([0, 2, 1]) + grouped_matmul`，L3 `FoldExternalWeightTransposePass`
+    会自动将 3D 转置折叠进 `aether.weight_plan`，实现零运行时转置开销！
+    """
+
+    def __init__(
+        self,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        gate_up_name: str,
+        down_name: str,
+        *,
+        dtype: DType = DType.bf16,
+        transposed_weights: bool = True,
+        device: DeviceRef | None = None,
+    ):
+        dev = device or DeviceRef.NPU(0)
+        self.num_experts = num_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.transposed_weights = transposed_weights
+
+        if transposed_weights:
+            gu_shape = (num_experts, 2 * intermediate_size, hidden_size)
+            dn_shape = (num_experts, hidden_size, intermediate_size)
+        else:
+            gu_shape = (num_experts, hidden_size, 2 * intermediate_size)
+            dn_shape = (num_experts, intermediate_size, hidden_size)
+
+        self.gate_up = Weight(gate_up_name, dtype, gu_shape, device=dev)
+        self.down = Weight(down_name, dtype, dn_shape, device=dev)
+
+    def forward(self, routed_x: TensorValue, expert_offsets: TensorValue) -> TensorValue:
+        w_gu = ops.constant_external(self.gate_up)
+        w_dn = ops.constant_external(self.down)
+        if self.transposed_weights:
+            w_gu = ops.transpose(w_gu, [0, 2, 1])
+            w_dn = ops.transpose(w_dn, [0, 2, 1])
+        gu = ops.grouped_matmul(routed_x, w_gu, expert_offsets)
+        gate = ops.slice_axis(gu, axis=1, start=0, end=self.intermediate_size)
+        up = ops.slice_axis(gu, axis=1, start=self.intermediate_size, end=2 * self.intermediate_size)
+        hidden = ops.mul(ops.silu(gate), up)
+        return ops.grouped_matmul(hidden, w_dn, expert_offsets)
