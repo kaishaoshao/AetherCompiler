@@ -46,7 +46,7 @@
 
 ---
 
-## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch18 + 附录）
+## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch19 + 附录）
 
 | 章节 | 内容与核心产物 | 状态 |
 | :---: | :--- | :---: |
@@ -58,4 +58,5 @@
 | **Ch16** | [2026 前沿原语：`!aether.fp8_e8m0fnu` / `!aether.fp4_e2m1fn`、量化转置穿透折叠与 3D `aether.grouped_matmul`](ch16-frontier-2026-microscaling-and-grouped-matmul/README.md) | `[已验证]` |
 | **Ch17** | [前后端零依赖交接闭环：`.aetherbc` → `AetherToLinalg` → LLVM x86_64 `.so` 真机执行](ch17-midend-handoff-and-llvm-cpu-execution/README.md) | `[已验证]` |
 | **Ch18** | [商业级服务 IR：Paged KV-Cache 连续批处理、投机回滚、多租户 LoRA 与 50-Op `torch.export` / 42-Op ONNX](ch18-production-serving-paged-kv-lora-and-importers/README.md) | `[已验证]` |
+| **Ch19** | [独立中后端：`.aetherbc` → RISC-V 64-bit（`RV64GC` QEMU 真机执行 + `RV64GCV` RVV 1.0 向量化）](ch19-riscv64-rvv-midend-backend/README.md) | `[已验证]` |
 | **附录 A** | [工程师 30 分钟扩展速查手册（新模型 / 新算子 / 新 Pass / 新 NPU 后端 SOP）](APPENDIX_A_NEW_MODEL_PLAYBOOK.md) | `[已验证]` |

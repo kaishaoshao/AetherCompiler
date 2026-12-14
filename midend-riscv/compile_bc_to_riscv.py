@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Standalone RISC-V 64-bit (`rv64gc` & `rv64gcv` RVV 1.0) Midend Compiler Driver.
+
+ZERO dependency on Python `aether` SDK or PyTorch!
+Consumes ONLY a frozen `.aetherbc` (ABI v1.0) contract and compiles it all the way to:
+  1. `<name>.linalg.mlir`       : Standard MLIR `func + tensor + linalg + scf`
+  2. `<name>.llvm.mlir`         : Bufferized LLVM Dialect with `_mlir_ciface_*`
+  3. `<name>.ll`                : Standard LLVM IR
+  4. `<name>.<arch>.s`          : Human-readable RISC-V 64-bit Assembly (w/ RVV 1.0 vector insns when arch=rv64gcv)
+  5. `<name>.<arch>.elf`        : Static self-contained RISC-V 64-bit Linux ELF executable (runnable on `qemu-riscv64`!)
+  6. `<name>.runtime_abi.json`  : Machine-readable ABI + ELF disassembly vector-instruction telemetry
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+RV_DIR = Path(__file__).resolve().parent
+RT_C = RV_DIR / "runtime" / "riscv_freestanding_rt.c"
+
+_C_DTYPE = {
+    "f32": "float",
+    "f64": "double",
+    "i64": "int64_t",
+    "i32": "int32_t",
+    "i8": "int8_t",
+}
+
+
+def _find_tool(name: str, fallback_dir: str = "/usr/lib/llvm-19/bin") -> str:
+    cand = Path(fallback_dir) / name
+    if cand.is_file():
+        return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FileNotFoundError(f"Required LLVM-19 tool '{name}' not found")
+
+
+def _find_aether_opt(explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    repo_opt = RV_DIR.parent / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt"
+    if repo_opt.is_file():
+        return str(repo_opt)
+    found = shutil.which("aether-opt")
+    if found:
+        return found
+    raise FileNotFoundError("aether-opt not found")
+
+
+def _parse_func_abi(linalg_mlir: str) -> dict:
+    m = re.search(
+        r"func\.func\s+@([A-Za-z0-9_]+)\((.*?)\)\s*->\s*(.*?)\s*attributes\s*\{(.*?)\}\s*\{",
+        linalg_mlir,
+        re.S,
+    )
+    if not m:
+        raise ValueError("Could not locate lowered func.func in linalg MLIR")
+    fn_name, args_str, ret_str, attrs_str = m.group(1), m.group(2), m.group(3).strip(), m.group(4)
+
+    def _parse_ty(s: str) -> dict:
+        tm = re.search(r"tensor<([^>]+)>", s)
+        parts = tm.group(1).split("x")
+        return {"dims": [-1 if d == "?" else int(d) for d in parts[:-1]], "dtype": parts[-1]}
+
+    arg_types = [_parse_ty(a) for a in re.findall(r"tensor<[^>]+>", args_str)]
+    ret_types = [_parse_ty(r) for r in re.findall(r"tensor<[^>]+>", ret_str)]
+
+    weight_args: list[str] = []
+    wm = re.search(r"aether\.weight_args\s*=\s*\[(.*?)\]", attrs_str, re.S)
+    if wm:
+        weight_args = re.findall(r'"([^"]+)"', wm.group(1))
+    nm = re.search(r"aether\.num_user_inputs\s*=\s*(\d+)", attrs_str)
+    num_user = int(nm.group(1)) if nm else (len(arg_types) - len(weight_args))
+
+    return {
+        "func_name": fn_name,
+        "c_symbol": f"_mlir_ciface_{fn_name}",
+        "num_user_inputs": num_user,
+        "user_inputs": arg_types[:num_user],
+        "weight_args": [
+            {"name": wname, **wty} for wname, wty in zip(weight_args, arg_types[num_user:])
+        ],
+        "outputs": ret_types,
+    }
+
+
+def _generate_c_harness(abi: dict) -> str:
+    """Generate a tiny freestanding C harness that reads shapes & binary tensors from stdin (fd=0),
+    invokes `_mlir_ciface_<fn>(...)`, and writes binary output tensors to stdout (fd=1)."""
+    all_args = abi["user_inputs"] + abi["weight_args"] + abi["outputs"]
+    num_in_and_w = len(abi["user_inputs"]) + len(abi["weight_args"])
+
+    lines = [
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "extern void rv_read_exact(int fd, void *buf, size_t n);",
+        "extern void rv_write_exact(int fd, const void *buf, size_t n);",
+        "extern void *malloc(size_t size);",
+        "",
+    ]
+
+    # Define unique StridedMemRef structs per (dtype, rank)
+    defined = set()
+    struct_names = []
+    for spec in all_args:
+        dt = spec["dtype"]
+        rk = len(spec["dims"])
+        sname = f"MemRef_{dt}_{rk}D"
+        struct_names.append(sname)
+        if sname not in defined:
+            defined.add(sname)
+            ct = _C_DTYPE[dt]
+            lines.append(f"typedef struct {{")
+            lines.append(f"  {ct} *allocated;")
+            lines.append(f"  {ct} *aligned;")
+            lines.append(f"  int64_t offset;")
+            lines.append(f"  int64_t sizes[{max(1, rk)}];")
+            lines.append(f"  int64_t strides[{max(1, rk)}];")
+            lines.append(f"}} {sname};")
+            lines.append("")
+
+    # Declare _mlir_ciface_<fn>
+    sig_params = ", ".join(f"{sn} *arg{i}" for i, sn in enumerate(struct_names))
+    lines.append(f"extern void {abi['c_symbol']}({sig_params});")
+    lines.append("")
+    lines.append("int aether_rv_main(void) {")
+
+    # Helper macro to read shape + allocate + (if input/weight) read raw payload from stdin
+    for i, (spec, sname) in enumerate(zip(all_args, struct_names)):
+        dt = spec["dtype"]
+        ct = _C_DTYPE[dt]
+        rk = len(spec["dims"])
+        is_output = i >= num_in_and_w
+        lines.append(f"  {sname} mr{i};")
+        lines.append(f"  mr{i}.offset = 0;")
+        lines.append(f"  rv_read_exact(0, mr{i}.sizes, {rk} * sizeof(int64_t));")
+        lines.append(f"  int64_t numel{i} = 1;")
+        lines.append(f"  for (int d = {rk - 1}; d >= 0; --d) {{")
+        lines.append(f"    mr{i}.strides[d] = numel{i};")
+        lines.append(f"    numel{i} *= mr{i}.sizes[d];")
+        lines.append(f"  }}")
+        lines.append(f"  {ct} *buf{i} = ({ct} *)malloc((size_t)numel{i} * sizeof({ct}));")
+        lines.append(f"  mr{i}.allocated = buf{i}; mr{i}.aligned = buf{i};")
+        if not is_output:
+            lines.append(f"  rv_read_exact(0, buf{i}, (size_t)numel{i} * sizeof({ct}));")
+        else:
+            lines.append(f"  for (int64_t k = 0; k < numel{i}; ++k) buf{i}[k] = 0;")
+
+    call_args = ", ".join(f"&mr{i}" for i in range(len(all_args)))
+    lines.append(f"  {abi['c_symbol']}({call_args});")
+
+    for i in range(num_in_and_w, len(all_args)):
+        ct = _C_DTYPE[all_args[i]["dtype"]]
+        lines.append(f"  rv_write_exact(1, buf{i}, (size_t)numel{i} * sizeof({ct}));")
+
+    lines.append("  return 0;")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def compile_aetherbc_to_riscv(
+    bytecode_path: str | Path,
+    out_dir: str | Path,
+    *,
+    arch: str = "rv64gc",
+    vlen_bits: int = 256,
+    opt_level: str = "O3",
+    aether_opt: str | None = None,
+) -> dict:
+    """Compile frozen `.aetherbc` into a static RISC-V 64-bit ELF (`rv64gc` or `rv64gcv`)."""
+    if arch not in ("rv64gc", "rv64gcv"):
+        raise ValueError(f"Unsupported RISC-V arch '{arch}', expected 'rv64gc' or 'rv64gcv'")
+
+    bc_path = Path(bytecode_path).resolve()
+    out_root = Path(out_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    stem = bc_path.stem
+
+    aether_opt_bin = _find_aether_opt(aether_opt)
+    mlir_opt_bin = _find_tool("mlir-opt")
+    mlir_translate_bin = _find_tool("mlir-translate")
+    clang_bin = _find_tool("clang-19")
+    objdump_bin = _find_tool("llvm-objdump-19")
+
+    # Stage 1: .aetherbc -> Standard MLIR Linalg
+    linalg_path = out_root / f"{stem}.linalg.mlir"
+    res1 = subprocess.run(
+        [aether_opt_bin, str(bc_path), "--aether-to-linalg"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    linalg_path.write_text(res1.stdout, encoding="utf-8")
+    abi = _parse_func_abi(res1.stdout)
+
+    # Stage 2: MLIR-19 Bufferization + Out-Params + Loops + LLVM Dialect + C ABI
+    llvm_mlir_path = out_root / f"{stem}.llvm.mlir"
+    subprocess.run(
+        [
+            mlir_opt_bin,
+            str(linalg_path),
+            "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map",
+            "--buffer-results-to-out-params=hoist-static-allocs=false",
+            "--convert-linalg-to-loops",
+            "--expand-strided-metadata",
+            "--lower-affine",
+            "--convert-scf-to-cf",
+            "--arith-expand",
+            "--convert-math-to-llvm",
+            "--convert-arith-to-llvm",
+            "--finalize-memref-to-llvm",
+            "--llvm-request-c-wrappers",
+            "--convert-func-to-llvm",
+            "--reconcile-unrealized-casts",
+            "-o",
+            str(llvm_mlir_path),
+        ],
+        check=True,
+    )
+
+    # Stage 3: MLIR LLVM Dialect -> LLVM IR (.ll)
+    ll_path = out_root / f"{stem}.ll"
+    subprocess.run(
+        [mlir_translate_bin, "--mlir-to-llvmir", str(llvm_mlir_path), "-o", str(ll_path)],
+        check=True,
+    )
+
+    # Stage 4: LLVM IR -> RISC-V Assembly (.s) & Object (.o) + Static ELF linked with freestanding runtime!
+    harness_c = out_root / f"{stem}_harness.c"
+    harness_c.write_text(_generate_c_harness(abi), encoding="utf-8")
+
+    asm_path = out_root / f"{stem}.{arch}.s"
+    obj_path = out_root / f"{stem}.{arch}.o"
+    elf_path = out_root / f"{stem}.{arch}.elf"
+
+    rv_flags = [
+        "--target=riscv64-unknown-linux-gnu",
+        f"-march={arch}",
+        "-mabi=lp64d",
+        f"-{opt_level}",
+        "-Wno-override-module",
+    ]
+    if arch == "rv64gcv":
+        rv_flags.extend(["-mllvm", f"-riscv-v-vector-bits-min={vlen_bits}"])
+
+    # Emit RISC-V assembly for inspection / RVV telemetry
+    subprocess.run([clang_bin, *rv_flags, "-S", str(ll_path), "-o", str(asm_path)], check=True)
+    # Compile model LLVM IR to RISC-V object
+    subprocess.run([clang_bin, *rv_flags, "-c", str(ll_path), "-o", str(obj_path)], check=True)
+    # Link static RISC-V 64-bit Linux ELF (zero glibc / zero cross-gcc!)
+    subprocess.run(
+        [
+            clang_bin,
+            *rv_flags,
+            "-ffreestanding",
+            "-nostdlib",
+            "-static",
+            "-fuse-ld=lld-19",
+            str(obj_path),
+            str(harness_c),
+            str(RT_C),
+            "-o",
+            str(elf_path),
+        ],
+        check=True,
+    )
+
+    # Inspect disassembly for RVV 1.0 vector instruction telemetry
+    dis = subprocess.check_output(
+        [objdump_bin, "-d", "--mattr=+v" if arch == "rv64gcv" else "--mattr=+m,+a,+f,+d,+c", str(obj_path)],
+        text=True,
+    )
+    rvv_ops = [
+        l.strip()
+        for l in dis.splitlines()
+        if re.search(r"\b(vsetvli|vle32|vse32|vfmacc|vfadd|vfmul|vfred|vmv)\b", l)
+    ]
+    fp_ops = [
+        l.strip()
+        for l in dis.splitlines()
+        if re.search(r"\b(fmadd\.s|fadd\.s|fmul\.s|fdiv\.s|fsqrt\.s|flw|fsw)\b", l)
+    ]
+
+    abi["target_arch"] = arch
+    abi["vlen_bits"] = vlen_bits if arch == "rv64gcv" else 0
+    abi["bytecode_source"] = str(bc_path)
+    abi["asm_path"] = str(asm_path)
+    abi["elf_path"] = str(elf_path)
+    abi["elf_bytes"] = elf_path.stat().st_size
+    abi["rvv_vector_insn_count"] = len(rvv_ops)
+    abi["rvv_sample_insns"] = rvv_ops[:6]
+    abi["scalar_fp_insn_count"] = len(fp_ops)
+
+    abi_path = out_root / f"{stem}.{arch}.runtime_abi.json"
+    abi_path.write_text(json.dumps(abi, indent=2), encoding="utf-8")
+    abi["runtime_abi_path"] = str(abi_path)
+    return abi
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Compile frozen `.aetherbc` to RISC-V 64-bit (RV64GC / RV64GCV) static ELF")
+    parser.add_argument("--bytecode", required=True)
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--arch", default="rv64gc", choices=["rv64gc", "rv64gcv"])
+    parser.add_argument("--vlen", type=int, default=256)
+    parser.add_argument("--opt-level", default="O3", choices=["O0", "O1", "O2", "O3"])
+    args = parser.parse_args()
+    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level)
+    print(json.dumps(abi, indent=2))
+
+
+if __name__ == "__main__":
+    main()

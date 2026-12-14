@@ -1,0 +1,75 @@
+# Chapter 19：独立中后端 → RISC-V 64-bit（`RV64GC` + `RVV 1.0`）CPU 后端与零 Sysroot 静态 ELF 执行
+
+> 本章位于 **`dev/midend`** 分支，完整展示如何仅消费前端冻结交付物 **`.aetherbc`（ABI v1.0）+ `weights_plan.json`**，在**零 `gcc-riscv64-linux-gnu` / 零 glibc sysroot / 零 Python 前端依赖**的前提下，将完整 Transformer LLM、3D 融合专家 MoE 与 `UE8M0` 块量化线性层编译为 **13 KB 级静态 RISC-V 64-bit Linux ELF 可执行文件**，在 `qemu-riscv64` 上真机运行对拍 `CosSim = 1.000000`，并在 `RV64GCV` 目标下生成数百条真实 **RVV 1.0 向量指令**！
+
+---
+
+## 1. 架构分层：从 `.aetherbc` 到 RISC-V 64-bit 机器码
+
+```text
+  [Frontend Contract (dev/frontend & release/v0.1.0-frontend)]
+     model.aetherbc + model.weights_plan.json
+        │
+        ▼  aether-opt --aether-to-linalg
+     model.linalg.mlir   (Embedding / RMSNorm / LayerNorm / Softmax / Matmul / GroupedMatmul / UE8M0)
+        │
+        ▼  mlir-opt-19  (--one-shot-bufferize --buffer-results-to-out-params
+                         --convert-linalg-to-loops --expand-strided-metadata --lower-affine
+                         --convert-scf-to-cf --arith-expand --convert-math-to-llvm
+                         --convert-arith-to-llvm --finalize-memref-to-llvm --llvm-request-c-wrappers)
+     model.llvm.mlir ──► mlir-translate --mlir-to-llvmir ──► model.ll
+        │
+        ▼  clang-19 --target=riscv64-unknown-linux-gnu -march=rv64gc|rv64gcv -O3
+           -ffreestanding -nostdlib -static -fuse-ld=lld-19
+           + midend-riscv/runtime/riscv_freestanding_rt.c
+     model.rv64gc.elf (qemu-riscv64 真机执行) / model.rv64gcv.elf (RVV 1.0 向量化 ELF)
+```
+
+---
+
+## 2. 整网 Transformer 算子补齐（`compiler/lib/Conversion/AetherToLinalg/AetherToLinalg.cpp`）
+
+在 Ch17 基础上，`AetherToLinalg` 新增了整网大模型所需的全部核心算子：
+- **`LowerEmbeddingOp`**：`linalg.generic` 通过 `tensor.extract %indices` + `arith.index_cast` + `tensor.extract %table[%tok, %d]` 查表；
+- **`LowerSoftmaxOp`**：三阶段数值稳定 Softmax（`max` 归约 → `sum(exp(x - max))` 归约 → 归一化）；
+- **`LowerLayerNormOp`**：三阶段 `mean` → `var` → `(x - mean) * math.rsqrt(var + eps) * weight (+ bias)`；
+- **`LowerReshapeOp` / `LowerConcatOp` / `LowerUnaryMathOp`**（`gelu` / `sigmoid` / `tanh` / `exp` / `sqrt` / `neg`）。
+
+---
+
+## 3. 零 Sysroot 独立 RISC-V 64-bit 运行时设计（`midend-riscv/runtime/riscv_freestanding_rt.c`）
+
+为什么不依赖 `gcc-riscv64-linux-gnu` 与庞大 glibc？
+为了让任何开发机与 CI 容器只需 `clang-19 + lld-19 + qemu-riscv64` 就能编出静态 RISC-V ELF，我们实现了仅 ~150 行的独立运行时：
+1. **原始 Linux RISC-V `ecall` 系统调用**：直接封装 `SYS_read (63)`、`SYS_write (64)`、`SYS_exit (93)`，宿主机通过二进制 `stdin/stdout` 管道喂入张量与打包权重、读出输出张量；
+2. **64 字节对齐的 32 MB 静态 Arena 分配器**：满足 RVV 向量对齐要求，零动态堆碎片；
+3. **硬件指令与高精度数学库**：`sqrtf` 直接内联单条 RISC-V 浮点指令 `fsqrt.s`，`expf` 采用 Cody-Waite 区间归约 + 6 阶多项式 + IEEE-754 移位缩放（误差 `< 1e-6`），自带支持任意步长 Rank 的 `memrefCopy`。
+
+---
+
+## 4. `RV64GC` 真机运行 vs `RV64GCV`（RVV 1.0）向量化实测
+
+**工具链踩坑提示**：
+- Ubuntu 22.04 自带的 `qemu-riscv64 6.2.0` 仅含早期 RVV 0.7.1 实验模拟，尚未支持 LLVM-19 发射的正式定稿 **RVV 1.0** 编码（Ubuntu 24.04 的 QEMU 8.2+ 原生支持 `-cpu rv64,v=true,vlen=256`）。
+- 因此 `midend-riscv/compile_bc_to_riscv.py` 同时支持 `--arch rv64gc`（全版本 QEMU 直接执行）与 `--arch rv64gcv --vlen 256`（发射正式 RVV 1.0 向量化机器码并由 `llvm-objdump-19 -d --mattr=+v` 自动验证）。
+
+### 三大负载实测结果（`.venv/bin/python -B midend-riscv/demo_riscv_e2e.py`）
+
+| RISC-V 64-bit 负载（仅消费 `.aetherbc` + `weights_plan.json`） | 静态 ELF 体积 | `qemu-riscv64` 对拍结果 | `RV64GCV` RVV 1.0 向量指令数 |
+|---|---:|---|---:|
+| **#1 完整 Mini-Transformer LLM** (`Embedding + RMSNorm + QKV 融合 Attn + SwiGLU + LMHead`) | **13.0 KB** | **`CosSim=1.000000, MaxAbsDiff=1.07e-06, argmax 100% 一致`** (`16.2 ms`) | **254 条** (`vsetvli`, `vfmul.vv`, ...) |
+| **#2 `RMSNorm` + 3D `GroupedExpertSwiGLU` MoE**（含空专家 #1 + `#transpose_0_2_1`） | 静态 ELF | **`CosSim=1.000000, MaxAbsDiff=9.54e-07`** | **129 条** |
+| **#3 `RMSNorm` + 量化转置折叠 `UE8M0` Linear**（IEEE-754 单指令解码） | 静态 ELF | **`CosSim=1.000000, MaxAbsDiff=4.58e-05`** | **71 条** |
+
+---
+
+## 5. 一键复现命令
+
+```bash
+# 运行完整 3 负载 RISC-V 64-bit 编译、QEMU 真机对拍与 RVV 1.0 反汇编校验
+.venv/bin/python -B midend-riscv/demo_riscv_e2e.py
+
+# 运行全套中后端门禁（29/29 CTest + RISC-V Pytest）
+ctest --test-dir build --output-on-failure
+.venv/bin/python -B -m pytest tests/python/test_riscv64_rvv_backend.py -v
+```

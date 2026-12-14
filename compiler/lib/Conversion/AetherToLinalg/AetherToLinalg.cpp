@@ -721,6 +721,379 @@ struct LowerQuantDequantizeOp : public OpConversionPattern<aether::QuantDequanti
   }
 };
 
+
+struct LowerUnaryMathOp : public ConversionPattern {
+  LowerUnaryMathOp(TypeConverter &tc, MLIRContext *ctx, StringRef opName)
+      : ConversionPattern(tc, opName, /*benefit=*/1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op, ArrayRef<Value> operands,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op->getResult(0).getType()));
+    int64_t rank = outTy.getRank();
+    Value init = createEmptyLike(rewriter, op->getLoc(), outTy, operands[0]);
+    auto idMap = rewriter.getMultiDimIdentityMap(rank);
+    SmallVector<AffineMap> maps(2, idMap);
+    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+    StringRef name = op->getName().getStringRef();
+
+    auto generic = rewriter.create<linalg::GenericOp>(
+        op->getLoc(), outTy, ValueRange{operands[0]}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location loc, ValueRange args) {
+          Value x = args[0];
+          Type et = x.getType();
+          Value res = x;
+          if (name == "aether.neg") {
+            res = nb.create<arith::NegFOp>(loc, x);
+          } else if (name == "aether.exp") {
+            res = nb.create<math::ExpOp>(loc, x);
+          } else if (name == "aether.sqrt") {
+            res = nb.create<math::SqrtOp>(loc, x);
+          } else if (name == "aether.tanh") {
+            res = nb.create<math::TanhOp>(loc, x);
+          } else if (name == "aether.sigmoid") {
+            Value one = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 1.0));
+            Value neg = nb.create<arith::NegFOp>(loc, x);
+            Value ex = nb.create<math::ExpOp>(loc, neg);
+            res = nb.create<arith::DivFOp>(loc, one, nb.create<arith::AddFOp>(loc, one, ex));
+          } else if (name == "aether.gelu") {
+            // Fast tanh GELU approximation: 0.5 * x * (1 + tanh(0.79788456 * (x + 0.044715 * x^3)))
+            Value half = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 0.5));
+            Value one = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 1.0));
+            Value c0 = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 0.7978845608));
+            Value c1 = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 0.044715));
+            Value x2 = nb.create<arith::MulFOp>(loc, x, x);
+            Value x3 = nb.create<arith::MulFOp>(loc, x2, x);
+            Value inner = nb.create<arith::MulFOp>(loc, c0, nb.create<arith::AddFOp>(loc, x, nb.create<arith::MulFOp>(loc, c1, x3)));
+            Value th = nb.create<math::TanhOp>(loc, inner);
+            res = nb.create<arith::MulFOp>(loc, nb.create<arith::MulFOp>(loc, half, x), nb.create<arith::AddFOp>(loc, one, th));
+          }
+          nb.create<linalg::YieldOp>(loc, res);
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
+struct LowerEmbeddingOp : public OpConversionPattern<aether::EmbeddingOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::EmbeddingOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value indices = adaptor.getIndices();
+    Value table = adaptor.getTable();
+    auto idxTy = cast<RankedTensorType>(indices.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    int64_t idxRank = idxTy.getRank();
+    int64_t outRank = outTy.getRank();
+
+    SmallVector<Value> dynDims;
+    for (int64_t i = 0; i < idxRank; ++i) {
+      if (outTy.isDynamicDim(i))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, indices, i));
+    }
+    if (outTy.isDynamicDim(outRank - 1))
+      dynDims.push_back(rewriter.create<tensor::DimOp>(loc, table, 1));
+    Value init = rewriter.create<tensor::EmptyOp>(loc, outTy, dynDims);
+
+    auto outMap = rewriter.getMultiDimIdentityMap(outRank);
+    SmallVector<utils::IteratorType> iters(outRank, utils::IteratorType::parallel);
+    auto generic = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ValueRange{}, ValueRange{init}, ArrayRef<AffineMap>{outMap}, iters,
+        [&](OpBuilder &nb, Location nloc, ValueRange) {
+          SmallVector<Value> pos;
+          for (int64_t i = 0; i < idxRank; ++i)
+            pos.push_back(nb.create<linalg::IndexOp>(nloc, i));
+          Value tokInt = nb.create<tensor::ExtractOp>(nloc, indices, pos);
+          Value tokIdx = nb.create<arith::IndexCastOp>(nloc, nb.getIndexType(), tokInt);
+          Value dIdx = nb.create<linalg::IndexOp>(nloc, outRank - 1);
+          Value elem = nb.create<tensor::ExtractOp>(nloc, table, ValueRange{tokIdx, dIdx});
+          nb.create<linalg::YieldOp>(nloc, elem);
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
+struct LowerSoftmaxOp : public OpConversionPattern<aether::SoftmaxOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::SoftmaxOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    auto inTy = cast<RankedTensorType>(input.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    int64_t rank = inTy.getRank();
+    int64_t axis = op.getAxis();
+    if (axis < 0) axis += rank;
+    Type f32Ty = rewriter.getF32Type();
+    Type elemTy = outTy.getElementType();
+
+    SmallVector<int64_t> redShape;
+    SmallVector<Value> redDynDims;
+    SmallVector<AffineExpr> redExprs;
+    SmallVector<utils::IteratorType> redIters;
+    for (int64_t i = 0; i < rank; ++i) {
+      if (i == axis) {
+        redIters.push_back(utils::IteratorType::reduction);
+      } else {
+        redShape.push_back(inTy.getDimSize(i));
+        if (inTy.isDynamicDim(i))
+          redDynDims.push_back(rewriter.create<tensor::DimOp>(loc, input, i));
+        redExprs.push_back(rewriter.getAffineDimExpr(i));
+        redIters.push_back(utils::IteratorType::parallel);
+      }
+    }
+    auto redTy = RankedTensorType::get(redShape, f32Ty);
+    auto inMap = rewriter.getMultiDimIdentityMap(rank);
+    auto redMap = AffineMap::get(rank, 0, redExprs, rewriter.getContext());
+
+    // 1. Max reduction
+    Value negInf = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(-3.4028235e+38f));
+    Value maxInit = rewriter.create<linalg::FillOp>(
+        loc, negInf, rewriter.create<tensor::EmptyOp>(loc, redTy, redDynDims).getResult()).getResult(0);
+    Value maxVals = rewriter.create<linalg::GenericOp>(
+        loc, redTy, ValueRange{input}, ValueRange{maxInit},
+        ArrayRef<AffineMap>{inMap, redMap}, redIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          if (x.getType() != f32Ty) x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          nb.create<linalg::YieldOp>(nloc, Value(nb.create<arith::MaximumFOp>(nloc, x, args[1])));
+        }).getResult(0);
+
+    // 2. Sum(exp(x - max))
+    Value zero = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0f));
+    Value sumInit = rewriter.create<linalg::FillOp>(
+        loc, zero, rewriter.create<tensor::EmptyOp>(loc, redTy, redDynDims).getResult()).getResult(0);
+    Value sumVals = rewriter.create<linalg::GenericOp>(
+        loc, redTy, ValueRange{input, maxVals}, ValueRange{sumInit},
+        ArrayRef<AffineMap>{inMap, redMap, redMap}, redIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          if (x.getType() != f32Ty) x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          Value ex = nb.create<math::ExpOp>(nloc, nb.create<arith::SubFOp>(nloc, x, args[1]));
+          nb.create<linalg::YieldOp>(nloc, Value(nb.create<arith::AddFOp>(nloc, args[2], ex)));
+        }).getResult(0);
+
+    // 3. Normalize exp(x - max) / sum
+    Value outEmpty = createEmptyLike(rewriter, loc, outTy, input);
+    SmallVector<utils::IteratorType> parIters(rank, utils::IteratorType::parallel);
+    auto out = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ValueRange{input, maxVals, sumVals}, ValueRange{outEmpty},
+        ArrayRef<AffineMap>{inMap, redMap, redMap, inMap}, parIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          if (x.getType() != f32Ty) x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          Value ex = nb.create<math::ExpOp>(nloc, nb.create<arith::SubFOp>(nloc, x, args[1]));
+          Value prob = nb.create<arith::DivFOp>(nloc, ex, args[2]);
+          if (elemTy != f32Ty) prob = nb.create<arith::TruncFOp>(nloc, elemTy, prob);
+          nb.create<linalg::YieldOp>(nloc, prob);
+        });
+    rewriter.replaceOp(op, out.getResults());
+    return success();
+  }
+};
+
+struct LowerLayerNormOp : public OpConversionPattern<aether::LayerNormOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::LayerNormOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    auto inTy = cast<RankedTensorType>(input.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    int64_t rank = inTy.getRank();
+    if (rank < 2)
+      return rewriter.notifyMatchFailure(op, "layer_norm lowering expects rank >= 2");
+
+    Type f32Ty = rewriter.getF32Type();
+    Type elemTy = outTy.getElementType();
+    SmallVector<int64_t> redShape(inTy.getShape().drop_back());
+    auto redTy = RankedTensorType::get(redShape, f32Ty);
+    SmallVector<Value> redDynDims;
+    for (int64_t i = 0; i < rank - 1; ++i)
+      if (inTy.isDynamicDim(i))
+        redDynDims.push_back(rewriter.create<tensor::DimOp>(loc, input, i));
+
+    Value zero = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0f));
+    SmallVector<AffineExpr> redExprs;
+    for (int64_t i = 0; i < rank - 1; ++i) redExprs.push_back(rewriter.getAffineDimExpr(i));
+    auto inMap = rewriter.getMultiDimIdentityMap(rank);
+    auto redMap = AffineMap::get(rank, 0, redExprs, rewriter.getContext());
+    auto wMap = AffineMap::get(rank, 0, {rewriter.getAffineDimExpr(rank - 1)}, rewriter.getContext());
+    SmallVector<utils::IteratorType> redIters(rank - 1, utils::IteratorType::parallel);
+    redIters.push_back(utils::IteratorType::reduction);
+
+    Value dIdx = rewriter.create<tensor::DimOp>(loc, input, rank - 1);
+    Value dF32 = rewriter.create<arith::SIToFPOp>(
+        loc, f32Ty, rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(), dIdx));
+
+    // 1. Mean
+    Value sumInit = rewriter.create<linalg::FillOp>(
+        loc, zero, rewriter.create<tensor::EmptyOp>(loc, redTy, redDynDims).getResult()).getResult(0);
+    Value sumX = rewriter.create<linalg::GenericOp>(
+        loc, redTy, ValueRange{input}, ValueRange{sumInit},
+        ArrayRef<AffineMap>{inMap, redMap}, redIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          if (x.getType() != f32Ty) x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          nb.create<linalg::YieldOp>(nloc, Value(nb.create<arith::AddFOp>(nloc, args[1], x)));
+        }).getResult(0);
+
+    // 2. Variance sum((x - mean)^2)
+    Value varInit = rewriter.create<linalg::FillOp>(
+        loc, zero, rewriter.create<tensor::EmptyOp>(loc, redTy, redDynDims).getResult()).getResult(0);
+    Value sumVar = rewriter.create<linalg::GenericOp>(
+        loc, redTy, ValueRange{input, sumX}, ValueRange{varInit},
+        ArrayRef<AffineMap>{inMap, redMap, redMap}, redIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          if (x.getType() != f32Ty) x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          Value mean = nb.create<arith::DivFOp>(nloc, args[1], dF32);
+          Value diff = nb.create<arith::SubFOp>(nloc, x, mean);
+          nb.create<linalg::YieldOp>(nloc, Value(nb.create<arith::AddFOp>(nloc, args[2], nb.create<arith::MulFOp>(nloc, diff, diff))));
+        }).getResult(0);
+
+    // 3. Normalize * weight (+ bias)
+    Value epsF32 = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(op.getEps().convertToFloat()));
+    Value outEmpty = createEmptyLike(rewriter, loc, outTy, input);
+    SmallVector<utils::IteratorType> parIters(rank, utils::IteratorType::parallel);
+    SmallVector<Value> ins = {input, sumX, sumVar, adaptor.getWeight()};
+    SmallVector<AffineMap> maps = {inMap, redMap, redMap, wMap};
+    bool hasBias = static_cast<bool>(adaptor.getBias());
+    if (hasBias) {
+      ins.push_back(adaptor.getBias());
+      maps.push_back(wMap);
+    }
+    maps.push_back(inMap);
+
+    auto out = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ins, ValueRange{outEmpty}, maps, parIters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value x = args[0];
+          Value w = args[3];
+          if (x.getType() != f32Ty) x = nb.create<arith::ExtFOp>(nloc, f32Ty, x);
+          if (w.getType() != f32Ty) w = nb.create<arith::ExtFOp>(nloc, f32Ty, w);
+          Value mean = nb.create<arith::DivFOp>(nloc, args[1], dF32);
+          Value var = nb.create<arith::DivFOp>(nloc, args[2], dF32);
+          Value invStd = nb.create<math::RsqrtOp>(nloc, nb.create<arith::AddFOp>(nloc, var, epsF32));
+          Value res = nb.create<arith::MulFOp>(nloc, nb.create<arith::MulFOp>(nloc, nb.create<arith::SubFOp>(nloc, x, mean), invStd), w);
+          if (hasBias) {
+            Value b = args[4];
+            if (b.getType() != f32Ty) b = nb.create<arith::ExtFOp>(nloc, f32Ty, b);
+            res = nb.create<arith::AddFOp>(nloc, res, b);
+          }
+          if (elemTy != f32Ty) res = nb.create<arith::TruncFOp>(nloc, elemTy, res);
+          nb.create<linalg::YieldOp>(nloc, res);
+        });
+    rewriter.replaceOp(op, out.getResults());
+    return success();
+  }
+};
+
+struct LowerReshapeOp : public OpConversionPattern<aether::ReshapeOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::ReshapeOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value input = adaptor.getInput();
+    auto inTy = cast<RankedTensorType>(input.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    if (inTy == outTy) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+
+    // Build shape tensor for tensor.reshape (supports at most 1 dynamic dim inferred from total numel)
+    Value totalElems = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    for (int64_t i = 0; i < inTy.getRank(); ++i) {
+      Value d = inTy.isDynamicDim(i)
+                    ? Value(rewriter.create<tensor::DimOp>(loc, input, i))
+                    : Value(rewriter.create<arith::ConstantIndexOp>(loc, inTy.getDimSize(i)));
+      totalElems = rewriter.create<arith::MulIOp>(loc, totalElems, d);
+    }
+    int64_t dynIdx = -1;
+    Value knownProd = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    SmallVector<Value> shapeVals(outTy.getRank());
+    for (int64_t i = 0; i < outTy.getRank(); ++i) {
+      if (outTy.isDynamicDim(i)) {
+        if (dynIdx != -1)
+          return rewriter.notifyMatchFailure(op, "reshape lowering supports at most one dynamic dim");
+        dynIdx = i;
+      } else {
+        Value c = rewriter.create<arith::ConstantIndexOp>(loc, outTy.getDimSize(i));
+        shapeVals[i] = c;
+        knownProd = rewriter.create<arith::MulIOp>(loc, knownProd, c);
+      }
+    }
+    if (dynIdx != -1)
+      shapeVals[dynIdx] = rewriter.create<arith::DivUIOp>(loc, totalElems, knownProd);
+
+    SmallVector<Value> shapeI64;
+    for (Value v : shapeVals)
+      shapeI64.push_back(rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(), v));
+    Value shapeTensor = rewriter.create<tensor::FromElementsOp>(loc, shapeI64);
+    auto reshaped = rewriter.create<tensor::ReshapeOp>(loc, outTy, input, shapeTensor);
+    rewriter.replaceOp(op, reshaped.getResult());
+    return success();
+  }
+};
+
+struct LowerConcatOp : public OpConversionPattern<aether::ConcatOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::ConcatOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto ins = adaptor.getInputs();
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    int64_t rank = outTy.getRank();
+    int64_t axis = op.getAxis();
+    if (axis < 0) axis += rank;
+
+    SmallVector<Value> dynDims;
+    for (int64_t i = 0; i < rank; ++i) {
+      if (!outTy.isDynamicDim(i)) continue;
+      if (i == axis) {
+        Value sumD = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+        for (Value v : ins)
+          sumD = rewriter.create<arith::AddIOp>(loc, sumD, rewriter.create<tensor::DimOp>(loc, v, axis));
+        dynDims.push_back(sumD);
+      } else {
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, ins.front(), i));
+      }
+    }
+    Value acc = rewriter.create<tensor::EmptyOp>(loc, outTy, dynDims);
+    Value curOff = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    for (Value v : ins) {
+      auto vTy = cast<RankedTensorType>(v.getType());
+      SmallVector<OpFoldResult> offsets, sizes, strides;
+      Value stepSz = vTy.isDynamicDim(axis)
+                         ? Value(rewriter.create<tensor::DimOp>(loc, v, axis))
+                         : Value(rewriter.create<arith::ConstantIndexOp>(loc, vTy.getDimSize(axis)));
+      for (int64_t i = 0; i < rank; ++i) {
+        strides.push_back(rewriter.getIndexAttr(1));
+        if (i == axis) {
+          offsets.push_back(curOff);
+          sizes.push_back(vTy.isDynamicDim(i) ? OpFoldResult(stepSz) : OpFoldResult(rewriter.getIndexAttr(vTy.getDimSize(i))));
+        } else {
+          offsets.push_back(rewriter.getIndexAttr(0));
+          sizes.push_back(vTy.isDynamicDim(i)
+                              ? OpFoldResult(rewriter.create<tensor::DimOp>(loc, v, i).getResult())
+                              : OpFoldResult(rewriter.getIndexAttr(vTy.getDimSize(i))));
+        }
+      }
+      acc = rewriter.create<tensor::InsertSliceOp>(loc, v, acc, offsets, sizes, strides);
+      curOff = rewriter.create<arith::AddIOp>(loc, curOff, stepSz);
+    }
+    rewriter.replaceOp(op, acc);
+    return success();
+  }
+};
+
 struct LowerTransposeOp : public OpConversionPattern<aether::TransposeOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -763,7 +1136,11 @@ struct ConvertAetherToLinalgPass
                  LowerScaleOp, LowerReluOp, LowerSiluOp, LowerCastOp,
                  LowerBroadcastToOp, LowerSliceOp, LowerRMSNormOp,
                  LowerMatmulOp, LowerGroupedMatmulOp,
-                 LowerQuantDequantizeOp, LowerTransposeOp>(converter, ctx);
+                 LowerQuantDequantizeOp, LowerTransposeOp,
+                 LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
+                 LowerReshapeOp, LowerConcatOp>(converter, ctx);
+    for (StringRef uOp : {"aether.neg", "aether.exp", "aether.sqrt", "aether.tanh", "aether.sigmoid", "aether.gelu"})
+      patterns.add<LowerUnaryMathOp>(converter, ctx, uOp);
 
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns))))
       signalPassFailure();
