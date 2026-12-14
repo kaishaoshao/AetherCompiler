@@ -3,7 +3,9 @@
 将任意受支持模型经由原生 C++ MLIR-19 编译并一键输出交付给中后端的完整产物包：
   1. `<name>.aetherbc`      : 经 C++ mlir::verify & 无损往返校验的标准 MLIR Bytecode 契约
   2. `<name>.mlir`          : 人类可读的规范化 Layer 1 `aether` MLIR 文本
-  3. `<name>.manifest.json` : SHA-256 指纹、缓存命中状态、符号参数、算子直方图、外部权重统计
+  3. `<name>.weights_plan.json`   : L3 图优化产出的离线权重转置/融合打包计划（若有）
+  4. `<name>.codesign_report.json`: 可选 `--analyze` 芯片选型静态分析报告（FLOPs / 权重 / 峰值 SRAM / 瓶颈）
+  5. `<name>.manifest.json`       : SHA-256 指纹、ABI 版本、缓存命中、算子直方图与汇总指标
 """
 
 from __future__ import annotations
@@ -18,14 +20,20 @@ from aether.cache import CompileCache
 from aether.dtype import DType, DeviceRef
 from aether.graph import BufferType, TensorType
 from aether.models import (
+    DeepSeekV4Config,
+    DeepSeekV4ForCausalLM,
     GraniteMoeConfig,
     GraniteMoeForCausalLM,
+    KimiK3Config,
+    KimiK3ForCausalLM,
     MambaConfig,
     MambaForCausalLM,
     Qwen2AWQConfig,
     Qwen2AWQForCausalLM,
     Qwen3Config,
     Qwen3ForCausalLM,
+    Qwen4MoeConfig,
+    Qwen4MoeForCausalLM,
     SmolVLMConfig,
     SmolVLMMultimodalDecoder,
     SmolVLMVisionProjector,
@@ -34,6 +42,8 @@ from aether.models import (
     WhisperConfig,
     WhisperEncoder,
 )
+from aether.target.analyzer import analyze_aetherbc
+from aether.target.spec import TARGET_PRESETS
 
 SUPPORTED_MODELS = (
     "qwen3",
@@ -45,7 +55,13 @@ SUPPORTED_MODELS = (
     "mamba",
     "smolvlm-vision",
     "smolvlm-decoder",
+    "qwen4-moe",
+    "deepseek-v4",
+    "deepseek-v41",
+    "kimi-k3",
 )
+
+FRONTIER_PRESET_MODELS = frozenset({"qwen4-moe", "deepseek-v4", "deepseek-v41", "kimi-k3"})
 
 
 def _parse_specialize(spec: str | None) -> dict[str, int] | None:
@@ -61,17 +77,31 @@ def _parse_specialize(spec: str | None) -> dict[str, int] | None:
     return out
 
 
+def _resolve_config_json(model_dir: str | Path | None) -> Path | None:
+    if model_dir is None:
+        return None
+    p = Path(model_dir)
+    return p if p.is_file() else (p / "config.json")
+
+
 def compile_model_to_bundle(
     model_kind: str,
-    model_dir: str | Path,
+    model_dir: str | Path | None,
     out_dir: str | Path,
     *,
     specialize: dict[str, int] | None = None,
     opt_pipeline: bool = False,
     cache_dir: str | Path | None = None,
     max_seq_len: int = 2048,
+    preset: str = "full",
+    mxfp4_logical: bool = False,
+    analyze: bool = False,
+    analyze_bindings: dict[str, int] | None = None,
+    target_name: str = "v0",
 ) -> dict:
-    root = Path(model_dir)
+    if model_dir is None and model_kind not in FRONTIER_PRESET_MODELS:
+        raise ValueError(f"--model-dir is required for model '{model_kind}'")
+    root = Path(model_dir) if model_dir is not None else Path(".")
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     dev = DeviceRef.NPU(0)
@@ -146,6 +176,51 @@ def compile_model_to_bundle(
         compiled = SmolVLMMultimodalDecoder(cfg, dtype=DType.f32, device=dev).compile(
             *specs, name="smolvlm_multimodal_decoder"
         )
+    elif model_kind == "qwen4-moe":
+        cfg_json = _resolve_config_json(model_dir)
+        if cfg_json is not None:
+            cfg = Qwen4MoeConfig.from_json(cfg_json)
+        elif preset == "tiny":
+            cfg = Qwen4MoeConfig.tiny()
+        else:
+            cfg = Qwen4MoeConfig()
+        compiled = Qwen4MoeForCausalLM(cfg, dtype=DType.bf16, device=dev).compile(
+            TensorType(DType.i64, ["batch", "seq_len"], device=dev),
+            name="qwen4_35b_a3b" if preset != "tiny" else "qwen4_moe_tiny",
+        )
+    elif model_kind in ("deepseek-v4", "deepseek-v41"):
+        cfg_json = _resolve_config_json(model_dir)
+        if cfg_json is not None:
+            cfg = DeepSeekV4Config.from_json(cfg_json)
+        elif preset == "tiny":
+            cfg = DeepSeekV4Config.tiny()
+        elif model_kind == "deepseek-v41":
+            cfg = DeepSeekV4Config.v41_flash()
+        else:
+            cfg = DeepSeekV4Config.v4_flash()
+        gname = (
+            f"{model_kind.replace('-', '_')}_tiny"
+            if preset == "tiny"
+            else ("deepseek_v41_flash" if model_kind == "deepseek-v41" else "deepseek_v4_flash")
+        )
+        compiled = DeepSeekV4ForCausalLM(cfg, act_dtype=DType.bf16, device=dev).compile(
+            TensorType(DType.i64, ["batch", "seq_len"], device=dev),
+            name=gname,
+        )
+    elif model_kind == "kimi-k3":
+        cfg_json = _resolve_config_json(model_dir)
+        if cfg_json is not None:
+            cfg = KimiK3Config.from_json(cfg_json)
+        elif preset == "tiny":
+            cfg = KimiK3Config.tiny()
+        else:
+            cfg = KimiK3Config.k31_pro()
+        compiled = KimiK3ForCausalLM(
+            cfg, packed_u8=not mxfp4_logical, act_dtype=DType.bf16, device=dev
+        ).compile(
+            TensorType(DType.i64, ["batch", "seq_len"], device=dev),
+            name="kimi_k31_pro" if preset != "tiny" else "kimi_k3_tiny",
+        )
     else:
         raise ValueError(f"Unsupported model kind: {model_kind}")
 
@@ -186,6 +261,33 @@ def compile_model_to_bundle(
 
     dialect_abi = dict(_load_native_core().get_dialect_abi_version())
 
+    codesign_report_file: str | None = None
+    codesign_summary: dict | None = None
+    if analyze:
+        if target_name not in TARGET_PRESETS:
+            raise ValueError(
+                f"Unknown target '{target_name}', expected one of {sorted(TARGET_PRESETS)}"
+            )
+        eff_bindings = dict(specialize or {})
+        if analyze_bindings:
+            eff_bindings.update(analyze_bindings)
+        if not eff_bindings:
+            eff_bindings = {"batch": 1, "seq_len": 128}
+        report = analyze_aetherbc(bc_path, sym_bindings=eff_bindings, target=TARGET_PRESETS[target_name])
+        rep_path = out_root / f"{compiled.ir.name}.codesign_report.json"
+        rep_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+        codesign_report_file = rep_path.name
+        codesign_summary = {
+            "target": report.target_name,
+            "sym_bindings": report.sym_bindings,
+            "total_gflops": round(report.total_flops / 1e9, 3),
+            "total_weight_gb": round(report.total_weight_bytes / (1024**3), 3),
+            "peak_activation_mb": round(report.peak_activation_bytes / (1024**2), 3),
+            "fits_in_sram": report.fits_in_sram,
+            "bottleneck": report.bottleneck,
+            "summary": report.format_summary(),
+        }
+
     op_hist = dict(Counter(op.name for op in compiled.ir.ops))
     weight_dtypes = dict(Counter(ty.dtype.value for ty in compiled.ir.external_weights.values()))
     manifest = {
@@ -202,6 +304,8 @@ def compile_model_to_bundle(
         "mlir_file": mlir_path.name,
         "weights_plan_file": weights_plan_file,
         "weight_plan_entries": len(artifact.weight_plan),
+        "codesign_report_file": codesign_report_file,
+        "codesign_summary": codesign_summary,
         "total_ops": len(compiled.ir.ops),
         "external_weight_count": len(compiled.ir.external_weights),
         "weight_dtypes": weight_dtypes,
@@ -216,18 +320,49 @@ def compile_model_to_bundle(
 def main() -> None:
     parser = argparse.ArgumentParser(description="AetherCompiler Frontend CLI -> native C++ MLIR-19 .aetherbc")
     parser.add_argument("--model", required=True, choices=list(SUPPORTED_MODELS))
-    parser.add_argument("--model-dir", required=True)
+    parser.add_argument(
+        "--model-dir",
+        default=None,
+        help="Checkpoint directory containing config.json (optional for 2026 frontier presets: qwen4-moe, deepseek-v4, deepseek-v41, kimi-k3)",
+    )
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument(
+        "--preset",
+        choices=["full", "tiny"],
+        default="full",
+        help="Built-in architecture preset when --model-dir is omitted for 2026 frontier models",
+    )
+    parser.add_argument(
+        "--mxfp4-logical",
+        action="store_true",
+        help="For kimi-k3: emit logical !aether.fp4_e2m1fn tensors instead of u8-packed nibbles",
+    )
     parser.add_argument("--specialize", default=None, help="Optional shape bindings, e.g. batch=1,seq_len=1")
     parser.add_argument(
         "--opt-pipeline",
         action="store_true",
-        help="Run L3 optimization passes (weight transpose folding + horizontal GEMM fusion)",
+        help="Run L3 optimization passes (weight/quant transpose folding + horizontal GEMM fusion)",
     )
     parser.add_argument(
         "--cache-dir",
         default=None,
         help="Enable SHA-256 disk compilation cache directory for `.aetherbc` artifacts",
+    )
+    parser.add_argument(
+        "--analyze",
+        action="store_true",
+        help="Run Co-Design static analyzer directly on the exported `.aetherbc` and write `<name>.codesign_report.json`",
+    )
+    parser.add_argument(
+        "--analyze-bind",
+        default=None,
+        help="Symbolic shape bindings for --analyze (e.g. batch=1,seq_len=128)",
+    )
+    parser.add_argument(
+        "--target",
+        choices=sorted(TARGET_PRESETS),
+        default="v0",
+        help="Target NPU spec preset for --analyze (default: v0)",
     )
     args = parser.parse_args()
 
@@ -238,6 +373,11 @@ def main() -> None:
         specialize=_parse_specialize(args.specialize),
         opt_pipeline=args.opt_pipeline,
         cache_dir=args.cache_dir,
+        preset=args.preset,
+        mxfp4_logical=args.mxfp4_logical,
+        analyze=args.analyze,
+        analyze_bindings=_parse_specialize(args.analyze_bind),
+        target_name=args.target,
     )
     print(json.dumps(manifest, indent=2))
 

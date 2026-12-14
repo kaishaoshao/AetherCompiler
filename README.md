@@ -51,6 +51,12 @@ CC=clang-19 CXX=clang++-19 CMAKE_ARGS="-DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mli
 # 3b. 直接基于 `.aetherbc` 输出芯片选型静态分析报告（FLOPs / 峰值 SRAM 激活 / KV 状态 / 多卡通信）
 .venv/bin/aether-analyze --bytecode /tmp/vit_bundle/vit_classifier.aetherbc --bind batch=1 --target v0
 
+# 3c. 一条命令导出 2026 前沿架构（qwen4-moe / deepseek-v4 / deepseek-v41 / kimi-k3）完整交付包 + 芯片选型报告
+#     （免下载权重直接跑官方架构预设，或通过 --model-dir 指向真实 checkpoint 的 config.json）
+.venv/bin/aether-compile --model deepseek-v4 --out-dir /tmp/ds4_bundle --opt-pipeline --analyze --analyze-bind batch=1,seq_len=128 --target v0
+.venv/bin/aether-compile --model qwen4-moe   --out-dir /tmp/q4_bundle  --opt-pipeline --analyze --analyze-bind batch=1,seq_len=128 --target v0
+.venv/bin/aether-compile --model kimi-k3     --out-dir /tmp/k3_bundle  --opt-pipeline --analyze --mxfp4-logical --analyze-bind batch=1,seq_len=128
+
 # 4. 运行验证门禁
 # 4a) 轻量级原生门禁（无需 PyTorch 与本地权重，与 .github/workflows/ci.yml 一致）
 .venv/bin/python3 -m pytest -v tests/python/
