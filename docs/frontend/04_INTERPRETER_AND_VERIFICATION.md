@@ -1,69 +1,36 @@
-# 04. MO 图解释器、精度调试器与虚拟芯片抽象设计
+# 04. 双参考解释器、`.aetherbc` 芯片选型分析器与六维验证门禁
 
-> **核心价值**：在未知 NPU 中后端与芯片硬件尚未就绪的阶段，提供**端到端可运行、可数值对拍、可理论性能评估**的完整商业验证闭环。
-
----
-
-## 1. `aether.interpreter`：面向 Layer 1 契约的参考执行引擎
-
-`aether.interpreter` **严格只消费经过前端 Pass 流水线后的纯 `aether` IR**（严禁直接解释 `aether_r`），充当整个前端契约的“活体黄金检验器”。
-
-### 1.1 执行机制
-1. **符号维绑定校验**：根据实际输入张量形状求解 `sym_params`（例如 `{"batch": 1, "seq_len": 16}`），验证所有共享同一符号的输入维度一致。
-2. **拓扑执行与强契约断言**：
-   - 按拓扑序遍历 `aether.graph` 的每个 `Operation`；
-   - 对 `aether.add` / `aether.mul` 等严格算子执行 `assert lhs.shape == rhs.shape`，一旦 `LegalizeRelaxedOps` 漏掉广播，单测第一时间暴露问题；
-   - 对 `aether.buffer.*` 直接执行原地内存切片更新（完整模拟 LLM KV Cache 生命周期）；
-   - 对 `aether.chain` 执行依赖完备性检查；
-   - 对 `aether.custom` 从 `@register_custom_ref("symbol")` 注册表分发参考实现。
-3. **双参考计算后端**：
-   - **PyTorch 后端（主力）**：原生支持 `bf16` / `fp16` / `fp8` 模拟与可选 CUDA 加速，秒级跑通 Qwen2-0.5B 真实推理；
-   - **NumPy 后端（轻量）**：零 PyTorch 依赖，用于轻量 CI 与基础算子单测。
+> **核心价值**：在未知 NPU 中后端与芯片硬件尚未就绪的阶段，提供**双引擎数值对拍、零源码 `.aetherbc` 芯片微架构选型评估、Clang-19 ASan+UBSan 内存安全与 200 轮随机差分 Fuzz** 的全栈商业质量防线。
 
 ---
 
-## 2. 商业级精度调试器（`PrecisionDebugger`）
+## 1. 双参考解释器（严格消费 Layer 1 `aether` IR）
 
-基于解释器对每个 `aether` 算子的完整控制权，内置逐层精度排查工具：
-- **每算子健康监控**：记录每个输出张量的 `min / max / mean / std / nan_count / inf_count`；
-- **Golden 逐节点比对**：与 PyTorch 参考实现逐层计算 `Cosine Similarity`、`Max Abs Error`、`SQNR`；
-- **首个发散点定位**：自动定位第一个误差超过阈值的 `aether` Op，直接打印其对应的 **Python 源码文件路径与行号**。
-
----
-
-## 3. 虚拟芯片能力抽象（`TargetSpec`）与理论 Roofline 分析
-
-芯片微架构定型前，使用声明式 `TargetSpec` JSON/YAML 描述逻辑目标设备，所有前端校验与估算仅通过 `TargetSpec` 只读接口查询：
-
-```yaml
-target_name: "virtual_npu_v0"
-device_kind: "npu"
-num_devices: 8
-supported_dtypes: ["f32", "f16", "bf16", "fp8_e4m3fn", "int8", "int4"]
-accumulation_dtypes:
-  bf16: "f32"
-  fp8_e4m3fn: "f32"
-  int8: "int32"
-constraints:
-  max_tensor_rank: 6
-  alignment_bytes: 64
-reference_envelope:
-  peak_bf16_tflops: 256.0
-  hbm_bandwidth_gbps: 1600.0
-  hbm_capacity_gb: 64.0
-```
-
-基于 `aether` IR + `TargetSpec`，前端提供只读静态分析器 `aether.target.analyze(compiled_graph, sym_bindings={"batch": 1, "seq_len": 2048})`：
-- 统计模型总 FLOPs、总权重体积、理论激活访存量与算术强度（Arithmetic Intensity）；
-- 反向为硬件架构师提供真实 LLM（Prefill vs Decode）的算子占比与带宽瓶颈数据。
+1. **`AetherTorchInterpreter`**（[torch_backend.py](../../python/aether/interpreter/torch_backend.py)）：
+   - 高性能 PyTorch 后端，驱动全部 8 套真实开源模型权重（FP32/FP8/AWQ INT4/32-Expert MoE/Whisper/ViT/Mamba/SmolVLM）与原始框架做 Golden 逐层/端到端对拍（实测全系 `CosSim = 1.000000`）；
+   - 支持 `aether.call` 递归执行、`aether.cond` / `aether.while`、`aether.assume` 运行时契约拦截与仿射 `AlgebraicDim` 符号反解。
+2. **零依赖 `AetherInterpreter`**（[engine.py](../../python/aether/interpreter/engine.py)）+ **`PrecisionDebugger`**：
+   - 基于纯 Python `RefTensor`，**无需安装 PyTorch 或 NumPy** 即可在轻量 CI 环境完整执行全部 Layer 1 基础算子、规约、LayerNorm、Concat/Slice、多卡集合通信、控制流与子图调用，并逐算子记录数值范围与余弦相似度。
 
 ---
 
-## 4. 四级商业测试门禁（CI Gate）
+## 2. 零源码 `.aetherbc` 芯片选型静态分析器（`aether-analyze`）
 
-| 级别 | 工具与目录 | 覆盖范围 |
-| :--- | :--- | :--- |
-| **L1: IR 单元测试** | `aether-opt` + `lit` + `FileCheck` (`tests/mlir/`) | 每个 Op Verifier、`aether_r → aether` 合法化、符号化简、Chain 化简、Device 校验 |
-| **L2: Python 算子对拍** | `pytest` (`tests/python/`) | 全部 ~115 个 Op 在静态/动态符号形状、多 DType 下的 Interpreter vs PyTorch 精度测试 |
-| **L3: 教程与 LLM 端到端回归** | `pytest` (`tests/e2e/` & `tutorials/`) | 所有 7 章教程脚本 + Mini-Llama Prefill/Decode 精度门禁（`CosSim > 0.9999`）+ `.aetherbc` 往返读写 |
-| **L4: 构图性能门禁** | `tests/benchmarks/` | 32 层 Transformer 构图 + 前端 Pass 全链路耗时 `< 1.5s` |
+通过 C++ `inspect_bytecode` + [analyzer.py](../../python/aether/target/analyzer.py)，芯片架构师无需 Python 模型代码，直接输入 `.aetherbc` 与虚拟芯片画像（`VIRTUAL_NPU_EDGE` / `VIRTUAL_NPU_V0` / `VIRTUAL_NPU_CLUSTER_8X`）即可获得：
+- **全算子 FLOPs 分项**：覆盖 `Matmul`、`Conv1d/Conv2d`、`GQA Attention`、`Mamba SSM`、`MoE Top-K`、`Norm/Softmax`、`Elementwise` 与 `Dequantize`；
+- **精确 SSA Liveness 峰值激活显存（`PeakAct`）**：自动剥离 `broadcast_to/transpose/reshape/dequantize` 权重视图，准确判断工作集是否装入目标片上 SRAM（`FITS` vs `SPILL`）；
+- **权重显存 + 持久化状态显存（KV Cache / Mamba O(1) State）分解**；
+- **多卡互联通信量建模**：精确计算 Ring `AllReduce`（$2(P-1)/P \cdot B$）、`AllGather` / `AllToAll` 流量与三维度瓶颈分类（`Compute-Bound` / `HBM-Bandwidth-Bound` / `Interconnect-Bound`）。
+
+*(8 套真实模型实测芯片选型数据详见 [Ch14 实战教程](../../tutorials/ch14-codesign-analyzer-diagnostics-asan/01-aetherbc-codesign-analyzer-and-hardening.md)。)*
+
+---
+
+## 3. 六维商业自动化验证门禁（CI 实测状态）
+
+| 门禁层级 | 工具与测试套件 | 当前实测结果 | 守护不变量 |
+| :--- | :--- | :---: | :--- |
+| **L1 C++ 契约与 FileCheck** | `ctest --test-dir build` | **22 / 22 PASSED** (`0.35s`) | 合法化、优化融合、`weight_plan`、控制流、约束归约、AMP、`AetherToLinalg`、8 项负向契约拦截 |
+| **L2 C++ 内存安全门禁** | Clang-19 **ASan + UBSan** (`allow_user_poisoning=0`) | **22 / 22 PASSED** | 零 UAF、零缓冲区越界、零未定义行为（已接入 `.github/workflows/ci.yml`） |
+| **L3 零依赖轻量门禁** | `.venv` 零 `PYTHONPATH` (`pytest`) | **33 passed, 16 skipped** (`0.66s`) | `scikit-build-core` 打包、`aether-compile`/`aether-analyze` CLI、200 轮随机差分 Fuzz、磁盘缓存 LRU/ABI、纯 Python 解释器 |
+| **L4 全栈端到端门禁** | `venv-ta` 全量 `pytest` | **54 / 54 PASSED** | 8 套真实开源权重 Golden `CosSim=1.000000`、分布式 TP/EP、权重打包、复合 SymInt、`torch`/`ONNX` 自动切图 Fallback |
