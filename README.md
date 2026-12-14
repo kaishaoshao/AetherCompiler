@@ -71,6 +71,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pyd
 ## 文档与四卷本教程导航
 
 - **架构与模块设计规范**：[docs/frontend/](docs/frontend/)
+- **版本变更日志（`v0.1.0` 仅前端部分）**：[CHANGELOG.md](CHANGELOG.md)
 - **版本发布说明（`v0.1.0-frontend`）**：[docs/frontend/RELEASE_NOTES_v0.1.0-frontend.md](docs/frontend/RELEASE_NOTES_v0.1.0-frontend.md)
 - **独立中后端交接样板（`.aetherbc` → LLVM `.so`）**：[midend-demo/README.md](midend-demo/README.md)
 - **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch17` 全栈 `[已验证]`）
