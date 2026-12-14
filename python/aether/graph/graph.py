@@ -325,6 +325,240 @@ class Graph:
             return wrapped[:-1]
         return wrapped
 
+    def emit_assume(self, symbol: str, predicate: str, rhs: int) -> None:
+        """发射 L0 符号维度约束 `aether.assume`（同步直写 C++ MLIR-19 并供解释器运行时校验）。"""
+        loc = capture_user_loc()
+        attrs = {"symbol": str(symbol), "predicate": str(predicate), "rhs": int(rhs)}
+        self._ops.append(
+            OpRecord(
+                name="aether.assume",
+                operands=[],
+                operand_types=[],
+                results=[],
+                result_types=[],
+                attrs=attrs,
+                loc=loc,
+            )
+        )
+        if self._native_gb is not None:
+            self._native_gb.emit_assume(str(symbol), str(predicate), int(rhs), loc[0], loc[1])
+
+    def emit_cond(self, pred: TensorValue, then_fn: Any, else_fn: Any) -> list[Value]:
+        """构建结构化条件分支 `aether.cond`（支持 !aether.chain 串联与原生 C++ Region 直写）。"""
+        from aether.graph.native_bridge import _type_to_out_spec
+
+        loc = capture_user_loc()
+        entry_chain = self._current_chain
+        parent_ops = self._ops
+
+        # 1. 先在隔离局部 Ops 列表上追踪 then / else 分支，推断准确返回类型
+        # 注意：若直连 C++，先仅在 Python 侧收集结构，或者我们两段式追踪以预先获知 CondOp 结果类型：
+        saved_native_gb = self._native_gb
+        saved_native_map = dict(self._native_val_map)
+
+        def _trace_branch(fn: Any) -> tuple[list[OpRecord], list[Value], ChainValue]:
+            branch_ops: list[OpRecord] = []
+            self._ops = branch_ops
+            self._current_chain = entry_chain
+            self._native_gb = None  # 第一遍纯轻量类型/Op 收集，确保预先知道 CondOp 精确输出类型
+            raw = fn()
+            vals = list(raw) if isinstance(raw, (tuple, list)) else [raw]
+            return branch_ops, vals, self._current_chain
+
+        try:
+            then_ops, then_vals, then_chain = _trace_branch(then_fn)
+            else_ops, else_vals, else_chain = _trace_branch(else_fn)
+        finally:
+            self._ops = parent_ops
+            self._native_gb = saved_native_gb
+            self._native_val_map = saved_native_map
+
+        if len(then_vals) != len(else_vals):
+            raise ValueError(f"aether.cond branch output count mismatch: {len(then_vals)} vs {len(else_vals)}")
+        for i, (tv, ev) in enumerate(zip(then_vals, else_vals)):
+            if tv.type != ev.type:
+                raise ValueError(f"aether.cond branch output {i} type mismatch: {tv.type} vs {ev.type}")
+
+        res_types: list[TypeLike] = [v.type for v in then_vals] + [ChainType()]
+        res_names = [self._next_ssa("ch" if isinstance(rt, ChainType) else "v") for rt in res_types]
+        then_yield_names = [v.name for v in then_vals] + [then_chain.name]
+        else_yield_names = [v.name for v in else_vals] + [else_chain.name]
+
+        cond_attrs = {
+            "then_ops": then_ops,
+            "then_yields": then_yield_names,
+            "else_ops": else_ops,
+            "else_yields": else_yield_names,
+        }
+        self._ops.append(
+            OpRecord(
+                name="aether.cond",
+                operands=[pred.name, entry_chain.name],
+                operand_types=[pred.type, ChainType()],
+                results=res_names,
+                result_types=res_types,
+                attrs=cond_attrs,
+                loc=loc,
+            )
+        )
+
+        # 2. 直写 C++ MLIR-19 CondOp 双 Region
+        if self._native_gb is not None:
+            out_specs = [_type_to_out_spec(rt) for rt in res_types]
+            self._native_gb.begin_cond(self._native_val_map[pred.name], out_specs, loc[0], loc[1])
+            then_map = dict(self._native_val_map)
+            for bop in then_ops:
+                rids = emit_op_to_native_builder(
+                    self._native_gb, bop.name, [then_map[o] for o in bop.operands], bop.result_types, bop.attrs, bop.loc
+                )
+                for rn, rid in zip(bop.results, rids):
+                    then_map[rn] = rid
+            self._native_gb.emit_yield([then_map[y] for y in then_yield_names], loc[0], loc[1])
+
+            self._native_gb.switch_cond_else()
+            else_map = dict(self._native_val_map)
+            for bop in else_ops:
+                rids = emit_op_to_native_builder(
+                    self._native_gb, bop.name, [else_map[o] for o in bop.operands], bop.result_types, bop.attrs, bop.loc
+                )
+                for rn, rid in zip(bop.results, rids):
+                    else_map[rn] = rid
+            self._native_gb.emit_yield([else_map[y] for y in else_yield_names], loc[0], loc[1])
+
+            cond_res_ids = self._native_gb.end_cond()
+            for rname, rid in zip(res_names, cond_res_ids):
+                self._native_val_map[rname] = rid
+
+        wrapped: list[Value] = []
+        for rname, rty in zip(res_names, res_types):
+            if isinstance(rty, TensorType):
+                wrapped.append(TensorValue(rname, rty, self))
+            elif isinstance(rty, BufferType):
+                wrapped.append(BufferValue(rname, rty, self))
+            else:
+                wrapped.append(ChainValue(rname, rty, self))
+
+        self._current_chain = wrapped[-1]  # type: ignore[assignment]
+        return wrapped[:-1]
+
+    def emit_while(self, inits: Sequence[Value], cond_fn: Any, body_fn: Any) -> list[Value]:
+        """构建结构化循环 `aether.while`（自动携带全部张量/Buffer 状态与 !aether.chain）。"""
+        loc = capture_user_loc()
+        entry_chain = self._current_chain
+        parent_ops = self._ops
+        saved_native_gb = self._native_gb
+
+        init_vals = list(inits) + [entry_chain]
+        init_types: list[TypeLike] = [v.type for v in init_vals]
+
+        def _make_block_args(prefix: str) -> list[Value]:
+            args: list[Value] = []
+            for ty in init_types:
+                nm = self._next_ssa(prefix)
+                if isinstance(ty, TensorType):
+                    args.append(TensorValue(nm, ty, self))
+                elif isinstance(ty, BufferType):
+                    args.append(BufferValue(nm, ty, self))
+                else:
+                    args.append(ChainValue(nm, ty, self))
+            return args
+
+        cond_args = _make_block_args("wc")
+        body_args = _make_block_args("wb")
+
+        cond_ops: list[OpRecord] = []
+        body_ops: list[OpRecord] = []
+        try:
+            self._native_gb = None
+            self._ops = cond_ops
+            self._current_chain = cond_args[-1]  # type: ignore[assignment]
+            pred_val = cond_fn(*cond_args[:-1])
+            if not isinstance(pred_val, TensorValue):
+                raise TypeError("aether.while cond_fn must return a scalar bool TensorValue")
+
+            self._ops = body_ops
+            self._current_chain = body_args[-1]  # type: ignore[assignment]
+            raw_body = body_fn(*body_args[:-1])
+            body_out_vals = list(raw_body) if isinstance(raw_body, (tuple, list)) else [raw_body]
+            body_out_chain = self._current_chain
+        finally:
+            self._ops = parent_ops
+            self._native_gb = saved_native_gb
+
+        if len(body_out_vals) != len(inits):
+            raise ValueError(f"aether.while body output count mismatch: expected {len(inits)}, got {len(body_out_vals)}")
+        for i, (iv, bv) in enumerate(zip(inits, body_out_vals)):
+            if iv.type != bv.type:
+                raise ValueError(f"aether.while state {i} type mismatch: {iv.type} vs {bv.type}")
+
+        res_names = [self._next_ssa("ch" if isinstance(rt, ChainType) else "v") for rt in init_types]
+        body_yield_names = [v.name for v in body_out_vals] + [body_out_chain.name]
+
+        while_attrs = {
+            "cond_arg_names": [a.name for a in cond_args],
+            "cond_arg_types": list(init_types),
+            "cond_ops": cond_ops,
+            "cond_yield": pred_val.name,
+            "body_arg_names": [a.name for a in body_args],
+            "body_arg_types": list(init_types),
+            "body_ops": body_ops,
+            "body_yields": body_yield_names,
+        }
+        self._ops.append(
+            OpRecord(
+                name="aether.while",
+                operands=[v.name for v in init_vals],
+                operand_types=list(init_types),
+                results=res_names,
+                result_types=list(init_types),
+                attrs=while_attrs,
+                loc=loc,
+            )
+        )
+
+        # 直写 C++ MLIR-19 WhileOp 双 Region
+        if self._native_gb is not None:
+            init_ids = [self._native_val_map[v.name] for v in init_vals]
+            cond_arg_ids = self._native_gb.begin_while(init_ids, loc[0], loc[1])
+            cond_map = dict(self._native_val_map)
+            for aname, aid in zip(while_attrs["cond_arg_names"], cond_arg_ids):
+                cond_map[aname] = aid
+            for cop in cond_ops:
+                rids = emit_op_to_native_builder(
+                    self._native_gb, cop.name, [cond_map[o] for o in cop.operands], cop.result_types, cop.attrs, cop.loc
+                )
+                for rn, rid in zip(cop.results, rids):
+                    cond_map[rn] = rid
+            self._native_gb.emit_yield([cond_map[pred_val.name]], loc[0], loc[1])
+
+            body_arg_ids = self._native_gb.switch_while_body()
+            body_map = dict(self._native_val_map)
+            for aname, aid in zip(while_attrs["body_arg_names"], body_arg_ids):
+                body_map[aname] = aid
+            for bop in body_ops:
+                rids = emit_op_to_native_builder(
+                    self._native_gb, bop.name, [body_map[o] for o in bop.operands], bop.result_types, bop.attrs, bop.loc
+                )
+                for rn, rid in zip(bop.results, rids):
+                    body_map[rn] = rid
+            self._native_gb.emit_yield([body_map[y] for y in body_yield_names], loc[0], loc[1])
+
+            while_res_ids = self._native_gb.end_while()
+            for rname, rid in zip(res_names, while_res_ids):
+                self._native_val_map[rname] = rid
+
+        wrapped: list[Value] = []
+        for rname, rty in zip(res_names, init_types):
+            if isinstance(rty, TensorType):
+                wrapped.append(TensorValue(rname, rty, self))
+            elif isinstance(rty, BufferType):
+                wrapped.append(BufferValue(rname, rty, self))
+            else:
+                wrapped.append(ChainValue(rname, rty, self))
+
+        self._current_chain = wrapped[-1]  # type: ignore[assignment]
+        return wrapped[:-1]
+
     def output(self, *values: Value) -> None:
         self._outputs = list(values)
 

@@ -345,6 +345,99 @@ LogicalResult ReduceSumOp::verify() {
                         getKeepdims());
 }
 
+static bool isScalarBoolTensor(Type ty) {
+  auto t = llvm::dyn_cast<aether::TensorType>(ty);
+  if (!t) return false;
+  auto intTy = llvm::dyn_cast<IntegerType>(t.getElementType());
+  if (!intTy || intTy.getWidth() != 1) return false;
+  auto dims = t.getShape().getDims();
+  if (dims.empty()) return true; // rank-0 scalar bool
+  int64_t total = 1;
+  for (Attribute d : dims) {
+    auto c = llvm::dyn_cast<sh::ConstDimAttr>(d);
+    if (!c || c.getValue() <= 0) return false;
+    total *= c.getValue();
+  }
+  return total == 1;
+}
+
+LogicalResult YieldOp::verify() {
+  Operation *parent = getOperation()->getParentOp();
+  if (!parent || !isa<CondOp, WhileOp>(parent))
+    return emitOpError("aether.yield must be nested inside aether.cond or aether.while");
+  return success();
+}
+
+LogicalResult CondOp::verify() {
+  if (!isScalarBoolTensor(getPred().getType()))
+    return emitOpError("aether.cond predicate must be a scalar i1/bool aether.tensor");
+  if (getThenRegion().empty() || getElseRegion().empty())
+    return emitOpError("aether.cond requires non-empty then and else regions");
+  auto thenYield = dyn_cast_or_null<YieldOp>(getThenRegion().front().getTerminator());
+  auto elseYield = dyn_cast_or_null<YieldOp>(getElseRegion().front().getTerminator());
+  if (!thenYield || !elseYield)
+    return emitOpError("aether.cond branches must terminate with aether.yield");
+  if (thenYield.getOperands().size() != getResults().size() ||
+      elseYield.getOperands().size() != getResults().size())
+    return emitOpError("aether.cond branch yield count must match result count");
+  for (size_t i = 0; i < getResults().size(); ++i) {
+    Type resTy = getResults()[i].getType();
+    if (thenYield.getOperands()[i].getType() != resTy)
+      return emitOpError("aether.cond then-branch yield ") << i << " type mismatch: expected "
+             << resTy << ", got " << thenYield.getOperands()[i].getType();
+    if (elseYield.getOperands()[i].getType() != resTy)
+      return emitOpError("aether.cond else-branch yield ") << i << " type mismatch: expected "
+             << resTy << ", got " << elseYield.getOperands()[i].getType();
+  }
+  return success();
+}
+
+LogicalResult WhileOp::verify() {
+  if (getInits().size() != getResults().size())
+    return emitOpError("aether.while init count must match result count");
+  for (size_t i = 0; i < getInits().size(); ++i) {
+    if (getInits()[i].getType() != getResults()[i].getType())
+      return emitOpError("aether.while init/result ") << i << " type mismatch";
+  }
+  if (getCondRegion().empty() || getBodyRegion().empty())
+    return emitOpError("aether.while requires non-empty cond and body regions");
+  Block &condBlk = getCondRegion().front();
+  Block &bodyBlk = getBodyRegion().front();
+  if (condBlk.getNumArguments() != getInits().size() ||
+      bodyBlk.getNumArguments() != getInits().size())
+    return emitOpError("aether.while region block argument count must match init count");
+  for (size_t i = 0; i < getInits().size(); ++i) {
+    if (condBlk.getArgument(i).getType() != getInits()[i].getType())
+      return emitOpError("aether.while cond block arg ") << i << " type mismatch";
+    if (bodyBlk.getArgument(i).getType() != getInits()[i].getType())
+      return emitOpError("aether.while body block arg ") << i << " type mismatch";
+  }
+  auto condYield = dyn_cast_or_null<YieldOp>(condBlk.getTerminator());
+  if (!condYield || condYield.getOperands().size() != 1 ||
+      !isScalarBoolTensor(condYield.getOperands()[0].getType()))
+    return emitOpError("aether.while cond region must yield a single scalar i1/bool tensor");
+  auto bodyYield = dyn_cast_or_null<YieldOp>(bodyBlk.getTerminator());
+  if (!bodyYield || bodyYield.getOperands().size() != getResults().size())
+    return emitOpError("aether.while body region yield count must match result count");
+  for (size_t i = 0; i < getResults().size(); ++i) {
+    if (bodyYield.getOperands()[i].getType() != getResults()[i].getType())
+      return emitOpError("aether.while body yield ") << i << " type mismatch";
+  }
+  return success();
+}
+
+LogicalResult AssumeOp::verify() {
+  if (getSymbol().empty())
+    return emitOpError("aether.assume requires a non-empty symbol name");
+  StringRef pred = getPredicate();
+  if (pred != "ge" && pred != "le" && pred != "gt" && pred != "lt" &&
+      pred != "eq" && pred != "divisible_by")
+    return emitOpError("aether.assume unsupported predicate: ") << pred;
+  if (pred == "divisible_by" && getRhs() <= 0)
+    return emitOpError("aether.assume divisible_by requires positive divisor, got ") << getRhs();
+  return success();
+}
+
 LogicalResult CallOp::verify() {
   Operation *symTableOp = SymbolTable::getNearestSymbolTable(getOperation());
   if (!symTableOp)

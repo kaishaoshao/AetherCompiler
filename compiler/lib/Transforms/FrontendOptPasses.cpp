@@ -18,6 +18,8 @@ namespace aether {
 #define GEN_PASS_DEF_FUSEHORIZONTALMATMUL
 #define GEN_PASS_DEF_SPECIALIZESHAPES
 #define GEN_PASS_DEF_INLINECALLS
+#define GEN_PASS_DEF_SIMPLIFYWITHCONSTRAINTS
+#define GEN_PASS_DEF_AUTOMIXEDPRECISION
 #include "aether/Transforms/Passes.h.inc"
 } // namespace aether
 
@@ -42,18 +44,52 @@ struct ElimIdentityBroadcast : public OpRewritePattern<BroadcastToOp> {
 struct ElimIdentityReshape : public OpRewritePattern<ReshapeOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(ReshapeOp op, PatternRewriter &rewriter) const override {
-    if (op.getInput().getType() != op.getResult().getType()) return failure();
-    rewriter.replaceOp(op, op.getInput());
-    return success();
+    if (op.getInput().getType() == op.getResult().getType()) {
+      rewriter.replaceOp(op, op.getInput());
+      return success();
+    }
+    // 连续 Reshape 合并：Reshape(Reshape(x)) -> Reshape(x)
+    if (auto prev = op.getInput().getDefiningOp<ReshapeOp>()) {
+      if (prev.getInput().getType() == op.getResult().getType()) {
+        rewriter.replaceOp(op, prev.getInput());
+        return success();
+      }
+      rewriter.replaceOpWithNewOp<ReshapeOp>(op, op.getResult().getType(), prev.getInput());
+      return success();
+    }
+    return failure();
   }
 };
+
+static bool isLosslessWideningCast(Type srcElem, Type midElem) {
+  if (midElem.isF32() && (srcElem.isF16() || srcElem.isBF16())) return true;
+  if (auto si = llvm::dyn_cast<IntegerType>(srcElem)) {
+    if (auto mi = llvm::dyn_cast<IntegerType>(midElem)) {
+      return mi.getWidth() > si.getWidth() && mi.getSignedness() == si.getSignedness();
+    }
+  }
+  return false;
+}
 
 struct ElimIdentityCast : public OpRewritePattern<CastOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(CastOp op, PatternRewriter &rewriter) const override {
-    if (op.getInput().getType() != op.getResult().getType()) return failure();
-    rewriter.replaceOp(op, op.getInput());
-    return success();
+    if (op.getInput().getType() == op.getResult().getType()) {
+      rewriter.replaceOp(op, op.getInput());
+      return success();
+    }
+    // 无损冗余 Cast 链消除：f16 -> f32 -> f16 或 bf16 -> f32 -> bf16 直接折叠回原张量
+    if (auto prev = op.getInput().getDefiningOp<CastOp>()) {
+      if (prev.getInput().getType() == op.getResult().getType()) {
+        auto origTy = cast<aether::TensorType>(prev.getInput().getType());
+        auto midTy = cast<aether::TensorType>(prev.getResult().getType());
+        if (isLosslessWideningCast(origTy.getElementType(), midTy.getElementType())) {
+          rewriter.replaceOp(op, prev.getInput());
+          return success();
+        }
+      }
+    }
+    return failure();
   }
 };
 
@@ -440,6 +476,254 @@ struct InlineCallsPass
         callOp.erase();
       }
     }
+  }
+};
+
+//===----------------------------------------------------------------------===//
+// Pass 6: SimplifyWithConstraintsPass (`--aether-simplify-constraints`)
+//===----------------------------------------------------------------------===//
+
+struct SymConstraint {
+  std::optional<int64_t> minVal;
+  std::optional<int64_t> maxVal;
+  std::optional<int64_t> exactVal;
+  SmallVector<int64_t> divisors;
+
+  bool isDivisibleBy(int64_t k) const {
+    if (k <= 0) return false;
+    if (k == 1) return true;
+    if (exactVal && (*exactVal % k == 0)) return true;
+    for (int64_t d : divisors) {
+      if (d % k == 0) return true;
+    }
+    return false;
+  }
+};
+
+static bool exprIsDivisibleBy(Attribute dim, int64_t k,
+                              const llvm::StringMap<SymConstraint> &table) {
+  if (k <= 0) return false;
+  if (k == 1) return true;
+  if (auto c = llvm::dyn_cast<sh::ConstDimAttr>(dim))
+    return c.getValue() % k == 0;
+  if (auto s = llvm::dyn_cast<sh::SymDimAttr>(dim)) {
+    auto it = table.find(s.getName());
+    return it != table.end() && it->second.isDivisibleBy(k);
+  }
+  if (auto e = llvm::dyn_cast<sh::ExprDimAttr>(dim)) {
+    if (e.getKind() == "mul")
+      return exprIsDivisibleBy(e.getLhs(), k, table) ||
+             exprIsDivisibleBy(e.getRhs(), k, table);
+    if (e.getKind() == "add" || e.getKind() == "sub")
+      return exprIsDivisibleBy(e.getLhs(), k, table) &&
+             exprIsDivisibleBy(e.getRhs(), k, table);
+  }
+  return false;
+}
+
+static Attribute simplifyDimWithConstraints(MLIRContext *ctx, Attribute dim,
+                                            const llvm::StringMap<SymConstraint> &table) {
+  if (auto s = llvm::dyn_cast<sh::SymDimAttr>(dim)) {
+    auto it = table.find(s.getName());
+    if (it != table.end() && it->second.exactVal)
+      return sh::ConstDimAttr::get(ctx, *it->second.exactVal);
+    return dim;
+  }
+  auto e = llvm::dyn_cast<sh::ExprDimAttr>(dim);
+  if (!e) return dim;
+
+  Attribute lhs = simplifyDimWithConstraints(ctx, e.getLhs(), table);
+  Attribute rhs = simplifyDimWithConstraints(ctx, e.getRhs(), table);
+  StringRef kind = e.getKind();
+
+  // 1. 整除性归约：若 x % k == 0，则 mod(x, k) -> 0，ceildiv(x, k) -> floordiv(x, k)
+  if (auto cRhs = llvm::dyn_cast<sh::ConstDimAttr>(rhs)) {
+    int64_t k = cRhs.getValue();
+    if (kind == "mod" && exprIsDivisibleBy(lhs, k, table))
+      return sh::ConstDimAttr::get(ctx, 0);
+    if (kind == "ceildiv" && exprIsDivisibleBy(lhs, k, table))
+      return sh::ExprDimAttr::getCanonical(ctx, "floordiv", lhs, rhs);
+
+    // 2. 对齐乘除消元：mul(floordiv(x, k), k) -> x（当 x % k == 0）
+    if (kind == "mul") {
+      if (auto inner = llvm::dyn_cast<sh::ExprDimAttr>(lhs)) {
+        if ((inner.getKind() == "floordiv" || inner.getKind() == "ceildiv") &&
+            inner.getRhs() == rhs && exprIsDivisibleBy(inner.getLhs(), k, table)) {
+          return inner.getLhs();
+        }
+      }
+    }
+
+    // 3. 上下界归约：若 sym >= c，则 max(sym, c) -> sym；若 sym <= c，则 min(sym, c) -> sym
+    if (auto sLhs = llvm::dyn_cast<sh::SymDimAttr>(lhs)) {
+      auto it = table.find(sLhs.getName());
+      if (it != table.end()) {
+        if (kind == "max" && it->second.minVal && *it->second.minVal >= k)
+          return lhs;
+        if (kind == "min" && it->second.maxVal && *it->second.maxVal <= k)
+          return lhs;
+      }
+    }
+  }
+
+  return sh::ExprDimAttr::getCanonical(ctx, kind, lhs, rhs);
+}
+
+static Type simplifyTypeWithConstraints(MLIRContext *ctx, Type ty,
+                                        const llvm::StringMap<SymConstraint> &table) {
+  if (auto t = llvm::dyn_cast<aether::TensorType>(ty)) {
+    SmallVector<Attribute> dims;
+    for (Attribute d : t.getShape().getDims())
+      dims.push_back(simplifyDimWithConstraints(ctx, d, table));
+    return aether::TensorType::get(ctx, sh::ShapeAttr::get(ctx, dims),
+                                   t.getElementType(), t.getDevice(), t.getMetadata());
+  }
+  if (auto b = llvm::dyn_cast<aether::BufferType>(ty)) {
+    SmallVector<Attribute> dims;
+    for (Attribute d : b.getShape().getDims())
+      dims.push_back(simplifyDimWithConstraints(ctx, d, table));
+    return aether::BufferType::get(ctx, sh::ShapeAttr::get(ctx, dims),
+                                   b.getElementType(), b.getDevice(), b.getMetadata());
+  }
+  return ty;
+}
+
+struct SimplifyWithConstraintsPass
+    : public aether::impl::SimplifyWithConstraintsBase<SimplifyWithConstraintsPass> {
+  void runOnOperation() override {
+    MLIRContext *ctx = &getContext();
+    Builder b(ctx);
+    bool hasContradiction = false;
+
+    getOperation().walk([&](aether::GraphOp graphOp) {
+      llvm::StringMap<SymConstraint> table;
+      graphOp.walk([&](aether::AssumeOp assume) {
+        auto &c = table[assume.getSymbol()];
+        StringRef pred = assume.getPredicate();
+        int64_t val = assume.getRhs();
+        if (pred == "ge")
+          c.minVal = c.minVal ? std::max(*c.minVal, val) : val;
+        else if (pred == "gt")
+          c.minVal = c.minVal ? std::max(*c.minVal, val + 1) : (val + 1);
+        else if (pred == "le")
+          c.maxVal = c.maxVal ? std::min(*c.maxVal, val) : val;
+        else if (pred == "lt")
+          c.maxVal = c.maxVal ? std::min(*c.maxVal, val - 1) : (val - 1);
+        else if (pred == "eq") {
+          if (c.exactVal && *c.exactVal != val) {
+            assume.emitOpError("contradictory equality assumption for symbol '")
+                << assume.getSymbol() << "': " << *c.exactVal << " vs " << val;
+            hasContradiction = true;
+          }
+          c.exactVal = val;
+          c.minVal = c.minVal ? std::max(*c.minVal, val) : val;
+          c.maxVal = c.maxVal ? std::min(*c.maxVal, val) : val;
+        } else if (pred == "divisible_by") {
+          c.divisors.push_back(val);
+        }
+      });
+
+      // 校验区间与整除一致性（编译期尽早拒绝自相矛盾约束）
+      for (const auto &entry : table) {
+        const auto &c = entry.second;
+        if (c.minVal && c.maxVal && *c.minVal > *c.maxVal) {
+          graphOp.emitOpError("contradictory aether.assume bounds for symbol '")
+              << entry.first() << "': min=" << *c.minVal << " > max=" << *c.maxVal;
+          hasContradiction = true;
+        }
+        if (c.exactVal) {
+          for (int64_t d : c.divisors) {
+            if (*c.exactVal % d != 0) {
+              graphOp.emitOpError("contradictory aether.assume divisibility for symbol '")
+                  << entry.first() << "': eq=" << *c.exactVal << " not divisible by " << d;
+              hasContradiction = true;
+            }
+          }
+        }
+      }
+      if (hasContradiction || table.empty()) return;
+
+      graphOp.walk([&](Operation *op) {
+        for (Region &reg : op->getRegions())
+          for (Block &blk : reg)
+            for (BlockArgument arg : blk.getArguments())
+              arg.setType(simplifyTypeWithConstraints(ctx, arg.getType(), table));
+        for (OpResult res : op->getResults())
+          res.setType(simplifyTypeWithConstraints(ctx, res.getType(), table));
+      });
+
+      if (!graphOp.getBody().empty()) {
+        Block &entry = graphOp.getBody().front();
+        if (auto outOp = dyn_cast_or_null<aether::OutputOp>(entry.getTerminator())) {
+          SmallVector<Type> inTypes(entry.getArgumentTypes().begin(), entry.getArgumentTypes().end());
+          SmallVector<Type> outTypes(outOp.getOperandTypes().begin(), outOp.getOperandTypes().end());
+          graphOp.setFunctionTypeAttr(TypeAttr::get(b.getFunctionType(inTypes, outTypes)));
+        }
+      }
+    });
+
+    if (hasContradiction)
+      signalPassFailure();
+  }
+};
+
+//===----------------------------------------------------------------------===//
+// Pass 7: AutoMixedPrecisionPass (`--aether-auto-mixed-precision="dtype=bf16"`)
+//===----------------------------------------------------------------------===//
+
+struct AutoMixedPrecisionPass
+    : public aether::impl::AutoMixedPrecisionBase<AutoMixedPrecisionPass> {
+  using AutoMixedPrecisionBase::AutoMixedPrecisionBase;
+
+  void runOnOperation() override {
+    MLIRContext *ctx = &getContext();
+    Builder b(ctx);
+    Type lowElem;
+    if (dtype == "bf16")
+      lowElem = b.getBF16Type();
+    else if (dtype == "f16")
+      lowElem = b.getF16Type();
+    else {
+      getOperation().emitError("aether-auto-mixed-precision supports dtype=bf16 or f16, got: ") << dtype;
+      signalPassFailure();
+      return;
+    }
+
+    auto makeLowTy = [&](aether::TensorType t) -> aether::TensorType {
+      return aether::TensorType::get(ctx, t.getShape(), lowElem, t.getDevice(), t.getMetadata());
+    };
+
+    SmallVector<aether::MatmulOp> targetMatmuls;
+    getOperation().walk([&](aether::MatmulOp mm) {
+      auto lTy = cast<aether::TensorType>(mm.getLhs().getType());
+      auto rTy = cast<aether::TensorType>(mm.getRhs().getType());
+      auto oTy = cast<aether::TensorType>(mm.getResult().getType());
+      if (lTy.getElementType().isF32() && rTy.getElementType().isF32() &&
+          oTy.getElementType().isF32()) {
+        targetMatmuls.push_back(mm);
+      }
+    });
+
+    for (aether::MatmulOp mm : targetMatmuls) {
+      OpBuilder ob(mm);
+      Location loc = mm.getLoc();
+      auto lTy = cast<aether::TensorType>(mm.getLhs().getType());
+      auto rTy = cast<aether::TensorType>(mm.getRhs().getType());
+      auto oTy = cast<aether::TensorType>(mm.getResult().getType());
+
+      Value lLow = ob.create<aether::CastOp>(loc, makeLowTy(lTy), mm.getLhs());
+      Value rLow = ob.create<aether::CastOp>(loc, makeLowTy(rTy), mm.getRhs());
+      Value mmLow = ob.create<aether::MatmulOp>(loc, makeLowTy(oTy), lLow, rLow);
+      Value outF32 = ob.create<aether::CastOp>(loc, oTy, mmLow);
+      mm.getResult().replaceAllUsesWith(outF32);
+      mm.erase();
+    }
+
+    // 清理相邻低精度算子之间的冗余 f32 往返 Cast
+    RewritePatternSet patterns(ctx);
+    patterns.add<ElimIdentityCast>(ctx);
+    if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
+      signalPassFailure();
   }
 };
 

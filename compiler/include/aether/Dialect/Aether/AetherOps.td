@@ -368,6 +368,40 @@ def Aether_AllToAllOp : Aether_Op<"collective.all_to_all", [Pure]> {
   let hasVerifier = 1;
 }
 
+def Aether_YieldOp : Aether_Op<"yield", [Terminator, Pure]> {
+  let summary = "Terminates an aether.cond or aether.while region with yielded SSA values";
+  let arguments = (ins Variadic<AnyType>:$operands);
+  let assemblyFormat = "attr-dict ($operands^ `:` type($operands))?";
+  let hasVerifier = 1;
+}
+
+def Aether_CondOp : Aether_Op<"cond"> {
+  let summary = "Structured conditional branch with explicit !aether.chain side-effect threading";
+  let arguments = (ins Aether_TensorType:$pred);
+  let results = (outs Variadic<AnyType>:$results);
+  let regions = (region SizedRegion<1>:$thenRegion, SizedRegion<1>:$elseRegion);
+  let hasVerifier = 1;
+}
+
+def Aether_WhileOp : Aether_Op<"while"> {
+  let summary = "Structured loop carrying tensor/buffer/chain state across iterations";
+  let arguments = (ins Variadic<AnyType>:$inits);
+  let results = (outs Variadic<AnyType>:$results);
+  let regions = (region SizedRegion<1>:$condRegion, SizedRegion<1>:$bodyRegion);
+  let hasVerifier = 1;
+}
+
+def Aether_AssumeOp : Aether_Op<"assume"> {
+  let summary = "Declarative L0 symbolic dimension bound or divisibility constraint (e.g. seq_len >= 1, hidden % 128 == 0)";
+  let arguments = (ins
+    StrAttr:$symbol,
+    StrAttr:$predicate,
+    I64Attr:$rhs
+  );
+  let assemblyFormat = "$symbol $predicate $rhs attr-dict";
+  let hasVerifier = 1;
+}
+
 def Aether_CallOp : Aether_Op<"call"> {
   let summary = "Modular subgraph invocation referencing another aether.graph in the same module";
   let arguments = (ins

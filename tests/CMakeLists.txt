@@ -14,6 +14,7 @@ if(FILECHECK_BIN)
     idempotent_pipeline
     opt_elim_identity_and_transpose
     collective_all_reduce
+    cond_and_while
   )
   foreach(_t ${_positive_mlir_tests})
     add_test(
@@ -43,6 +44,16 @@ if(FILECHECK_BIN)
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/call_and_inline.mlir --aether-frontend-pipeline --aether-inline-calls | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/call_and_inline.mlir"
   )
 
+  add_test(
+    NAME mlir_opt_simplify_constraints
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_simplify_constraints.mlir --aether-simplify-constraints | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_simplify_constraints.mlir"
+  )
+
+  add_test(
+    NAME mlir_opt_auto_mixed_precision
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_auto_mixed_precision.mlir --aether-auto-mixed-precision='dtype=bf16' --aether-elim-identity | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/opt_auto_mixed_precision.mlir"
+  )
+
   # 严格隔离的参考中后端 Lowering 测试 (Layer 1 aether -> MLIR func + linalg)
   add_test(
     NAME mlir_conv_aether_to_linalg
@@ -56,10 +67,14 @@ if(FILECHECK_BIN)
     verify_invalid_softmax_axis
     verify_invalid_transpose_perm
     verify_invalid_call
+    verify_invalid_cond
+    neg_assume_contradiction
   )
   foreach(_t ${_negative_mlir_tests})
     if(_t STREQUAL "validate_device_mismatch")
       set(_flag "--aether-validate-devices")
+    elseif(_t STREQUAL "neg_assume_contradiction")
+      set(_flag "--aether-simplify-constraints")
     else()
       set(_flag "")
     endif()

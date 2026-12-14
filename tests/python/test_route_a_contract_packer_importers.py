@@ -107,10 +107,14 @@ def test_p0_2_dialect_abi_version_all_to_all_and_op_binding_completeness() -> No
     core_text = (repo_root / "bindings/src/aether_core.cpp").read_text(encoding="utf-8")
     td_ops = re.findall(r'def Aether_\w+\s*:\s*Aether_Op<"([^"]+)"', td_text)
     structural = {"graph", "output"}
+    region_structured = {"cond": "begin_cond", "while": "begin_while"}
     for op_mnemonic in td_ops:
         if op_mnemonic in structural:
             continue
-        expected_bind = "emit_" + op_mnemonic.replace("collective.", "").replace(".", "_")
+        if op_mnemonic in region_structured:
+            expected_bind = region_structured[op_mnemonic]
+        else:
+            expected_bind = "emit_" + op_mnemonic.replace("collective.", "").replace(".", "_")
         assert f'"{expected_bind}"' in core_text, (
             f"AetherOps.td op 'aether.{op_mnemonic}' missing nanobind method '{expected_bind}' in aether_core.cpp"
         )

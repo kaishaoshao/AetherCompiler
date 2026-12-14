@@ -55,6 +55,26 @@ def InlineCalls : Pass<"aether-inline-calls", "mlir::ModuleOp"> {
   ];
 }
 
+def SimplifyWithConstraints : Pass<"aether-simplify-constraints", "mlir::ModuleOp"> {
+  let summary = "Verify L0 aether.assume symbolic constraints and simplify divisible/bounded dim expressions";
+  let dependentDialects = [
+    "::aether::AetherDialect",
+    "::aether::sh::AetherSHDialect"
+  ];
+}
+
+def AutoMixedPrecision : Pass<"aether-auto-mixed-precision", "mlir::ModuleOp"> {
+  let summary = "Convert f32 matmul/conv compute ops to target low-precision (bf16/f16) while preserving f32 norms/softmax";
+  let options = [
+    Option<"dtype", "dtype", "std::string", "\"bf16\"",
+           "Target reduced compute dtype: bf16 or f16">
+  ];
+  let dependentDialects = [
+    "::aether::AetherDialect",
+    "::aether::sh::AetherSHDialect"
+  ];
+}
+
 def ValidateDevices : Pass<"aether-validate-devices", "mlir::ModuleOp"> {
   let summary = "Verify device placement consistency across all aether ops";
 }

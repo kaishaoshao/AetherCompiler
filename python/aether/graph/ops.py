@@ -297,6 +297,40 @@ def buffer_slice_store(
     )
 
 
+def assume(symbol: str | Dim, predicate: str, rhs: int) -> None:
+    """声明 L0 符号维度约束（支持 ge / le / gt / lt / eq / divisible_by）。"""
+    sym_name = str(symbol)
+    if predicate not in ("ge", "le", "gt", "lt", "eq", "divisible_by"):
+        raise ValueError(f"Unsupported aether.assume predicate: {predicate}")
+    if predicate == "divisible_by" and int(rhs) <= 0:
+        raise ValueError(f"divisible_by requires positive divisor, got {rhs}")
+    Graph.current().emit_assume(sym_name, predicate, int(rhs))
+
+
+def assume_ge(symbol: str | Dim, min_val: int) -> None:
+    assume(symbol, "ge", min_val)
+
+
+def assume_le(symbol: str | Dim, max_val: int) -> None:
+    assume(symbol, "le", max_val)
+
+
+def assume_divisible(symbol: str | Dim, divisor: int) -> None:
+    assume(symbol, "divisible_by", divisor)
+
+
+def cond(pred: TensorValue, then_fn: Any, else_fn: Any) -> list[Value]:
+    """结构化条件分支 `aether.cond`（支持任意嵌套算子与 !aether.chain 副作用串联）。"""
+    if pred.type.dtype != DType.bool:
+        raise TypeError(f"aether.cond predicate must have DType.bool, got {pred.type.dtype}")
+    return Graph.current().emit_cond(pred, then_fn, else_fn)
+
+
+def while_loop(inits: Sequence[Value], cond_fn: Any, body_fn: Any) -> list[Value]:
+    """结构化循环 `aether.while`（跨迭代携带 Tensor / Buffer / !aether.chain 状态）。"""
+    return Graph.current().emit_while(inits, cond_fn, body_fn)
+
+
 def call(
     callee: str,
     operands: Sequence[Value],

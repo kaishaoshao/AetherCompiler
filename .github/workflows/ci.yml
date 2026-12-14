@@ -38,7 +38,7 @@ jobs:
             -DPython_EXECUTABLE="$(pwd)/.venv/bin/python3"
           cmake --build build -j"$(nproc)"
 
-      - name: Run CTest (17/17 FileCheck + C++ .aetherbc round-trip + AetherToLinalg)
+      - name: Run CTest (22/22 FileCheck + C++ .aetherbc round-trip + AetherToLinalg)
         run: ctest --test-dir build --output-on-failure
 
       - name: Editable install via scikit-build-core and verify aether-compile CLI
@@ -75,7 +75,7 @@ jobs:
           cmake -G Ninja -S . -B build-asan             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_C_COMPILER=clang-19             -DCMAKE_CXX_COMPILER=clang++-19             -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir             -DAETHER_BUILD_PYTHON=OFF             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan -j"$(nproc)"
 
-      - name: Run 17/17 CTest under ASan + UBSan (zero UAF/leak/UB)
+      - name: Run 22/22 CTest under ASan + UBSan (zero UAF/leak/UB)
         env:
           ASAN_OPTIONS: "allow_user_poisoning=0:detect_leaks=0:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"

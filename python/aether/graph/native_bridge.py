@@ -409,7 +409,54 @@ def _lower_single_graph_into_gb(gb: Any, ir: GraphModuleIR) -> list[int]:
         else:
             raise TypeError(f"Unsupported arg type for native MLIR lowering: {ty}")
 
+    def _emit_region_ops(region_ops: Sequence[Any], local_map: dict[str, int]) -> None:
+        for rop in region_ops:
+            if rop.name == "aether.assume":
+                fn, fl = _parse_loc(rop.loc)
+                gb.emit_assume(str(rop.attrs["symbol"]), str(rop.attrs["predicate"]), int(rop.attrs["rhs"]), fn, fl)
+            else:
+                rins = [local_map[o] for o in rop.operands]
+                rids = emit_op_to_native_builder(gb, rop.name, rins, rop.result_types, rop.attrs, rop.loc)
+                for rn, rid in zip(rop.results, rids):
+                    local_map[rn] = rid
+
     for op in ir.ops:
+        fn, fl = _parse_loc(op.loc)
+        if op.name == "aether.assume":
+            gb.emit_assume(str(op.attrs["symbol"]), str(op.attrs["predicate"]), int(op.attrs["rhs"]), fn, fl)
+            continue
+        if op.name == "aether.cond":
+            out_specs = [_type_to_out_spec(rt) for rt in op.result_types]
+            gb.begin_cond(val_map[op.operands[0]], out_specs, fn, fl)
+            tmap = dict(val_map)
+            _emit_region_ops(op.attrs["then_ops"], tmap)
+            gb.emit_yield([tmap[y] for y in op.attrs["then_yields"]], fn, fl)
+            gb.switch_cond_else()
+            emap = dict(val_map)
+            _emit_region_ops(op.attrs["else_ops"], emap)
+            gb.emit_yield([emap[y] for y in op.attrs["else_yields"]], fn, fl)
+            res_ids = gb.end_cond()
+            for rname, rid in zip(op.results, res_ids):
+                val_map[rname] = rid
+            continue
+        if op.name == "aether.while":
+            init_ids = [val_map[o] for o in op.operands]
+            cond_arg_ids = gb.begin_while(init_ids, fn, fl)
+            cmap = dict(val_map)
+            for an, aid in zip(op.attrs["cond_arg_names"], cond_arg_ids):
+                cmap[an] = aid
+            _emit_region_ops(op.attrs["cond_ops"], cmap)
+            gb.emit_yield([cmap[op.attrs["cond_yield"]]], fn, fl)
+            body_arg_ids = gb.switch_while_body()
+            bmap = dict(val_map)
+            for an, aid in zip(op.attrs["body_arg_names"], body_arg_ids):
+                bmap[an] = aid
+            _emit_region_ops(op.attrs["body_ops"], bmap)
+            gb.emit_yield([bmap[y] for y in op.attrs["body_yields"]], fn, fl)
+            res_ids = gb.end_while()
+            for rname, rid in zip(op.results, res_ids):
+                val_map[rname] = rid
+            continue
         ins = [val_map[o] for o in op.operands]
         res_ids = emit_op_to_native_builder(gb, op.name, ins, op.result_types, op.attrs, op.loc)
         for rname, rid in zip(op.results, res_ids):

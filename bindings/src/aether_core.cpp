@@ -247,12 +247,19 @@ struct PyGraphBuilder {
     std::vector<Value> values;
   };
 
+  struct RegionFrame {
+    Operation *ownerOp;
+    OpBuilder::InsertPoint savedIP;
+    bool isWhile;
+  };
+
   AetherPyContext *pyCtx;
   OwningOpRef<ModuleOp> module;
   aether::GraphOp graphOp;
   OpBuilder builder;
   std::vector<Value> values;
   std::vector<GraphFrame> frameStack;
+  std::vector<RegionFrame> regionStack;
 
   PyGraphBuilder(AetherPyContext *ctx, const std::string &name,
                  const std::vector<std::string> &symParams)
@@ -830,6 +837,144 @@ struct PyGraphBuilder {
     return ids;
   }
 
+  void emitAssume(const std::string &symbol, const std::string &predicate,
+                  int64_t rhs, const std::string &file, int line) {
+    builder.create<aether::AssumeOp>(
+        makeLoc(file, line), builder.getStringAttr(symbol),
+        builder.getStringAttr(predicate), builder.getI64IntegerAttr(rhs));
+  }
+
+  void emitYield(const std::vector<size_t> &operands, const std::string &file, int line) {
+    SmallVector<Value> vals;
+    for (size_t id : operands) vals.push_back(values.at(id));
+    builder.create<aether::YieldOp>(makeLoc(file, line), vals);
+  }
+
+  Type parseOutSpec(const nb::tuple &spec) {
+    std::string kind = nb::cast<std::string>(spec[0]);
+    if (kind == "chain")
+      return aether::ChainType::get(&pyCtx->ctx);
+    if (kind == "buffer")
+      return makeBufferType(
+          nb::cast<std::vector<std::string>>(spec[1]),
+          nb::cast<std::string>(spec[2]),
+          nb::cast<std::string>(spec[3]),
+          nb::cast<int>(spec[4]));
+    return makeTensorType(
+        nb::cast<std::vector<std::string>>(spec[1]),
+        nb::cast<std::string>(spec[2]),
+        nb::cast<std::string>(spec[3]),
+        nb::cast<int>(spec[4]));
+  }
+
+  // --- 结构化条件分支 aether.cond（begin_cond -> switch_cond_else -> end_cond）---
+  void beginCond(size_t predId, const nb::list &outSpecs, const std::string &file, int line) {
+    SmallVector<Type> resTypes;
+    for (auto specObj : outSpecs)
+      resTypes.push_back(parseOutSpec(nb::cast<nb::tuple>(specObj)));
+    auto condOp = builder.create<aether::CondOp>(
+        makeLoc(file, line), resTypes, values.at(predId));
+    auto savedIP = builder.saveInsertionPoint();
+    Block *thenBlk = new Block();
+    condOp.getThenRegion().push_back(thenBlk);
+    Block *elseBlk = new Block();
+    condOp.getElseRegion().push_back(elseBlk);
+    regionStack.push_back(RegionFrame{condOp.getOperation(), savedIP, false});
+    builder.setInsertionPointToEnd(thenBlk);
+  }
+
+  void switchCondElse() {
+    if (regionStack.empty() || regionStack.back().isWhile)
+      throw std::runtime_error("switch_cond_else called outside begin_cond");
+    auto condOp = cast<aether::CondOp>(regionStack.back().ownerOp);
+    builder.setInsertionPointToEnd(&condOp.getElseRegion().front());
+  }
+
+  std::vector<size_t> endCond() {
+    if (regionStack.empty() || regionStack.back().isWhile)
+      throw std::runtime_error("end_cond called outside begin_cond");
+    RegionFrame rf = regionStack.back();
+    regionStack.pop_back();
+    auto condOp = cast<aether::CondOp>(rf.ownerOp);
+    builder.restoreInsertionPoint(rf.savedIP);
+    std::vector<size_t> ids;
+    for (Value r : condOp.getResults()) ids.push_back(pushValue(r));
+    return ids;
+  }
+
+  // --- 结构化循环 aether.while（begin_while -> switch_while_body -> end_while）---
+  std::vector<size_t> beginWhile(const std::vector<size_t> &initIds,
+                                 const std::string &file, int line) {
+    SmallVector<Value> inits;
+    SmallVector<Type> resTypes;
+    for (size_t id : initIds) {
+      inits.push_back(values.at(id));
+      resTypes.push_back(values.at(id).getType());
+    }
+    auto loc = makeLoc(file, line);
+    auto whileOp = builder.create<aether::WhileOp>(loc, resTypes, inits);
+    auto savedIP = builder.saveInsertionPoint();
+    Block *condBlk = new Block();
+    whileOp.getCondRegion().push_back(condBlk);
+    Block *bodyBlk = new Block();
+    whileOp.getBodyRegion().push_back(bodyBlk);
+
+    std::vector<size_t> condArgIds;
+    for (Type t : resTypes) {
+      condArgIds.push_back(pushValue(condBlk->addArgument(t, loc)));
+      bodyBlk->addArgument(t, loc);
+    }
+    regionStack.push_back(RegionFrame{whileOp.getOperation(), savedIP, true});
+    builder.setInsertionPointToEnd(condBlk);
+    return condArgIds;
+  }
+
+  std::vector<size_t> switchWhileBody() {
+    if (regionStack.empty() || !regionStack.back().isWhile)
+      throw std::runtime_error("switch_while_body called outside begin_while");
+    auto whileOp = cast<aether::WhileOp>(regionStack.back().ownerOp);
+    Block &bodyBlk = whileOp.getBodyRegion().front();
+    builder.setInsertionPointToEnd(&bodyBlk);
+    std::vector<size_t> bodyArgIds;
+    for (BlockArgument arg : bodyBlk.getArguments())
+      bodyArgIds.push_back(pushValue(arg));
+    return bodyArgIds;
+  }
+
+  std::vector<size_t> endWhile() {
+    if (regionStack.empty() || !regionStack.back().isWhile)
+      throw std::runtime_error("end_while called outside begin_while");
+    RegionFrame rf = regionStack.back();
+    regionStack.pop_back();
+    auto whileOp = cast<aether::WhileOp>(rf.ownerOp);
+    builder.restoreInsertionPoint(rf.savedIP);
+    std::vector<size_t> ids;
+    for (Value r : whileOp.getResults()) ids.push_back(pushValue(r));
+    return ids;
+  }
+
+  void simplifyConstraints() {
+    ScopedDiagCapture diag(&pyCtx->ctx);
+    PassManager pm(&pyCtx->ctx);
+    pm.addPass(aether::createSimplifyWithConstraints());
+    if (failed(pm.run(*module)))
+      throw std::runtime_error(diag.formatError("Aether simplify-constraints pass failed"));
+    if (failed(verify(*module)))
+      throw std::runtime_error(diag.formatError("Aether IR verification failed after simplify-constraints"));
+  }
+
+  void autoMixedPrecision(const std::string &targetDtype) {
+    ScopedDiagCapture diag(&pyCtx->ctx);
+    PassManager pm(&pyCtx->ctx);
+    aether::AutoMixedPrecisionOptions opts;
+    opts.dtype = targetDtype;
+    pm.addPass(aether::createAutoMixedPrecision(opts));
+    if (failed(pm.run(*module)))
+      throw std::runtime_error(diag.formatError("Aether auto-mixed-precision pass failed"));
+    if (failed(verify(*module)))
+      throw std::runtime_error(diag.formatError("Aether IR verification failed after auto-mixed-precision"));
+  }
+
   void inlineCalls() {
     ScopedDiagCapture diag(&pyCtx->ctx);
     PassManager pm(&pyCtx->ctx);
@@ -851,8 +996,10 @@ struct PyGraphBuilder {
     if (doInlineCalls)
       pm.addPass(aether::createInlineCalls());
     if (optPipeline) {
+      pm.addPass(aether::createSimplifyWithConstraints());
       aether::buildOptPipeline(pm);
     } else if (runPipeline) {
+      pm.addPass(aether::createSimplifyWithConstraints());
       aether::buildFrontendPipeline(pm);
     }
     if (!specializeSpec.empty()) {
@@ -1168,6 +1315,16 @@ NB_MODULE(_core, m) {
       .def("begin_subgraph", &PyGraphBuilder::beginSubgraph)
       .def("end_subgraph", &PyGraphBuilder::endSubgraph)
       .def("emit_call", &PyGraphBuilder::emitCall)
+      .def("emit_assume", &PyGraphBuilder::emitAssume)
+      .def("emit_yield", &PyGraphBuilder::emitYield)
+      .def("begin_cond", &PyGraphBuilder::beginCond)
+      .def("switch_cond_else", &PyGraphBuilder::switchCondElse)
+      .def("end_cond", &PyGraphBuilder::endCond)
+      .def("begin_while", &PyGraphBuilder::beginWhile)
+      .def("switch_while_body", &PyGraphBuilder::switchWhileBody)
+      .def("end_while", &PyGraphBuilder::endWhile)
+      .def("simplify_constraints", &PyGraphBuilder::simplifyConstraints)
+      .def("auto_mixed_precision", &PyGraphBuilder::autoMixedPrecision)
       .def("inline_calls", &PyGraphBuilder::inlineCalls)
       .def("export_artifact", &PyGraphBuilder::exportArtifact)
       .def("run_frontend_pipeline", &PyGraphBuilder::runFrontendPipeline)

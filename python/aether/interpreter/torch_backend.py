@@ -390,6 +390,60 @@ class AetherTorchInterpreter:
                 for dst in range(n_lanes)
             ]
 
+        if op.name == "aether.assume":
+            sym = str(op.attrs["symbol"])
+            pred = str(op.attrs["predicate"])
+            rhs = int(op.attrs["rhs"])
+            if sym in sym_bindings:
+                val = int(sym_bindings[sym])
+                ok = (
+                    (pred == "ge" and val >= rhs)
+                    or (pred == "le" and val <= rhs)
+                    or (pred == "gt" and val > rhs)
+                    or (pred == "lt" and val < rhs)
+                    or (pred == "eq" and val == rhs)
+                    or (pred == "divisible_by" and val % rhs == 0)
+                )
+                if not ok:
+                    raise ValueError(
+                        f"Runtime shape violates aether.assume: {sym}={val} failed '{pred} {rhs}'"
+                    )
+            return []
+
+        if op.name == "aether.cond":
+            pred_t = env[op.operands[0]]
+            cond_bool = bool(pred_t.item())
+            branch_ops = op.attrs["then_ops"] if cond_bool else op.attrs["else_ops"]
+            yield_names = op.attrs["then_yields"] if cond_bool else op.attrs["else_yields"]
+            local_env = dict(env)
+            for bop in branch_ops:
+                bouts = self._dispatch(bop, local_env, sym_bindings)
+                for rn, bv in zip(bop.results, bouts):
+                    local_env[rn] = bv
+            return [local_env[y] for y in yield_names]
+
+        if op.name == "aether.while":
+            state_vals = [env[o] for o in op.operands]
+            for _iter in range(100000):
+                c_env = dict(env)
+                for an, av in zip(op.attrs["cond_arg_names"], state_vals):
+                    c_env[an] = av
+                for cop in op.attrs["cond_ops"]:
+                    couts = self._dispatch(cop, c_env, sym_bindings)
+                    for rn, cv in zip(cop.results, couts):
+                        c_env[rn] = cv
+                if not bool(c_env[op.attrs["cond_yield"]].item()):
+                    return state_vals
+                b_env = dict(env)
+                for an, av in zip(op.attrs["body_arg_names"], state_vals):
+                    b_env[an] = av
+                for bop in op.attrs["body_ops"]:
+                    bouts = self._dispatch(bop, b_env, sym_bindings)
+                    for rn, bv in zip(bop.results, bouts):
+                        b_env[rn] = bv
+                state_vals = [b_env[y] for y in op.attrs["body_yields"]]
+            raise RuntimeError("aether.while exceeded max safety iteration limit (100000)")
+
         if op.name == "aether.call":
             callee = str(op.attrs["callee"])
             sub_ir = self.graph_ir.subgraphs[callee]

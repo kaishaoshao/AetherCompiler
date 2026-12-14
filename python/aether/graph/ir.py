@@ -217,6 +217,67 @@ class GraphModuleIR:
                         loc=op.loc,
                     )
                 )
+            elif op.name == "aether.cond":
+                def _leg_branch(branch_ops: list[OpRecord], base_types: dict[str, TypeLike]) -> list[OpRecord]:
+                    sub = GraphModuleIR(
+                        name=f"{self.name}_cond_branch",
+                        sym_params=list(self.sym_params),
+                        arg_names=list(base_types.keys()),
+                        arg_types=list(base_types.values()),
+                        ops=list(branch_ops),
+                        output_names=[],
+                        output_types=[],
+                        external_weights=dict(self.external_weights),
+                        is_legalized=False,
+                    )
+                    return sub.run_frontend_pipeline().ops
+
+                new_attrs = dict(op.attrs)
+                new_attrs["then_ops"] = _leg_branch(op.attrs["then_ops"], value_types)
+                new_attrs["else_ops"] = _leg_branch(op.attrs["else_ops"], value_types)
+                record_op(
+                    OpRecord(
+                        name="aether.cond",
+                        operands=list(op.operands),
+                        operand_types=cur_operand_types,
+                        results=list(op.results),
+                        result_types=list(op.result_types),
+                        attrs=new_attrs,
+                        loc=op.loc,
+                    )
+                )
+            elif op.name == "aether.while":
+                def _leg_region(reg_ops: list[OpRecord], arg_names: list[str], arg_types: list[TypeLike]) -> list[OpRecord]:
+                    merged = dict(value_types)
+                    for an, at in zip(arg_names, arg_types):
+                        merged[an] = at
+                    sub = GraphModuleIR(
+                        name=f"{self.name}_while_region",
+                        sym_params=list(self.sym_params),
+                        arg_names=list(merged.keys()),
+                        arg_types=list(merged.values()),
+                        ops=list(reg_ops),
+                        output_names=[],
+                        output_types=[],
+                        external_weights=dict(self.external_weights),
+                        is_legalized=False,
+                    )
+                    return sub.run_frontend_pipeline().ops
+
+                new_attrs = dict(op.attrs)
+                new_attrs["cond_ops"] = _leg_region(op.attrs["cond_ops"], op.attrs["cond_arg_names"], op.attrs["cond_arg_types"])
+                new_attrs["body_ops"] = _leg_region(op.attrs["body_ops"], op.attrs["body_arg_names"], op.attrs["body_arg_types"])
+                record_op(
+                    OpRecord(
+                        name="aether.while",
+                        operands=list(op.operands),
+                        operand_types=cur_operand_types,
+                        results=list(op.results),
+                        result_types=list(op.result_types),
+                        attrs=new_attrs,
+                        loc=op.loc,
+                    )
+                )
             else:
                 record_op(
                     OpRecord(
@@ -259,7 +320,11 @@ class GraphModuleIR:
         for sub_ir in self.subgraphs.values():
             sub_ir.validate_devices()
         for op in self.ops:
-            if op.name in ("aether.transfer", "aether.chain.create", "aether.collective.all_reduce", "aether.collective.all_gather", "aether.collective.all_to_all", "aether.call"):
+            if op.name in (
+                "aether.transfer", "aether.chain.create", "aether.collective.all_reduce",
+                "aether.collective.all_gather", "aether.collective.all_to_all", "aether.call",
+                "aether.cond", "aether.while", "aether.assume",
+            ):
                 continue
             expected = None
             for ty in (*op.operand_types, *op.result_types):
@@ -329,6 +394,18 @@ class GraphModuleIR:
                 params = op.attrs.get("parameters", {})
                 lines.append(
                     f'    {lhs_res} = aether.custom "{sym}"({ops_str}) {{parameters = {params}}} : ({in_tys}) -> ({out_tys}){loc_str}'
+                )
+            elif op.name == "aether.assume":
+                lines.append(
+                    f'    aether.assume "{op.attrs["symbol"]}" "{op.attrs["predicate"]}" {op.attrs["rhs"]}{loc_str}'
+                )
+            elif op.name == "aether.cond":
+                lines.append(
+                    f"    {lhs_res} = aether.cond ({op.operands[0]}) [then={len(op.attrs['then_ops'])}ops, else={len(op.attrs['else_ops'])}ops] : ({in_tys}) -> ({out_tys}){loc_str}"
+                )
+            elif op.name == "aether.while":
+                lines.append(
+                    f"    {lhs_res} = aether.while ({ops_str}) [cond={len(op.attrs['cond_ops'])}ops, body={len(op.attrs['body_ops'])}ops] : ({in_tys}) -> ({out_tys}){loc_str}"
                 )
             elif op.name == "aether.call":
                 callee = op.attrs["callee"]
