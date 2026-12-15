@@ -217,3 +217,15 @@ def test_riscv64_fusion_tiling_and_dealloc_memory_savings_qemu(tmp_path: Path):
     assert res["opt_hwm"] < res["base_hwm"]
     assert res["opt_frees"] > 0
     assert res["rvv_insns"] > 30
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_static_workspace_zero_malloc_and_npu_target_abstraction(tmp_path: Path):
+    """Verify hardware-agnostic TargetProfile + --aether-static-memory-plan produces 0 model malloc/free
+    on qemu-riscv64 and compiles the exact same .aetherbc for generic-npu-sram256k."""
+    mod = _load_rv_demo()
+    res = mod.run_static_workspace_zero_malloc_riscv(tmp_path)
+    assert res["cos"] > 0.999999 and res["diff"] < 1e-4
+    assert res["dyn_model_allocs"] > 0 and res["stat_model_allocs"] == 0
+    assert res["ws_bytes"] < res["unplanned_bytes"]
+    assert res["rvv_insns"] >= 30

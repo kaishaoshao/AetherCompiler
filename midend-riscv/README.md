@@ -8,10 +8,10 @@
   [Frozen Frontend Contract]
    model.aetherbc + model.weights_plan.json
         │
-        ▼  aether-opt --aether-to-linalg [--aether-linalg-fuse] [--aether-linalg-tile=tile-sizes=16,16,16]
+        ▼  aether-opt --aether-to-linalg [--aether-linalg-fuse] [--aether-linalg-tile=target=<profile>]
    model.linalg.mlir    (PagedAttention / Mutable MemRef KV Pool / Fused Elementwise / Tiled Matmul / MoE / UE8M0 / scf.if / scf.while)
         │
-        ▼  mlir-opt-19  (One-Shot Bufferize -> Out-Params -> [Buffer Deallocation] -> Loops -> LLVM Dialect -> C ABI Wrappers)
+        ▼  mlir-opt-19  (One-Shot Bufferize -> Out-Params -> [--aether-static-memory-plan=target=<profile>] -> Loops -> LLVM Dialect -> C ABI)
    model.llvm.mlir  ──►  mlir-translate-19 --mlir-to-llvmir  ──►  model.ll
         │
         ▼  clang-19 --target=riscv64-unknown-linux-gnu -march=rv64gc|rv64gcv -O3 -nostdlib -fuse-ld=lld-19

@@ -79,6 +79,11 @@ if(FILECHECK_BIN)
   )
 
   add_test(
+    NAME mlir_conv_aether_target_and_static_memory_plan
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_target_and_static_memory_plan.mlir --aether-static-memory-plan=target=generic-npu-sram256k | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_target_and_static_memory_plan.mlir"
+  )
+
+  add_test(
     NAME mlir_conv_aether_to_linalg_full_llm
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir"
   )

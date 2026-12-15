@@ -108,6 +108,8 @@ def _generate_c_harness(abi: dict) -> str:
         "extern void rv_read_exact(int fd, void *buf, size_t n);",
         "extern void rv_write_exact(int fd, const void *buf, size_t n);",
         "extern void *malloc(size_t size);",
+        "extern void aether_rv_begin_model(void);",
+        "extern void aether_rv_end_model(void);",
         "",
     ]
 
@@ -132,8 +134,27 @@ def _generate_c_harness(abi: dict) -> str:
             lines.append(f"}} {sname};")
             lines.append("")
 
+    ws_bytes = int(abi.get("workspace_bytes", 0))
+    ws_align = int(abi.get("workspace_alignment", 64))
+    if ws_bytes > 0:
+        if "MemRef_i8_1D" not in defined:
+            defined.add("MemRef_i8_1D")
+            lines.append("typedef struct {")
+            lines.append("  int8_t *allocated;")
+            lines.append("  int8_t *aligned;")
+            lines.append("  int64_t offset;")
+            lines.append("  int64_t sizes[1];")
+            lines.append("  int64_t strides[1];")
+            lines.append("} MemRef_i8_1D;")
+            lines.append("")
+        lines.append(f"static int8_t g_static_workspace[{ws_bytes}] __attribute__((aligned({ws_align})));")
+        lines.append("")
+
     # Declare _mlir_ciface_<fn>
-    sig_params = ", ".join(f"{sn} *arg{i}" for i, sn in enumerate(struct_names))
+    sig_list = [f"{sn} *arg{i}" for i, sn in enumerate(struct_names)]
+    if ws_bytes > 0:
+        sig_list.append("MemRef_i8_1D *ws_arg")
+    sig_params = ", ".join(sig_list)
     lines.append(f"extern void {abi['c_symbol']}({sig_params});")
     lines.append("")
     lines.append("int aether_rv_main(void) {")
@@ -160,8 +181,19 @@ def _generate_c_harness(abi: dict) -> str:
         else:
             lines.append(f"  for (int64_t k = 0; k < numel{i}; ++k) buf{i}[k] = 0;")
 
-    call_args = ", ".join(f"&mr{i}" for i in range(len(all_args)))
+    call_list = [f"&mr{i}" for i in range(len(all_args))]
+    if ws_bytes > 0:
+        lines.append("  MemRef_i8_1D mr_ws;")
+        lines.append("  mr_ws.allocated = g_static_workspace;")
+        lines.append("  mr_ws.aligned = g_static_workspace;")
+        lines.append("  mr_ws.offset = 0;")
+        lines.append(f"  mr_ws.sizes[0] = {ws_bytes};")
+        lines.append("  mr_ws.strides[0] = 1;")
+        call_list.append("&mr_ws")
+    call_args = ", ".join(call_list)
+    lines.append("  aether_rv_begin_model();")
     lines.append(f"  {abi['c_symbol']}({call_args});")
+    lines.append("  aether_rv_end_model();")
 
     for i in range(num_in_and_w, len(all_args)):
         ct = _C_DTYPE[all_args[i]["dtype"]]
@@ -187,6 +219,8 @@ def compile_aetherbc_to_riscv(
     fuse: bool = False,
     tile_sizes: tuple[int, int, int] | None = None,
     dealloc_buffers: bool = False,
+    target_profile: str | None = None,
+    static_plan: bool = False,
     aether_opt: str | None = None,
 ) -> dict:
     """Compile frozen `.aetherbc` into a static RISC-V 64-bit ELF (`rv64gc` or `rv64gcv`)."""
@@ -209,9 +243,14 @@ def compile_aetherbc_to_riscv(
     stage1_cmd = [aether_opt_bin, str(bc_path), "--aether-to-linalg"]
     if fuse:
         stage1_cmd.extend(["--aether-linalg-fuse", "--canonicalize", "--cse"])
-    if tile_sizes is not None:
-        ts_str = ",".join(str(int(x)) for x in tile_sizes)
-        stage1_cmd.append(f"--aether-linalg-tile=tile-sizes={ts_str}")
+    if tile_sizes is not None or target_profile:
+        tile_opts = []
+        if target_profile:
+            tile_opts.append(f"target={target_profile}")
+        if tile_sizes is not None:
+            ts_str = ",".join(str(int(x)) for x in tile_sizes)
+            tile_opts.append(f"tile-sizes={ts_str}")
+        stage1_cmd.append(f"--aether-linalg-tile={' '.join(tile_opts)}")
     res1 = subprocess.run(
         stage1_cmd,
         capture_output=True,
@@ -221,35 +260,101 @@ def compile_aetherbc_to_riscv(
     linalg_path.write_text(res1.stdout, encoding="utf-8")
     abi = _parse_func_abi(res1.stdout)
 
-    # Stage 2: MLIR-19 Bufferization + Out-Params (+ optional Buffer Deallocation) + Loops + LLVM Dialect + C ABI
+    # Stage 2: MLIR-19 Bufferization + Out-Params (+ optional Static Memory Plan / Dealloc) + Loops + LLVM Dialect + C ABI
     llvm_mlir_path = out_root / f"{stem}.llvm.mlir"
-    mlir_stage2 = [
-        mlir_opt_bin,
-        str(linalg_path),
-        "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=true",
-        "--buffer-results-to-out-params=hoist-static-allocs=false",
-    ]
-    if dealloc_buffers:
+    ws_meta: dict = {
+        "static_plan": bool(static_plan),
+        "target_profile": target_profile,
+        "workspace_bytes": 0,
+        "workspace_unplanned_bytes": 0,
+        "workspace_alignment": 64,
+        "workspace_num_buffers": 0,
+        "workspace_fits_sram": None,
+        "remaining_dynamic_allocs": None,
+    }
+    if static_plan:
+        buf_mlir_path = out_root / f"{stem}.bufferized.mlir"
+        planned_mlir_path = out_root / f"{stem}.planned.mlir"
+        subprocess.run(
+            [
+                mlir_opt_bin,
+                str(linalg_path),
+                "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=true",
+                "--buffer-results-to-out-params=hoist-static-allocs=false",
+                "-o",
+                str(buf_mlir_path),
+            ],
+            check=True,
+        )
+        plan_opts = [f"target={target_profile}"] if target_profile else ["alignment=64"]
+        res_plan = subprocess.run(
+            [aether_opt_bin, str(buf_mlir_path), f"--aether-static-memory-plan={' '.join(plan_opts)}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        planned_mlir_path.write_text(res_plan.stdout, encoding="utf-8")
+
+        def _extract_i64(attr: str, default: int = 0) -> int:
+            m = re.search(rf"aether\.{attr}\s*=\s*(\d+)", res_plan.stdout)
+            return int(m.group(1)) if m else default
+
+        ws_meta["workspace_bytes"] = _extract_i64("workspace_bytes", 0)
+        ws_meta["workspace_unplanned_bytes"] = _extract_i64("workspace_unplanned_bytes", 0)
+        ws_meta["workspace_alignment"] = _extract_i64("workspace_alignment", 64)
+        ws_meta["workspace_num_buffers"] = _extract_i64("workspace_num_buffers", 0)
+        mf = re.search(r"aether\.workspace_fits_sram\s*=\s*(true|false)", res_plan.stdout)
+        ws_meta["workspace_fits_sram"] = (mf.group(1) == "true") if mf else None
+        ws_meta["remaining_dynamic_allocs"] = res_plan.stdout.count("memref.alloc")
+        abi.update(ws_meta)
+
+        mlir_stage2b = [
+            mlir_opt_bin,
+            str(planned_mlir_path),
+            "--convert-linalg-to-loops",
+            "--expand-strided-metadata",
+            "--lower-affine",
+            "--convert-scf-to-cf",
+            "--arith-expand",
+            "--convert-math-to-llvm",
+            "--convert-arith-to-llvm",
+            "--finalize-memref-to-llvm",
+            "--llvm-request-c-wrappers",
+            "--convert-func-to-llvm",
+            "--reconcile-unrealized-casts",
+            "-o",
+            str(llvm_mlir_path),
+        ]
+        subprocess.run(mlir_stage2b, check=True)
+    else:
+        abi.update(ws_meta)
+        mlir_stage2 = [
+            mlir_opt_bin,
+            str(linalg_path),
+            "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=true",
+            "--buffer-results-to-out-params=hoist-static-allocs=false",
+        ]
+        if dealloc_buffers:
+            mlir_stage2.extend([
+                "--buffer-deallocation-pipeline",
+                "--convert-bufferization-to-memref",
+            ])
         mlir_stage2.extend([
-            "--buffer-deallocation-pipeline",
-            "--convert-bufferization-to-memref",
+            "--convert-linalg-to-loops",
+            "--expand-strided-metadata",
+            "--lower-affine",
+            "--convert-scf-to-cf",
+            "--arith-expand",
+            "--convert-math-to-llvm",
+            "--convert-arith-to-llvm",
+            "--finalize-memref-to-llvm",
+            "--llvm-request-c-wrappers",
+            "--convert-func-to-llvm",
+            "--reconcile-unrealized-casts",
+            "-o",
+            str(llvm_mlir_path),
         ])
-    mlir_stage2.extend([
-        "--convert-linalg-to-loops",
-        "--expand-strided-metadata",
-        "--lower-affine",
-        "--convert-scf-to-cf",
-        "--arith-expand",
-        "--convert-math-to-llvm",
-        "--convert-arith-to-llvm",
-        "--finalize-memref-to-llvm",
-        "--llvm-request-c-wrappers",
-        "--convert-func-to-llvm",
-        "--reconcile-unrealized-casts",
-        "-o",
-        str(llvm_mlir_path),
-    ])
-    subprocess.run(mlir_stage2, check=True)
+        subprocess.run(mlir_stage2, check=True)
 
     # Stage 3: MLIR LLVM Dialect -> LLVM IR (.ll)
     ll_path = out_root / f"{stem}.ll"
@@ -345,10 +450,12 @@ def main() -> None:
     parser.add_argument("--opt-level", default="O3", choices=["O0", "O1", "O2", "O3"])
     parser.add_argument("--fuse", action="store_true", help="Enable --aether-linalg-fuse elementwise fusion")
     parser.add_argument("--dealloc", action="store_true", help="Enable MLIR buffer-deallocation-pipeline for heap reuse")
-    parser.add_argument("--tile-sizes", default="", help="Optional M,N,K tile sizes for --aether-linalg-tile, e.g. 16,16,16")
+    parser.add_argument("--target", default="", help="Hardware-agnostic TargetProfile preset (rv64gc | rv64gcv-v256 | generic-npu-sram256k | generic-npu-sram2m)")
+    parser.add_argument("--static-plan", action="store_true", help="Enable --aether-static-memory-plan (zero model malloc/free via .bss workspace)")
+    parser.add_argument("--tile-sizes", default="", help="Optional M,N,K tile sizes override for --aether-linalg-tile, e.g. 16,16,16")
     args = parser.parse_args()
     ts = tuple(int(x) for x in args.tile_sizes.split(",")) if args.tile_sizes.strip() else None
-    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, fuse=args.fuse, tile_sizes=ts, dealloc_buffers=args.dealloc)
+    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, fuse=args.fuse, tile_sizes=ts, dealloc_buffers=args.dealloc, target_profile=args.target or None, static_plan=args.static_plan)
     print(json.dumps(abi, indent=2))
 
 

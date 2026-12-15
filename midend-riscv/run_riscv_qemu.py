@@ -52,7 +52,7 @@ def _parse_mem_telemetry(stderr_bytes: bytes) -> dict[str, int]:
     import re
     text = stderr_bytes.decode("utf-8", errors="ignore")
     m = re.search(
-        r"AETHER_RV_MEM\s+peak_bytes=(\d+)\s+total_alloc_bytes=(\d+)\s+arena_hwm_bytes=(\d+)\s+alloc_count=(\d+)\s+free_count=(\d+)",
+        r"AETHER_RV_MEM\s+peak_bytes=(\d+)\s+total_alloc_bytes=(\d+)\s+arena_hwm_bytes=(\d+)\s+alloc_count=(\d+)\s+free_count=(\d+)\s+model_peak_bytes=(\d+)\s+model_alloc_count=(\d+)\s+model_free_count=(\d+)",
         text,
     )
     if not m:
@@ -63,6 +63,9 @@ def _parse_mem_telemetry(stderr_bytes: bytes) -> dict[str, int]:
         "arena_hwm_bytes": int(m.group(3)),
         "alloc_count": int(m.group(4)),
         "free_count": int(m.group(5)),
+        "model_peak_bytes": int(m.group(6)),
+        "model_alloc_count": int(m.group(7)),
+        "model_free_count": int(m.group(8)),
     }
 
 

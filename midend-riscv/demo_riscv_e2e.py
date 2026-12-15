@@ -542,6 +542,124 @@ def run_fusion_tiling_dealloc_benchmark_riscv(work_dir: Path) -> dict:
     }
 
 
+
+
+def run_static_workspace_zero_malloc_riscv(work_dir: Path) -> dict:
+    """RISC-V #8: Hardware-Agnostic TargetProfile + Static Memory Plan (0 model malloc/free on qemu-riscv64)
+    + Same `.aetherbc` compiled for future `generic-npu-sram256k` SRAM target!"""
+    import re
+    import subprocess
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    from compile_bc_to_riscv import _find_aether_opt, _find_tool
+
+    dev = DeviceRef.CPU(0)
+    m, d = 32, 64
+    with Graph("deep_mlp_static_plan", [TensorType(DType.f32, [m, d], device=dev)]) as g:
+        h = g.inputs[0]
+        for layer in range(4):
+            w = g.add_weight(Weight(f"l{layer}.w", DType.f32, [d, d], device=dev))
+            h = ops.silu(ops.matmul(h, w))
+        g.output(h)
+
+    cm = CompiledModel(g.build_ir(run_pipeline=True))
+    bc_path = work_dir / "deep_mlp_static.aetherbc"
+    cm.export_aetherbc(bc_path, opt_pipeline=True)
+
+    # A) Dynamic baseline (no static workspace plan)
+    abi_dyn = compile_aetherbc_to_riscv(
+        bc_path, work_dir / "ws_dyn_gc", arch="rv64gc", fuse=True, tile_sizes=None, static_plan=False
+    )
+    # B) Static Memory Plan + TargetProfile("rv64gcv-v256") -> ZERO model malloc/free!
+    abi_stat = compile_aetherbc_to_riscv(
+        bc_path, work_dir / "ws_stat_gc", arch="rv64gc", fuse=True, target_profile="rv64gcv-v256", static_plan=True
+    )
+    abi_stat_rvv = compile_aetherbc_to_riscv(
+        bc_path, work_dir / "ws_stat_gcv", arch="rv64gcv", vlen_bits=256, fuse=True, target_profile="rv64gcv-v256", static_plan=True
+    )
+
+    # C) Future Unknown NPU Dry-Run: EXACT SAME `.aetherbc` scheduled for `generic-npu-sram256k`!
+    aether_opt = _find_aether_opt()
+    mlir_opt = _find_tool("mlir-opt")
+    npu_linalg = subprocess.check_output(
+        [aether_opt, str(bc_path), "--aether-to-linalg", "--aether-linalg-fuse", "--aether-linalg-tile=target=generic-npu-sram256k"],
+        text=True,
+    )
+    npu_buf_path = work_dir / "npu_buf.mlir"
+    npu_linalg_path = work_dir / "npu_linalg.mlir"
+    npu_linalg_path.write_text(npu_linalg, encoding="utf-8")
+    subprocess.run(
+        [
+            mlir_opt,
+            str(npu_linalg_path),
+            "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=true",
+            "--buffer-results-to-out-params=hoist-static-allocs=false",
+            "-o",
+            str(npu_buf_path),
+        ],
+        check=True,
+    )
+    npu_planned = subprocess.check_output(
+        [aether_opt, str(npu_buf_path), "--aether-static-memory-plan=target=generic-npu-sram256k"],
+        text=True,
+    )
+    npu_tile_m = re.search(r"aether\.tile_sizes\s*=\s*array<i64:\s*([^>]+)>", npu_linalg)
+    npu_ws_m = re.search(r"aether\.workspace_bytes\s*=\s*(\d+)", npu_planned)
+    npu_unp_m = re.search(r"aether\.workspace_unplanned_bytes\s*=\s*(\d+)", npu_planned)
+    npu_align_m = re.search(r"aether\.workspace_alignment\s*=\s*(\d+)", npu_planned)
+    npu_fits_m = re.search(r"aether\.workspace_fits_sram\s*=\s*(true|false)", npu_planned)
+
+    rng = np.random.default_rng(2026)
+    x_np = (rng.standard_normal((m, d)) * 0.4).astype(np.float32)
+    weights = {f"l{i}.w": (rng.standard_normal((d, d)) * 0.2).astype(np.float32) for i in range(4)}
+
+    tel_dyn: dict[str, int] = {}
+    tel_stat: dict[str, int] = {}
+    (y_dyn,) = run_riscv_elf(abi_dyn["runtime_abi_path"], [x_np], weights, [(m, d)], telemetry_out=tel_dyn)
+    (y_stat,) = run_riscv_elf(abi_stat["runtime_abi_path"], [x_np], weights, [(m, d)], telemetry_out=tel_stat)
+
+    h_ref = x_np.copy()
+    for i in range(4):
+        h_ref = h_ref @ weights[f"l{i}.w"]
+        h_ref = h_ref / (1.0 + np.exp(-h_ref))
+    cos, diff = _cos_and_diff(y_stat, h_ref)
+    diff_vs_dyn = float(np.max(np.abs(y_stat - y_dyn)))
+
+    reuse_pct = 100.0 * (1.0 - abi_stat["workspace_bytes"] / max(1, abi_stat["workspace_unplanned_bytes"]))
+    print(
+        f"[RISC-V #8: TargetProfile + Static Memory Plan (0 Model malloc/free on qemu-riscv64)]\n"
+        f"  Dynamic Baseline: model_allocs={tel_dyn['model_alloc_count']}, model_peak={tel_dyn['model_peak_bytes'] / 1024:.1f} KB\n"
+        f"  Static Plan (rv64gcv-v256): model_allocs={tel_stat['model_alloc_count']}, model_peak={tel_stat['model_peak_bytes']} B | "
+        f".bss workspace={abi_stat['workspace_bytes'] / 1024:.1f} KB vs unplanned={abi_stat['workspace_unplanned_bytes'] / 1024:.1f} KB (-{reuse_pct:.1f}% reuse, {abi_stat['workspace_num_buffers']} bufs, 0 dynamic allocs)\n"
+        f"  Future NPU Target (generic-npu-sram256k): derived tiles=[{npu_tile_m.group(1) if npu_tile_m else '?'}], "
+        f"align={npu_align_m.group(1) if npu_align_m else '?'}B, SRAM workspace={int(npu_ws_m.group(1)) / 1024:.1f} KB / 256 KB (fits_sram={npu_fits_m.group(1) if npu_fits_m else '?'}, 0 dynamic allocs)\n"
+        f"  Parity on qemu-riscv64: CosSim={cos:.6f}, MaxAbsDiff={diff:.2e} (vs dyn={diff_vs_dyn:.2e}) | RV64GCV RVV insns={abi_stat_rvv['rvv_vector_insn_count']}"
+    )
+
+    assert cos > 0.999999 and diff < 1e-4
+    assert tel_dyn["model_alloc_count"] > 0
+    assert tel_stat["model_alloc_count"] == 0 and tel_stat["model_peak_bytes"] == 0
+    assert abi_stat["remaining_dynamic_allocs"] == 0
+    assert abi_stat["workspace_bytes"] < abi_stat["workspace_unplanned_bytes"]
+    assert npu_planned.count("memref.alloc") == 0
+    assert npu_fits_m and npu_fits_m.group(1) == "true"
+    assert int(npu_align_m.group(1)) == 128
+    assert int(npu_ws_m.group(1)) < int(npu_unp_m.group(1))
+    assert abi_stat_rvv["rvv_vector_insn_count"] >= 30
+    return {
+        "cos": cos,
+        "diff": diff,
+        "dyn_model_allocs": tel_dyn["model_alloc_count"],
+        "stat_model_allocs": tel_stat["model_alloc_count"],
+        "ws_bytes": abi_stat["workspace_bytes"],
+        "unplanned_bytes": abi_stat["workspace_unplanned_bytes"],
+        "npu_ws_bytes": int(npu_ws_m.group(1)),
+        "npu_tiles": npu_tile_m.group(1),
+        "rvv_insns": abi_stat_rvv["rvv_vector_insn_count"],
+    }
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="aether_riscv_e2e_") as td:
         wd = Path(td)
@@ -552,7 +670,8 @@ def main() -> None:
         run_control_flow_riscv(wd)
         run_paged_attention_continuous_batch_riscv(wd)
         run_fusion_tiling_dealloc_benchmark_riscv(wd)
-        print("\n=== ALL 7 RISC-V 64-BIT (RV64GC QEMU + RV64GCV RVV 1.0) E2E DEMOS PASSED ===")
+        run_static_workspace_zero_malloc_riscv(wd)
+        print("\n=== ALL 8 RISC-V 64-BIT (RV64GC QEMU + RV64GCV RVV 1.0) E2E DEMOS PASSED ===")
 
 
 if __name__ == "__main__":

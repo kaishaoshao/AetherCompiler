@@ -63,6 +63,23 @@ static size_t g_peak_bytes = 0;
 static size_t g_total_alloc_bytes = 0;
 static size_t g_alloc_count = 0;
 static size_t g_free_count = 0;
+static size_t g_model_live_bytes = 0;
+static size_t g_model_peak_bytes = 0;
+static size_t g_model_alloc_count = 0;
+static size_t g_model_free_count = 0;
+static int g_in_model = 0;
+
+void aether_rv_begin_model(void) {
+  g_in_model = 1;
+  g_model_live_bytes = 0;
+  g_model_peak_bytes = 0;
+  g_model_alloc_count = 0;
+  g_model_free_count = 0;
+}
+
+void aether_rv_end_model(void) {
+  g_in_model = 0;
+}
 
 void *malloc(size_t size) {
   size_t req = (size + 63u) & ~(size_t)63u;
@@ -79,6 +96,11 @@ void *malloc(size_t size) {
       if (g_live_bytes > g_peak_bytes) g_peak_bytes = g_live_bytes;
       g_total_alloc_bytes += blk->size;
       g_alloc_count += 1;
+      if (g_in_model) {
+        g_model_live_bytes += blk->size;
+        if (g_model_live_bytes > g_model_peak_bytes) g_model_peak_bytes = g_model_live_bytes;
+        g_model_alloc_count += 1;
+      }
       return (void *)(blk + 1);
     }
     pp = &blk->next_free;
@@ -95,6 +117,11 @@ void *malloc(size_t size) {
   if (g_live_bytes > g_peak_bytes) g_peak_bytes = g_live_bytes;
   g_total_alloc_bytes += req;
   g_alloc_count += 1;
+  if (g_in_model) {
+    g_model_live_bytes += req;
+    if (g_model_live_bytes > g_model_peak_bytes) g_model_peak_bytes = g_model_live_bytes;
+    g_model_alloc_count += 1;
+  }
   return (void *)(hdr + 1);
 }
 
@@ -112,6 +139,10 @@ void free(void *ptr) {
   if (hdr->magic != AETHER_BLK_MAGIC) return;
   if (g_live_bytes >= hdr->size) g_live_bytes -= hdr->size;
   g_free_count += 1;
+  if (g_in_model) {
+    if (g_model_live_bytes >= hdr->size) g_model_live_bytes -= hdr->size;
+    g_model_free_count += 1;
+  }
   hdr->next_free = g_free_list;
   g_free_list = hdr;
 }
@@ -150,6 +181,12 @@ static void rv_emit_mem_telemetry(void) {
   rv_write_u64(2, (uint64_t)g_alloc_count);
   rv_write_str(2, " free_count=");
   rv_write_u64(2, (uint64_t)g_free_count);
+  rv_write_str(2, " model_peak_bytes=");
+  rv_write_u64(2, (uint64_t)g_model_peak_bytes);
+  rv_write_str(2, " model_alloc_count=");
+  rv_write_u64(2, (uint64_t)g_model_alloc_count);
+  rv_write_str(2, " model_free_count=");
+  rv_write_u64(2, (uint64_t)g_model_free_count);
   rv_write_str(2, "\n");
 }
 

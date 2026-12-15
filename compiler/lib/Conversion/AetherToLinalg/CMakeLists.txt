@@ -1,7 +1,9 @@
 add_mlir_library(AetherToLinalg
+  TargetSpec.cpp
   AetherToLinalg.cpp
   AetherLinalgFuse.cpp
   AetherLinalgTile.cpp
+  AetherStaticMemoryPlan.cpp
 
   DEPENDS
   AetherConversionPassIncGen
