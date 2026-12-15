@@ -44,6 +44,7 @@ struct PlannedBuffer {
   int64_t alignedBytes = 0;
   int64_t offset = 0;
   bool spilledToDDR = false;
+  bool isSymbolicBounded = false;
 };
 
 static int64_t alignUp(int64_t val, int64_t align) {
@@ -127,13 +128,159 @@ struct AetherStaticMemoryPlanPass
       return it != opOrder.end() ? it->second : idx;
     };
 
+    // 解析 L0 `aether.sym_upper_bounds` 与 CLI `sym-upper-bounds` 及参数符号维映射
+    llvm::StringMap<int64_t> symBounds;
+    if (auto dict = funcOp->getAttrOfType<DictionaryAttr>("aether.sym_upper_bounds")) {
+      for (auto na : dict)
+        if (auto ia = dyn_cast<IntegerAttr>(na.getValue()))
+          symBounds[na.getName().strref()] = ia.getInt();
+    }
+    if (!symUpperBounds.empty()) {
+      llvm::SmallVector<llvm::StringRef> parts;
+      llvm::StringRef(symUpperBounds).split(parts, ',', -1, false);
+      for (llvm::StringRef kv : parts) {
+        auto [k, v] = kv.trim().split('=');
+        int64_t parsed = 0;
+        if (!k.empty() && !v.getAsInteger(10, parsed) && parsed > 0)
+          symBounds[k.trim()] = parsed;
+      }
+    }
+    llvm::DenseMap<std::pair<unsigned, unsigned>, std::string> argSymMap;
+    if (auto arr = funcOp->getAttrOfType<ArrayAttr>("aether.arg_sym_dims")) {
+      for (Attribute a : arr) {
+        if (auto sa = dyn_cast<StringAttr>(a)) {
+          auto [lhs, sym] = sa.getValue().split('=');
+          auto [aStr, axStr] = lhs.split(':');
+          unsigned aIdx = 0, axIdx = 0;
+          if (!aStr.getAsInteger(10, aIdx) && !axStr.getAsInteger(10, axIdx))
+            argSymMap[{aIdx, axIdx}] = sym.str();
+        }
+      }
+    }
+
+    std::function<std::optional<int64_t>(Value, int)> resolveUpperBound =
+        [&](Value v, int depth) -> std::optional<int64_t> {
+      if (depth > 8) return std::nullopt;
+      if (auto cst = v.getDefiningOp<arith::ConstantIndexOp>())
+        return cst.value();
+      if (auto dimOp = v.getDefiningOp<memref::DimOp>()) {
+        auto idxOpt = dimOp.getConstantIndex();
+        if (!idxOpt) return std::nullopt;
+        unsigned ax = static_cast<unsigned>(*idxOpt);
+        Value src = dimOp.getSource();
+        if (auto mt = dyn_cast<MemRefType>(src.getType())) {
+          if (ax < mt.getRank() && !mt.isDynamicDim(ax))
+            return mt.getDimSize(ax);
+        }
+        if (auto ba = dyn_cast<BlockArgument>(src)) {
+          auto it = argSymMap.find({ba.getArgNumber(), ax});
+          if (it != argSymMap.end()) {
+            auto bit = symBounds.find(it->second);
+            if (bit != symBounds.end()) return bit->second;
+          }
+        }
+        if (auto srcAlloc = src.getDefiningOp<memref::AllocOp>()) {
+          auto mt = srcAlloc.getType();
+          unsigned dynPos = 0;
+          for (unsigned d = 0; d < ax; ++d)
+            if (mt.isDynamicDim(d)) dynPos++;
+          if (dynPos < srcAlloc.getDynamicSizes().size())
+            return resolveUpperBound(srcAlloc.getDynamicSizes()[dynPos], depth + 1);
+        }
+        if (auto srcView = src.getDefiningOp<memref::ViewOp>()) {
+          auto mt = srcView.getType();
+          unsigned dynPos = 0;
+          for (unsigned d = 0; d < ax; ++d)
+            if (mt.isDynamicDim(d)) dynPos++;
+          if (dynPos < srcView.getSizes().size())
+            return resolveUpperBound(srcView.getSizes()[dynPos], depth + 1);
+        }
+        if (auto forOp = src.getDefiningOp<scf::ForOp>()) {
+          unsigned resIdx = cast<OpResult>(src).getResultNumber();
+          if (resIdx < forOp.getInitArgs().size()) {
+            Value initArg = forOp.getInitArgs()[resIdx];
+            // Trace dim of initArg via synthetic recursive check
+            if (auto ba = dyn_cast<BlockArgument>(initArg)) {
+              auto it = argSymMap.find({ba.getArgNumber(), ax});
+              if (it != argSymMap.end()) {
+                auto bit = symBounds.find(it->second);
+                if (bit != symBounds.end()) return bit->second;
+              }
+            }
+            if (auto iaAlloc = initArg.getDefiningOp<memref::AllocOp>()) {
+              auto mt = iaAlloc.getType();
+              unsigned dynPos = 0;
+              for (unsigned d = 0; d < ax; ++d)
+                if (mt.isDynamicDim(d)) dynPos++;
+              if (dynPos < iaAlloc.getDynamicSizes().size())
+                return resolveUpperBound(iaAlloc.getDynamicSizes()[dynPos], depth + 1);
+            }
+            if (auto iaView = initArg.getDefiningOp<memref::ViewOp>()) {
+              auto mt = iaView.getType();
+              unsigned dynPos = 0;
+              for (unsigned d = 0; d < ax; ++d)
+                if (mt.isDynamicDim(d)) dynPos++;
+              if (dynPos < iaView.getSizes().size())
+                return resolveUpperBound(iaView.getSizes()[dynPos], depth + 1);
+            }
+          }
+        }
+        if (auto subOp = src.getDefiningOp<memref::SubViewOp>()) {
+          auto mixedSizes = subOp.getMixedSizes();
+          if (ax < mixedSizes.size()) {
+            if (auto attr = dyn_cast<Attribute>(mixedSizes[ax]))
+              return cast<IntegerAttr>(attr).getInt();
+            if (auto sv = dyn_cast<Value>(mixedSizes[ax]))
+              return resolveUpperBound(sv, depth + 1);
+          }
+        }
+      }
+      if (auto addOp = v.getDefiningOp<arith::AddIOp>()) {
+        auto a = resolveUpperBound(addOp.getLhs(), depth + 1);
+        auto b = resolveUpperBound(addOp.getRhs(), depth + 1);
+        if (a && b) return *a + *b;
+      }
+      if (auto mulOp = v.getDefiningOp<arith::MulIOp>()) {
+        auto a = resolveUpperBound(mulOp.getLhs(), depth + 1);
+        auto b = resolveUpperBound(mulOp.getRhs(), depth + 1);
+        if (a && b) return *a * *b;
+      }
+      return std::nullopt;
+    };
+
     SmallVector<PlannedBuffer> buffers;
+    int64_t symBoundedCount = 0;
     for (Operation &op : entry) {
       auto allocOp = dyn_cast<memref::AllocOp>(&op);
       if (!allocOp) continue;
       MemRefType ty = allocOp.getType();
-      if (!ty.hasStaticShape() || !ty.getLayout().isIdentity() || ty.getMemorySpace())
+      if (!ty.getLayout().isIdentity() || ty.getMemorySpace())
         continue;
+
+      int64_t rawByteSize = 0;
+      bool isSymBounded = false;
+      if (ty.hasStaticShape()) {
+        rawByteSize = computeStaticByteSize(ty);
+      } else {
+        // 动态维度：尝试通过 L0 aether.assume 上界计算编译期最坏字节数！
+        int64_t maxNumel = 1;
+        unsigned dynIdx = 0;
+        bool allBounded = true;
+        for (int64_t d : ty.getShape()) {
+          if (ShapedType::isDynamic(d)) {
+            if (dynIdx >= allocOp.getDynamicSizes().size()) { allBounded = false; break; }
+            auto ub = resolveUpperBound(allocOp.getDynamicSizes()[dynIdx++], 0);
+            if (!ub || *ub <= 0) { allBounded = false; break; }
+            maxNumel *= *ub;
+          } else {
+            maxNumel *= d;
+          }
+        }
+        if (!allBounded) continue;
+        int64_t eb = (ty.getElementType().getIntOrFloatBitWidth() + 7) / 8;
+        rawByteSize = std::max<int64_t>(1, maxNumel * std::max<int64_t>(1, eb));
+        isSymBounded = true;
+      }
 
       SmallVector<Value> worklist{allocOp.getResult()};
       llvm::SmallPtrSet<Value, 16> visited{allocOp.getResult()};
@@ -179,8 +326,10 @@ struct AetherStaticMemoryPlanPass
       pb.deallocOps = std::move(topDeallocs);
       pb.birth = birth;
       pb.death = death;
-      pb.rawBytes = computeStaticByteSize(ty);
+      pb.rawBytes = rawByteSize;
       pb.alignedBytes = alignUp(pb.rawBytes, align);
+      pb.isSymbolicBounded = isSymBounded;
+      if (isSymBounded) symBoundedCount++;
       buffers.push_back(std::move(pb));
     }
 
@@ -293,7 +442,8 @@ struct AetherStaticMemoryPlanPass
       rewriter.setInsertionPoint(pb.allocOp);
       Value shift = rewriter.create<arith::ConstantIndexOp>(loc, pb.offset);
       Value baseWs = pb.spilledToDDR ? Value(ddrWsArg) : Value(sramWsArg);
-      Value view = rewriter.create<memref::ViewOp>(loc, pb.allocOp.getType(), baseWs, shift, ValueRange{});
+      Value view = rewriter.create<memref::ViewOp>(
+          loc, pb.allocOp.getType(), baseWs, shift, pb.allocOp.getDynamicSizes());
       rewriter.replaceOp(pb.allocOp, view);
       for (auto dealloc : pb.deallocOps)
         rewriter.eraseOp(dealloc);
@@ -316,6 +466,9 @@ struct AetherStaticMemoryPlanPass
     funcOp->setAttr("aether.workspace_alignment", rewriter.getI64IntegerAttr(align));
     funcOp->setAttr("aether.workspace_num_buffers",
                     rewriter.getI64IntegerAttr(static_cast<int64_t>(buffers.size())));
+    if (symBoundedCount > 0)
+      funcOp->setAttr("aether.workspace_symbolic_buffers",
+                      rewriter.getI64IntegerAttr(symBoundedCount));
     if (sramArgIdx >= 0)
       funcOp->setAttr("aether.workspace_arg_index", rewriter.getI64IntegerAttr(sramArgIdx));
     if (ddrArgIdx >= 0)

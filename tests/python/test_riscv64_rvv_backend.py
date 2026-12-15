@@ -333,3 +333,234 @@ def test_riscv64_real_qwen3_0_6b_layer0_if_downloaded():
     assert res["cos_sim"] > 0.999999 and res["max_diff"] < 1e-4
     assert res["model_alloc_count"] == 0 and res["remaining_dynamic_allocs"] == 0
     assert res["rvv_insn_count"] >= 100
+
+
+def _encode_fp8_e4m3fn_np(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy bit-exact FP8 E4M3FN encoder + exact decoded float32 reference (zero PyTorch)."""
+    flat = np.asarray(arr, dtype=np.float32).reshape(-1)
+    # Build exact 256-entry E4M3FN LUT once
+    lut = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0xF
+        man = b & 0x7
+        if exp == 0:
+            lut[b] = sign * (man / 8.0) * (2.0 ** -6)
+        elif exp == 15 and man == 7:
+            lut[b] = np.nan
+        else:
+            lut[b] = sign * (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+    valid_codes = np.array([b for b in range(256) if not np.isnan(lut[b])], dtype=np.uint8)
+    valid_vals = lut[valid_codes]
+    order = np.argsort(valid_vals)
+    sorted_vals = valid_vals[order]
+    sorted_codes = valid_codes[order]
+    clipped = np.clip(flat, sorted_vals[0], sorted_vals[-1])
+    idx = np.searchsorted(sorted_vals, clipped)
+    idx = np.clip(idx, 0, len(sorted_vals) - 1)
+    prev = np.clip(idx - 1, 0, len(sorted_vals) - 1)
+    choose_prev = np.abs(clipped - sorted_vals[prev]) < np.abs(clipped - sorted_vals[idx])
+    best = np.where(choose_prev, prev, idx)
+    codes = sorted_codes[best].reshape(arr.shape)
+    decoded = lut[codes].reshape(arr.shape)
+    return codes, decoded
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_route_a_fused_deq_fp8_and_mkn_microkernel_qemu(tmp_path: Path):
+    """Route A E2E (zero PyTorch):
+    1. Fused Zero-Materialization FP8 E4M3FN 128x128 block dequant-matmul -> >80% .bss workspace drop + exact parity.
+    2. (M, K, N) Broadcast-FMA Microkernel loop interchange -> exact parity + RVV 1.0 instructions.
+    """
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    m, k, n = 8, 256, 256
+    dev = DeviceRef.CPU(0)
+    with Graph("route_a_fp8_mlp", [TensorType(DType.f32, [m, k], device=dev)]) as g:
+        x = g.inputs[0]
+        qw = g.add_weight(Weight("w.q", DType.fp8_e4m3fn, [k, n], device=dev))
+        sc = g.add_weight(Weight("w.s", DType.f32, [k // 128, n // 128], device=dev))
+        w_deq = ops.quant_dequantize(
+            qw, sc, scheme="fp8_block", bits=8, group_shape=[128, 128], out_dtype=DType.f32, out_shape=[k, n]
+        )
+        y = ops.silu(ops.matmul(x, w_deq))
+        g.output(y)
+
+    cm = CompiledModel(g.build_ir(run_pipeline=True))
+    bc = tmp_path / "route_a_fp8.aetherbc"
+    cm.export_aetherbc(bc, opt_pipeline=True)
+
+    abi_unfused = compile_aetherbc_to_riscv(
+        bc, tmp_path / "unfused", arch="rv64gc", fuse=True, fuse_dequant_matmul=False, target_profile="rv64gcv-v256", static_plan=True
+    )
+    abi_fused = compile_aetherbc_to_riscv(
+        bc, tmp_path / "fused", arch="rv64gc", fuse=True, fuse_dequant_matmul=True, target_profile="rv64gcv-v256", static_plan=True
+    )
+    abi_fused_rvv = compile_aetherbc_to_riscv(
+        bc, tmp_path / "fused_rvv", arch="rv64gcv", vlen_bits=256, fuse=True, fuse_dequant_matmul=True, target_profile="rv64gcv-v256", static_plan=True
+    )
+
+    assert abi_fused["workspace_bytes"] < abi_unfused["workspace_bytes"] * 0.2
+    assert abi_fused["remaining_dynamic_allocs"] == 0
+    assert abi_fused_rvv["rvv_vector_insn_count"] >= 20
+
+    rng = np.random.default_rng(19)
+    x_np = (rng.standard_normal((m, k)) * 0.4).astype(np.float32)
+    w_raw = (rng.standard_normal((k, n)) * 1.5).astype(np.float32)
+    qw_u8, qw_dec = _encode_fp8_e4m3fn_np(w_raw)
+    sc_np = rng.uniform(0.05, 0.25, size=(k // 128, n // 128)).astype(np.float32)
+    sc_rep = np.repeat(np.repeat(sc_np, 128, axis=0), 128, axis=1)
+    z_gold = x_np @ (qw_dec * sc_rep)
+    y_gold = (z_gold / (1.0 + np.exp(-z_gold.astype(np.float64)))).astype(np.float32)
+
+    tel_f: dict[str, int] = {}
+    (y_u,) = run_riscv_elf(abi_unfused["runtime_abi_path"], [x_np], {"w.q": qw_u8, "w.s": sc_np}, [(m, n)])
+    (y_f,) = run_riscv_elf(abi_fused["runtime_abi_path"], [x_np], {"w.q": qw_u8, "w.s": sc_np}, [(m, n)], telemetry_out=tel_f)
+    assert tel_f["model_alloc_count"] == 0
+    assert float(np.max(np.abs(y_u - y_gold))) < 1e-4
+    assert float(np.max(np.abs(y_f - y_gold))) < 1e-4
+
+    # 2. (M, K, N) Broadcast-FMA Microkernel parity + RVV instructions
+    with Graph("route_a_mkn_gemm", [TensorType(DType.f32, [16, 64], device=dev)]) as g2:
+        w2 = g2.add_weight(Weight("w2", DType.f32, [64, 64], device=dev))
+        g2.output(ops.matmul(g2.inputs[0], w2))
+    bc2 = tmp_path / "route_a_mkn.aetherbc"
+    CompiledModel(g2.build_ir(run_pipeline=True)).export_aetherbc(bc2, opt_pipeline=True)
+
+    abi_mkn = compile_aetherbc_to_riscv(
+        bc2, tmp_path / "mkn", arch="rv64gc", fuse=True, target_profile="rv64gcv-v256", static_plan=True, enable_microkernel=True
+    )
+    abi_mkn_rvv = compile_aetherbc_to_riscv(
+        bc2, tmp_path / "mkn_rvv", arch="rv64gcv", vlen_bits=256, fuse=True, target_profile="rv64gcv-v256", static_plan=True, enable_microkernel=True
+    )
+    x2 = rng.standard_normal((16, 64)).astype(np.float32)
+    w2_np = rng.standard_normal((64, 64)).astype(np.float32)
+    tel_mkn: dict[str, int] = {}
+    (y2,) = run_riscv_elf(abi_mkn["runtime_abi_path"], [x2], {"w2": w2_np}, [(16, 64)], telemetry_out=tel_mkn)
+    assert tel_mkn["model_alloc_count"] == 0
+    assert float(np.max(np.abs(y2 - (x2 @ w2_np)))) < 1e-4
+    assert abi_mkn_rvv["rvv_vector_insn_count"] >= 5
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_route_b_symbolic_dynamic_zero_malloc_and_dma_staging_qemu(tmp_path: Path):
+    """Route B E2E (zero PyTorch):
+    1. L0 aether.assume(seq_len <= 16) -> ONE static .bss ELF with 0 mallocs executed at seq=3 and seq=11.
+    2. Hardware-agnostic NPU 256KB DMA Staging (Ping-Pong hiding + materialize_copies=True parity on qemu-riscv64).
+    """
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    dev = DeviceRef.CPU(0)
+    h, inter = 64, 128
+    with Graph("route_b_dyn_mlp", [TensorType(DType.f32, ["seq_len", h], device=dev)]) as g:
+        ops.assume("seq_len", "le", 16)
+        x = g.inputs[0]
+        w1 = g.add_weight(Weight("w1", DType.f32, [h, inter], device=dev))
+        w2 = g.add_weight(Weight("w2", DType.f32, [inter, h], device=dev))
+        g.output(ops.add(x, ops.matmul(ops.silu(ops.matmul(x, w1)), w2)))
+
+    bc_dyn = tmp_path / "route_b_dyn.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc_dyn, opt_pipeline=True)
+
+    abi_dyn = compile_aetherbc_to_riscv(
+        bc_dyn, tmp_path / "dyn_static", arch="rv64gc", fuse=True, target_profile="rv64gcv-v256", static_plan=True
+    )
+    assert abi_dyn["remaining_dynamic_allocs"] == 0
+    assert abi_dyn["workspace_symbolic_buffers"] >= 1
+    assert abi_dyn["workspace_bytes"] > 0
+
+    rng = np.random.default_rng(29)
+    w1_np = (rng.standard_normal((h, inter)) * 0.2).astype(np.float32)
+    w2_np = (rng.standard_normal((inter, h)) * 0.2).astype(np.float32)
+    for dyn_seq in (3, 11):
+        x_np = (rng.standard_normal((dyn_seq, h)) * 0.5).astype(np.float32)
+        h_ref = x_np @ w1_np
+        h_ref = (h_ref / (1.0 + np.exp(-h_ref.astype(np.float64)))).astype(np.float32)
+        y_gold = x_np + (h_ref @ w2_np)
+        tel: dict[str, int] = {}
+        (y_out,) = run_riscv_elf(
+            abi_dyn["runtime_abi_path"], [x_np], {"w1": w1_np, "w2": w2_np}, [(dyn_seq, h)], telemetry_out=tel
+        )
+        assert tel["model_alloc_count"] == 0
+        assert float(np.max(np.abs(y_out - y_gold))) < 1e-4
+
+    # 2. NPU 256KB DMA Staging + materialize_copies=True parity on static graph
+    with Graph("route_b_dma_mlp", [TensorType(DType.f32, [16, h], device=dev)]) as g_dma:
+        x = g_dma.inputs[0]
+        w1 = g_dma.add_weight(Weight("w1", DType.f32, [h, inter], device=dev))
+        w2 = g_dma.add_weight(Weight("w2", DType.f32, [inter, h], device=dev))
+        g_dma.output(ops.matmul(ops.silu(ops.matmul(x, w1)), w2))
+    bc_dma = tmp_path / "route_b_dma.aetherbc"
+    CompiledModel(g_dma.build_ir(run_pipeline=True)).export_aetherbc(bc_dma, opt_pipeline=True)
+
+    npu_json = REPO_ROOT / "midend-riscv" / "targets" / "custom_npu_256k.json"
+    abi_dma = compile_aetherbc_to_riscv(
+        bc_dma,
+        tmp_path / "npu_dma",
+        arch="rv64gc",
+        fuse=True,
+        target_json=npu_json,
+        static_plan=True,
+        enable_tier_spill=True,
+        dma_staging=True,
+        dma_materialize_copies=True,
+    )
+    assert abi_dma["dma_staged_ops"] >= 2
+    assert abi_dma["dma_total_bytes"] > 0
+    assert abi_dma["dma_compute_flops"] > 0
+    assert abi_dma["dma_pingpong_hiding_pct"] > 0
+    assert abi_dma["dma_bottleneck"] in ("compute_bound", "dma_bound")
+    assert abi_dma["remaining_dynamic_allocs"] == 0
+
+    x16 = (rng.standard_normal((16, h)) * 0.5).astype(np.float32)
+    h16 = x16 @ w1_np
+    h16 = (h16 / (1.0 + np.exp(-h16.astype(np.float64)))).astype(np.float32)
+    y16_gold = h16 @ w2_np
+    tel_dma: dict[str, int] = {}
+    (y16_out,) = run_riscv_elf(
+        abi_dma["runtime_abi_path"], [x16], {"w1": w1_np, "w2": w2_np}, [(16, h)], telemetry_out=tel_dma
+    )
+    assert tel_dma["model_alloc_count"] == 0
+    assert float(np.max(np.abs(y16_out - y16_gold))) < 1e-4
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_multi_model_real_weights_if_downloaded():
+    """Verify all 5 downloaded real SafeTensors model families (Qwen3, Qwen3-FP8, Qwen2.5, ViT-Tiny, Whisper-Tiny)."""
+    required = [
+        Path("/home/kaikai/learn/models/Qwen3-0.6B"),
+        Path("/home/kaikai/learn/models/Qwen3-0.6B-FP8"),
+        Path("/home/kaikai/learn/models/Qwen2.5-0.5B-Instruct"),
+        Path("/home/kaikai/learn/models/vit-tiny-patch16-224"),
+        Path("/home/kaikai/learn/models/whisper-tiny"),
+    ]
+    if not all(p.exists() for p in required):
+        pytest.skip("One or more local real models not downloaded under /home/kaikai/learn/models")
+    try:
+        import safetensors  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError:
+        pytest.skip("torch/safetensors not installed in lightweight venv")
+
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import benchmark_multi_model_riscv as bmm
+
+    res = bmm.main()
+    assert res["qwen3"]["cos"] > 0.999999 and res["qwen3"]["dma_hiding_pct"] > 0
+    assert res["qwen3_fp8"]["cos"] > 0.999999 and res["qwen3_fp8"]["ws_drop_pct"] > 90.0
+    assert res["qwen25"]["cos"] > 0.999999 and res["qwen25"]["rvv_insns"] >= 100
+    assert res["vit_tiny"]["cos"] > 0.999999 and res["vit_tiny"]["dma_hiding_pct"] > 0
+    assert res["whisper_tiny"]["cos"] > 0.999999 and res["whisper_tiny"]["dma_hiding_pct"] > 0

@@ -22,6 +22,42 @@ using namespace mlir;
 
 namespace {
 
+/// 将 L1 分块后的 `linalg.matmul` (默认 (M, N, K) 循环导致 B[k, j] 跨步访存)
+/// 重写为 (M, K, N) 广播 FMA `linalg.generic`：
+///   for m: for k: a = A[m, k]; for n: C[m, n] += a * B[k, n]
+/// 零额外 subview 开销，内层 n 维对 B 与 C 均保持步长 1 连续访存，直接触发 LLVM-19 RVV `vfmacc.vf`！
+static void rewriteMatmulToMKNBroadcastFMA(IRRewriter &rewriter, linalg::MatmulOp mm) {
+  Location loc = mm.getLoc();
+  Value a = mm.getInputs()[0];
+  Value b = mm.getInputs()[1];
+  Value c = mm.getOutputs()[0];
+  auto outTy = cast<RankedTensorType>(c.getType());
+
+  MLIRContext *ctx = rewriter.getContext();
+  AffineExpr dm = rewriter.getAffineDimExpr(0);
+  AffineExpr dk = rewriter.getAffineDimExpr(1);
+  AffineExpr dn = rewriter.getAffineDimExpr(2);
+  auto mapA = AffineMap::get(3, 0, {dm, dk}, ctx);
+  auto mapB = AffineMap::get(3, 0, {dk, dn}, ctx);
+  auto mapC = AffineMap::get(3, 0, {dm, dn}, ctx);
+  SmallVector<utils::IteratorType> iters = {
+      utils::IteratorType::parallel,
+      utils::IteratorType::reduction,
+      utils::IteratorType::parallel,
+  };
+
+  rewriter.setInsertionPoint(mm);
+  auto gen = rewriter.create<linalg::GenericOp>(
+      loc, outTy, ValueRange{a, b}, ValueRange{c},
+      ArrayRef<AffineMap>{mapA, mapB, mapC}, iters,
+      [&](OpBuilder &nb, Location nloc, ValueRange args) {
+        Value prod = nb.create<arith::MulFOp>(nloc, args[0], args[1]);
+        Value sum = nb.create<arith::AddFOp>(nloc, args[2], prod);
+        nb.create<linalg::YieldOp>(nloc, sum);
+      });
+  rewriter.replaceOp(mm, gen.getResults());
+}
+
 struct AetherLinalgTilePass
     : public aether::conversion::impl::AetherLinalgTileBase<AetherLinalgTilePass> {
   using Base::Base;
@@ -59,8 +95,9 @@ struct AetherLinalgTilePass
     });
 
     for (TilingInterface tileOp : targets) {
+      bool isBatch = isa<linalg::BatchMatmulOp>(tileOp.getOperation());
       SmallVector<OpFoldResult> sizes;
-      if (isa<linalg::MatmulOp>(tileOp.getOperation())) {
+      if (!isBatch) {
         sizes = {rewriter.getIndexAttr(tm), rewriter.getIndexAttr(tn),
                  rewriter.getIndexAttr(tk)};
       } else {
@@ -80,9 +117,16 @@ struct AetherLinalgTilePass
         return;
       }
       rewriter.replaceOp(tileOp, tiled->replacements);
+
+      if (enableMicrokernel && !isBatch && !tiled->tiledOps.empty()) {
+        if (auto innerMM = dyn_cast<linalg::MatmulOp>(tiled->tiledOps.front()))
+          rewriteMatmulToMKNBroadcastFMA(rewriter, innerMM);
+      }
     }
 
     funcOp->setAttr("aether.tile_sizes", rewriter.getDenseI64ArrayAttr({tm, tn, tk}));
+    if (enableMicrokernel)
+      funcOp->setAttr("aether.microkernel_order", rewriter.getStringAttr("mkn_broadcast_fma"));
     if (!resolvedTarget.empty())
       funcOp->setAttr("aether.target_profile", rewriter.getStringAttr(resolvedTarget));
   }

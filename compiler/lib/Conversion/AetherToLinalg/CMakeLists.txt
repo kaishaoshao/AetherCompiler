@@ -5,6 +5,7 @@ add_mlir_library(AetherToLinalg
   AetherScheduleMinPeak.cpp
   AetherLinalgTile.cpp
   AetherStaticMemoryPlan.cpp
+  AetherDMAStaging.cpp
 
   DEPENDS
   AetherConversionPassIncGen

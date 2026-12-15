@@ -89,6 +89,16 @@ if(FILECHECK_BIN)
   )
 
   add_test(
+    NAME mlir_conv_aether_route_a_fused_deq_and_mkn
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_route_a_fused_deq_and_mkn.mlir --aether-to-linalg=fuse-dequant-matmul=true --aether-linalg-tile='target=rv64gcv-v256 enable-microkernel=true' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_route_a_fused_deq_and_mkn.mlir"
+  )
+
+  add_test(
+    NAME mlir_conv_aether_route_b_sym_bounds_and_dma
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_route_b_sym_bounds_and_dma.mlir --aether-to-linalg --aether-dma-staging='target=generic-npu-sram256k materialize-copies=true' --aether-static-memory-plan='target=generic-npu-sram256k' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_route_b_sym_bounds_and_dma.mlir"
+  )
+
+  add_test(
     NAME mlir_conv_aether_to_linalg_full_llm
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir"
   )

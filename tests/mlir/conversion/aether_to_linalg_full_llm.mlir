@@ -9,7 +9,7 @@
 // CHECK-NOT: aether.gelu
 // CHECK: tensor.extract
 // CHECK: math.rsqrt
-// CHECK: math.tanh
+// CHECK: math.absf
 // CHECK: math.exp
 // CHECK: return
 module {

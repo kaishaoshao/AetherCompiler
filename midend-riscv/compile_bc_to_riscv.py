@@ -231,13 +231,18 @@ def compile_aetherbc_to_riscv(
     vlen_bits: int = 256,
     opt_level: str = "O3",
     fuse: bool = False,
+    fuse_dequant_matmul: bool = False,
     schedule_min_peak: bool = False,
     tile_sizes: tuple[int, int, int] | None = None,
+    enable_microkernel: bool = False,
     dealloc_buffers: bool = False,
     target_profile: str | None = None,
     target_json: str | Path | None = None,
     static_plan: bool = False,
     enable_tier_spill: bool = False,
+    sym_upper_bounds: str | None = None,
+    dma_staging: bool = False,
+    dma_materialize_copies: bool = False,
     aether_opt: str | None = None,
 ) -> dict:
     """Compile frozen `.aetherbc` into a static RISC-V 64-bit ELF (`rv64gc` or `rv64gcv`)."""
@@ -257,12 +262,13 @@ def compile_aetherbc_to_riscv(
 
     # Stage 1: .aetherbc -> Standard MLIR Linalg (+ optional Elementwise Fusion & L1/SRAM Tiling)
     linalg_path = out_root / f"{stem}.linalg.mlir"
-    stage1_cmd = [aether_opt_bin, str(bc_path), "--aether-to-linalg"]
+    a2l_pass = "--aether-to-linalg=fuse-dequant-matmul=true" if fuse_dequant_matmul else "--aether-to-linalg"
+    stage1_cmd = [aether_opt_bin, str(bc_path), a2l_pass]
     if fuse:
         stage1_cmd.extend(["--aether-linalg-fuse", "--canonicalize", "--cse"])
     if schedule_min_peak:
         stage1_cmd.append("--aether-schedule-min-peak")
-    if tile_sizes is not None or target_profile or target_json:
+    if tile_sizes is not None or target_profile or target_json or enable_microkernel:
         tile_opts = []
         if target_json:
             tile_opts.append(f"target-json={Path(target_json).resolve()}")
@@ -271,6 +277,8 @@ def compile_aetherbc_to_riscv(
         if tile_sizes is not None:
             ts_str = ",".join(str(int(x)) for x in tile_sizes)
             tile_opts.append(f"tile-sizes={ts_str}")
+        if enable_microkernel:
+            tile_opts.append("enable-microkernel=true")
         stage1_cmd.append(f"--aether-linalg-tile={' '.join(tile_opts)}")
     res1 = subprocess.run(
         stage1_cmd,
@@ -316,8 +324,19 @@ def compile_aetherbc_to_riscv(
             plan_opts.append("alignment=64")
         if enable_tier_spill:
             plan_opts.append("enable-tier-spill=true")
+        if sym_upper_bounds:
+            plan_opts.append(f"sym-upper-bounds={sym_upper_bounds}")
+        plan_cmd = [aether_opt_bin, str(buf_mlir_path), f"--aether-static-memory-plan={' '.join(plan_opts)}"]
+        if dma_staging:
+            dma_opts = []
+            if target_json:
+                dma_opts.append(f"target-json={Path(target_json).resolve()}")
+            elif target_profile:
+                dma_opts.append(f"target={target_profile}")
+            dma_opts.append(f"materialize-copies={'true' if dma_materialize_copies else 'false'}")
+            plan_cmd.append(f"--aether-dma-staging={' '.join(dma_opts)}")
         res_plan = subprocess.run(
-            [aether_opt_bin, str(buf_mlir_path), f"--aether-static-memory-plan={' '.join(plan_opts)}"],
+            plan_cmd,
             capture_output=True,
             text=True,
             check=True,
@@ -335,9 +354,16 @@ def compile_aetherbc_to_riscv(
         ws_meta["workspace_unplanned_bytes"] = _extract_i64("workspace_unplanned_bytes", 0)
         ws_meta["workspace_alignment"] = _extract_i64("workspace_alignment", 64)
         ws_meta["workspace_num_buffers"] = _extract_i64("workspace_num_buffers", 0)
+        ws_meta["workspace_symbolic_buffers"] = _extract_i64("workspace_symbolic_buffers", 0)
+        ws_meta["dma_staged_ops"] = _extract_i64("dma_staged_ops", 0)
+        ws_meta["dma_total_bytes"] = _extract_i64("dma_total_bytes", 0)
+        ws_meta["dma_compute_flops"] = _extract_i64("dma_compute_flops", 0)
+        ws_meta["dma_pingpong_hiding_pct"] = _extract_i64("dma_pingpong_hiding_pct", 0)
+        mb = re.search(r'aether\.dma_bottleneck\s*=\s*"([^"]+)"', res_plan.stdout)
+        ws_meta["dma_bottleneck"] = mb.group(1) if mb else None
         mf = re.search(r"aether\.workspace_fits_sram\s*=\s*(true|false)", res_plan.stdout)
         ws_meta["workspace_fits_sram"] = (mf.group(1) == "true") if mf else None
-        ws_meta["remaining_dynamic_allocs"] = res_plan.stdout.count("memref.alloc")
+        ws_meta["remaining_dynamic_allocs"] = len(re.findall(r"\bmemref\.alloc\b", res_plan.stdout))
         abi.update(ws_meta)
 
         mlir_stage2b = [
@@ -352,6 +378,7 @@ def compile_aetherbc_to_riscv(
             "--convert-arith-to-llvm",
             "--finalize-memref-to-llvm",
             "--llvm-request-c-wrappers",
+            "--convert-math-to-libm",
             "--convert-func-to-llvm",
             "--reconcile-unrealized-casts",
             "-o",
@@ -381,6 +408,7 @@ def compile_aetherbc_to_riscv(
             "--convert-arith-to-llvm",
             "--finalize-memref-to-llvm",
             "--llvm-request-c-wrappers",
+            "--convert-math-to-libm",
             "--convert-func-to-llvm",
             "--reconcile-unrealized-casts",
             "-o",
@@ -493,11 +521,15 @@ def main() -> None:
     parser.add_argument("--target", default="", help="Hardware-agnostic TargetProfile preset (rv64gc | rv64gcv-v256 | generic-npu-sram256k | generic-npu-sram2m)")
     parser.add_argument("--target-json", default="", help="External JSON TargetProfile file path")
     parser.add_argument("--static-plan", action="store_true", help="Enable --aether-static-memory-plan (zero model malloc/free via .bss workspace)")
+    parser.add_argument("--fuse-dequant-matmul", action="store_true", help="Enable zero-materialization quant.dequantize+matmul fusion")
+    parser.add_argument("--microkernel", action="store_true", help="Enable Level-2 register microkernel tiling (Mr, Nr, Kr=1)")
     parser.add_argument("--enable-tier-spill", action="store_true", help="Split overflowing buffers into %sram_workspace + %ddr_workspace")
+    parser.add_argument("--sym-upper-bounds", default="", help="Optional symbolic upper bounds e.g. seq_len=64,batch=4")
+    parser.add_argument("--dma-staging", action="store_true", help="Enable --aether-dma-staging Ping-Pong analysis")
     parser.add_argument("--tile-sizes", default="", help="Optional M,N,K tile sizes override for --aether-linalg-tile, e.g. 16,16,16")
     args = parser.parse_args()
     ts = tuple(int(x) for x in args.tile_sizes.split(",")) if args.tile_sizes.strip() else None
-    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, fuse=args.fuse, schedule_min_peak=args.schedule_min_peak, tile_sizes=ts, dealloc_buffers=args.dealloc, target_profile=args.target or None, target_json=args.target_json or None, static_plan=args.static_plan, enable_tier_spill=args.enable_tier_spill)
+    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, fuse=args.fuse, fuse_dequant_matmul=args.fuse_dequant_matmul, schedule_min_peak=args.schedule_min_peak, tile_sizes=ts, enable_microkernel=args.microkernel, dealloc_buffers=args.dealloc, target_profile=args.target or None, target_json=args.target_json or None, static_plan=args.static_plan, enable_tier_spill=args.enable_tier_spill, sym_upper_bounds=args.sym_upper_bounds or None, dma_staging=args.dma_staging)
     print(json.dumps(abi, indent=2))
 
 

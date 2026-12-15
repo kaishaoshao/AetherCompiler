@@ -24,3 +24,22 @@
 ```bash
 .venv/bin/python -B midend-riscv/demo_riscv_e2e.py
 ```
+
+
+## Route A + B：零物化量化融合、`(M, K, N)` 微核、动态符号零 Malloc 与 NPU DMA Staging
+
+在 `compile_bc_to_riscv.py` 中新增以下可组合开关（均保持零前端/零 PyTorch 依赖）：
+
+- `--fuse-dequant-matmul`：启用 `--aether-to-linalg=fuse-dequant-matmul=true`（512 B 栈上 L1 单行解码 + 纯 FP32 Broadcast-FMA，在 `Qwen3-0.6B-FP8` 上将 `.bss` 工作区由 `12,608 KB` 压缩至 `320 KB`，**-97.5%**）。
+- `--enable-microkernel`：在 `--aether-linalg-tile` 内启用 `(M, K, N)` Broadcast-FMA 微核换序，消除 `B[k, n]` 跨步访存并对齐 RVV `vfmacc.vf`。
+- `--sym-upper-bounds`（或自动读取前端 L0 `aether.assume`）：将动态 shape（如 `seq_len <= 16`）按上界静态规划进 `.bss`，单 ELF 在任意运行期长度下实现 **0 `malloc`**。
+- `--dma-staging` / `--dma-materialize-copies`：启用 `--aether-dma-staging`，基于 `TargetProfile` 输出 DMA 搬运字节数、计算 FLOPs、Ping-Pong 双缓冲掩盖率（%）与计算/访存瓶颈判定，并可选显式物化片上连续 `memref.copy`。
+
+### 5 大真实模型家族端到端基准
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
+  /home/kaikai/work/venv-ta/bin/python -B midend-riscv/benchmark_multi_model_riscv.py
+```
+
+覆盖 `Qwen3-0.6B`、`Qwen3-0.6B-FP8`、`Qwen2.5-0.5B-Instruct`、`ViT-Tiny-Patch16`、`Whisper-Tiny` 5 大真实权重模型，全系在 `qemu-riscv64` 上达到 `CosSim = 1.000000`、`0` 次模型 `malloc` 与 RVV 1.0 向量化代码生成。详见 [Ch21 教程](../tutorials/ch21-fused-dequant-microkernel-and-dma-staging/README.md)。

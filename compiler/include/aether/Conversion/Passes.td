@@ -9,6 +9,10 @@ def ConvertAetherToLinalg : Pass<"aether-to-linalg", "mlir::ModuleOp"> {
     Strictly isolated reference lowering template consuming the Layer 1 `aether`
     dialect / `.aetherbc` contract and lowering into standard MLIR dialects.
   }];
+  let options = [
+    Option<"fuseDequantMatmul", "fuse-dequant-matmul", "bool", /*default=*/"false",
+           "Fuse quant.dequantize + matmul into zero-materialization online-dequant GEMM">
+  ];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
     "::mlir::bufferization::BufferizationDialect",
@@ -54,7 +58,11 @@ def AetherLinalgTile : Pass<"aether-linalg-tile", "mlir::func::FuncOp"> {
     Option<"targetJson", "target-json", "std::string", /*default=*/"\"\"",
            "Path to external JSON TargetProfile specification">,
     ListOption<"tileSizes", "tile-sizes", "int64_t",
-               "Explicit override tile sizes (M, N, K) for linalg.matmul / linalg.batch_matmul">
+               "Explicit override L1/SRAM tile sizes (M, N, K) for linalg.matmul / linalg.batch_matmul">,
+    Option<"enableMicrokernel", "enable-microkernel", "bool", /*default=*/"false",
+           "Apply Level-2 register-file microkernel tiling (Mr, Nr, Kr=1) for contiguous broadcast-FMA & RVV vectorization">,
+    ListOption<"microTileSizes", "micro-tile-sizes", "int64_t",
+               "Explicit override Level-2 register microkernel tile sizes (Mr, Nr, Kr)">
   ];
   let dependentDialects = [
     "::mlir::affine::AffineDialect",
@@ -79,11 +87,39 @@ def AetherStaticMemoryPlan : Pass<"aether-static-memory-plan", "mlir::func::Func
     Option<"enableTierSpill", "enable-tier-spill", "bool", /*default=*/"false",
            "When workspace exceeds sramCapacity, split buffers into %sram_workspace + %ddr_workspace">,
     Option<"strategy", "strategy", "std::string", /*default=*/"\"greedy_size\"",
-           "Offset assignment strategy: greedy_size (interval reuse, default) or bump (no reuse baseline)">
+           "Offset assignment strategy: greedy_size (interval reuse, default) or bump (no reuse baseline)">,
+    Option<"symUpperBounds", "sym-upper-bounds", "std::string", /*default=*/"\"\"",
+           "Optional comma-separated symbolic dim upper bounds (e.g. seq_len=64,batch=4) overriding L0 aether.assume">
   ];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
     "::mlir::memref::MemRefDialect"
+  ];
+}
+
+
+def AetherDMAStaging : Pass<"aether-dma-staging", "mlir::func::FuncOp"> {
+  let summary = "Hardware-agnostic on-chip DMA tile staging & Ping-Pong double-buffer cost analysis";
+  let description = [{
+    Inspects tiled `linalg.matmul` / `linalg.batch_matmul` inside `scf.for` loops,
+    computes exact per-tile and total DMA traffic, arithmetic intensity, and
+    Ping-Pong double-buffer DMA hiding ratio against `TargetProfile`, and
+    optionally materializes contiguous on-chip local staging copies
+    (`memref.alloc` + `memref.copy`) as the canonical anchor for NPU async DMA.
+  }];
+  let options = [
+    Option<"target", "target", "std::string", /*default=*/"\"\"",
+           "TargetProfile preset name">,
+    Option<"targetJson", "target-json", "std::string", /*default=*/"\"\"",
+           "Path to external JSON TargetProfile specification">,
+    Option<"materializeCopies", "materialize-copies", "bool", /*default=*/"true",
+           "Insert explicit contiguous local tile staging memref.alloc + memref.copy around tiled matmuls">
+  ];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect"
   ];
 }
 
