@@ -1,12 +1,3 @@
-//===----------------------------------------------------------------------===//
-// AetherLinalgTile: Target-Driven L1 Cache / NPU SRAM Tiling Pass
-//
-// 支持两种驱动模式：
-//   1. 目标画像驱动：`--aether-linalg-tile="target=generic-npu-sram256k"`
-//      通过 `TargetProfile::deriveMatmulTileSizes()` 解析式推导分块粒度；
-//   2. 显式参数覆盖：`--aether-linalg-tile="tile-sizes=16,16,16"`。
-//===----------------------------------------------------------------------===//
-
 #include "aether/Conversion/Passes.h"
 #include "aether/Conversion/TargetSpec.h"
 
@@ -43,12 +34,11 @@ struct AetherLinalgTilePass
     int64_t tm = 16, tn = 16, tk = 16;
     std::string resolvedTarget = target;
 
-    if (!target.empty()) {
-      auto prof = aether::conversion::TargetProfile::fromName(target);
+    if (!target.empty() || !targetJson.empty()) {
+      std::string err;
+      auto prof = aether::conversion::TargetProfile::resolve(target, targetJson, &err);
       if (!prof) {
-        funcOp.emitError() << "Unknown TargetProfile '" << target
-                           << "' in --aether-linalg-tile (supported: rv64gc, rv64gcv-v256, "
-                              "generic-npu-sram256k, generic-npu-sram2m)";
+        funcOp.emitError() << err;
         signalPassFailure();
         return;
       }
@@ -92,7 +82,6 @@ struct AetherLinalgTilePass
       rewriter.replaceOp(tileOp, tiled->replacements);
     }
 
-    // 记录调度元数据，供后端 Runtime 或 Co-Design 报告读取
     funcOp->setAttr("aether.tile_sizes", rewriter.getDenseI64ArrayAttr({tm, tn, tk}));
     if (!resolvedTarget.empty())
       funcOp->setAttr("aether.target_profile", rewriter.getStringAttr(resolvedTarget));

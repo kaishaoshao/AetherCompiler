@@ -1,18 +1,10 @@
 //===----------------------------------------------------------------------===//
-// AetherStaticMemoryPlan: Hardware-Agnostic Static Memory Planner (USMP / SRAM)
-//
-// 核心算法（商业级 AI 编译器中端通用内存规划）：
-//   1. 精确生命周期分析：扫描入口块所有静态 `memref.alloc`，沿全部别名视图
-//      (`subview`/`cast`/`reshape`/`collapse`/`expand`) 追踪最晚使用位置，得到
-//      严格无冒险的活跃区间 `[birth, death]`（逃逸至 `func.return` 的缓冲保守跳过）；
-//   2. 贪心区间图静态偏移着色（`greedy_size`，按对齐后字节数降序）：
-//      对任意活跃区间不重叠的缓冲区安全复用相同字节偏移，最小化碎片与峰值容量；
-//   3. 零开销 IR 重写：为 `func.func` 追加唯一平坦工作区参数 `%workspace: memref<W x i8>`，
-//      将每个静态 `memref.alloc` 原地替换为 `memref.view %workspace[%offset][]`
-//      并擦除对应的 `memref.dealloc`，实现模型执行期 **0 次 malloc / 0 次 free**！
-//   4. 硬件无关 Co-Design 契约输出：在 `func.func` 写入 `aether.workspace_bytes`、
-//      `aether.workspace_unplanned_bytes`、`aether.workspace_fits_sram` 与结构化
-//      `aether.workspace_plan` 偏移表，供 RISC-V `.bss` 或未来 NPU 片上 SRAM 直接消费。
+// AetherStaticMemoryPlan: Hardware-Agnostic Static Memory Planner
+//   - Single-tier flat workspace (`%workspace: memref<W x i8>`)
+//   - Dual-tier SRAM/DDR automatic spill (`enable-tier-spill=true`):
+//     when buffers exceed on-chip SRAM budget, hot smaller/shorter-lived buffers
+//     stay in `%sram_workspace` and overflow buffers spill cleanly into a second
+//     interval-colored `%ddr_workspace` — ZERO dynamic malloc/free in both tiers!
 //===----------------------------------------------------------------------===//
 
 #include "aether/Conversion/Passes.h"
@@ -21,6 +13,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
@@ -50,6 +43,7 @@ struct PlannedBuffer {
   int64_t rawBytes = 0;
   int64_t alignedBytes = 0;
   int64_t offset = 0;
+  bool spilledToDDR = false;
 };
 
 static int64_t alignUp(int64_t val, int64_t align) {
@@ -64,6 +58,26 @@ static int64_t computeStaticByteSize(MemRefType ty) {
   Type elemTy = ty.getElementType();
   int64_t elemBytes = (elemTy.getIntOrFloatBitWidth() + 7) / 8;
   return std::max<int64_t>(1, numel * std::max<int64_t>(1, elemBytes));
+}
+
+static int64_t findGreedyOffset(const SmallVector<PlannedBuffer> &buffers,
+                                const SmallVector<size_t> &placed,
+                                const PlannedBuffer &cur,
+                                int64_t align) {
+  SmallVector<std::pair<int64_t, int64_t>> busy;
+  for (size_t j : placed) {
+    const auto &other = buffers[j];
+    if (!(other.death < cur.birth || cur.death < other.birth))
+      busy.push_back({other.offset, other.offset + other.alignedBytes});
+  }
+  std::sort(busy.begin(), busy.end());
+  int64_t candidate = 0;
+  for (auto [s, e] : busy) {
+    if (candidate + cur.alignedBytes <= s)
+      break;
+    candidate = std::max(candidate, alignUp(e, align));
+  }
+  return candidate;
 }
 
 struct AetherStaticMemoryPlanPass
@@ -82,11 +96,11 @@ struct AetherStaticMemoryPlanPass
     int64_t sramCap = 0;
     std::string resolvedTarget = target;
 
-    if (!target.empty()) {
-      auto prof = aether::conversion::TargetProfile::fromName(target);
+    if (!target.empty() || !targetJson.empty()) {
+      std::string err;
+      auto prof = aether::conversion::TargetProfile::resolve(target, targetJson, &err);
       if (!prof) {
-        funcOp.emitError() << "Unknown TargetProfile '" << target
-                           << "' in --aether-static-memory-plan";
+        funcOp.emitError() << err;
         signalPassFailure();
         return;
       }
@@ -99,7 +113,6 @@ struct AetherStaticMemoryPlanPass
 
     Block &entry = funcOp.getBody().front();
 
-    // 1. 为入口块每条顶层 Operation 分配线性程序序编号 [0..N-1]
     llvm::DenseMap<Operation *, int64_t> opOrder;
     int64_t idx = 0;
     for (Operation &op : entry)
@@ -114,7 +127,6 @@ struct AetherStaticMemoryPlanPass
       return it != opOrder.end() ? it->second : idx;
     };
 
-    // 2. 收集全部可静态规划的 top-level `memref.alloc` 并计算别名闭包下的精确活跃区间
     SmallVector<PlannedBuffer> buffers;
     for (Operation &op : entry) {
       auto allocOp = dyn_cast<memref::AllocOp>(&op);
@@ -123,7 +135,6 @@ struct AetherStaticMemoryPlanPass
       if (!ty.hasStaticShape() || !ty.getLayout().isIdentity() || ty.getMemorySpace())
         continue;
 
-      // 沿视图别名操作做 BFS 追踪全部消费者
       SmallVector<Value> worklist{allocOp.getResult()};
       llvm::SmallPtrSet<Value, 16> visited{allocOp.getResult()};
       SmallVector<memref::DeallocOp> topDeallocs;
@@ -145,14 +156,15 @@ struct AetherStaticMemoryPlanPass
             if (dealloc.getMemref() == allocOp.getResult() && dealloc->getBlock() == &entry)
               topDeallocs.push_back(dealloc);
             else if (dealloc.getMemref() == allocOp.getResult())
-              escapes = true; // 保守：跳过嵌套分支中条件释放的 alloc
+              escapes = true;
             continue;
           }
           if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
                   memref::CollapseShapeOp, memref::ExpandShapeOp,
-                  memref::ReshapeOp, memref::ViewOp>(user)) {
+                  memref::ReshapeOp, memref::ViewOp,
+                  scf::ForOp, scf::IfOp, scf::WhileOp>(user)) {
             for (Value res : user->getResults()) {
-              if (visited.insert(res).second)
+              if (isa<MemRefType>(res.getType()) && visited.insert(res).second)
                 worklist.push_back(res);
             }
           }
@@ -186,16 +198,19 @@ struct AetherStaticMemoryPlanPass
       return;
     }
 
-    // 3. 静态偏移分配（greedy_size 区间图复用 vs bump 顺序基线）
     int64_t totalUnplannedBytes = 0;
     for (const auto &b : buffers)
       totalUnplannedBytes += b.alignedBytes;
 
-    int64_t totalWorkspaceBytes = 0;
+    // 3. 先尝试单工作区偏移分配
+    int64_t sramBytes = 0;
+    int64_t ddrBytes = 0;
+    int64_t spilledCount = 0;
+
     if (strategy == "bump") {
       for (auto &b : buffers) {
-        b.offset = totalWorkspaceBytes;
-        totalWorkspaceBytes += b.alignedBytes;
+        b.offset = sramBytes;
+        sramBytes += b.alignedBytes;
       }
     } else {
       SmallVector<size_t> order(buffers.size());
@@ -208,42 +223,77 @@ struct AetherStaticMemoryPlanPass
 
       SmallVector<size_t> placed;
       for (size_t i : order) {
-        auto &cur = buffers[i];
-        SmallVector<std::pair<int64_t, int64_t>> busy;
-        for (size_t j : placed) {
-          const auto &other = buffers[j];
-          // 闭区间相交检查：death == birth 亦保守视为冲突，避免单 op 读写别名冒险
-          if (!(other.death < cur.birth || cur.death < other.birth))
-            busy.push_back({other.offset, other.offset + other.alignedBytes});
-        }
-        std::sort(busy.begin(), busy.end());
-        int64_t candidate = 0;
-        for (auto [s, e] : busy) {
-          if (candidate + cur.alignedBytes <= s)
-            break;
-          candidate = std::max(candidate, alignUp(e, align));
-        }
-        cur.offset = candidate;
-        totalWorkspaceBytes = std::max(totalWorkspaceBytes, cur.offset + cur.alignedBytes);
+        buffers[i].offset = findGreedyOffset(buffers, placed, buffers[i], align);
+        sramBytes = std::max(sramBytes, buffers[i].offset + buffers[i].alignedBytes);
         placed.push_back(i);
+      }
+
+      // 4. 若超出片上 SRAM 预算且开启了双层溢出分流（enable-tier-spill=true）：
+      //    短生命周期热缓冲优先驻留 %sram_workspace (<= sramCap)，
+      //    溢出缓冲自动分流至 %ddr_workspace（同样执行区间图着色复用！）
+      if (enableTierSpill && sramCap > 0 && sramBytes > sramCap) {
+        sramBytes = 0;
+        ddrBytes = 0;
+        spilledCount = 0;
+        SmallVector<size_t> hotOrder(buffers.size());
+        std::iota(hotOrder.begin(), hotOrder.end(), 0);
+        // 优先保留“短生命周期且单块可进 SRAM”的热缓冲在片上，大块长寿缓冲溢出到 DDR
+        std::stable_sort(hotOrder.begin(), hotOrder.end(), [&](size_t a, size_t b) {
+          int64_t la = buffers[a].death - buffers[a].birth;
+          int64_t lb = buffers[b].death - buffers[b].birth;
+          if (la != lb) return la < lb;
+          return buffers[a].alignedBytes < buffers[b].alignedBytes;
+        });
+
+        SmallVector<size_t> placedSram, placedDdr;
+        for (size_t i : hotOrder) {
+          auto &cur = buffers[i];
+          int64_t candSram = findGreedyOffset(buffers, placedSram, cur, align);
+          if (candSram + cur.alignedBytes <= sramCap) {
+            cur.spilledToDDR = false;
+            cur.offset = candSram;
+            sramBytes = std::max(sramBytes, candSram + cur.alignedBytes);
+            placedSram.push_back(i);
+          } else {
+            cur.spilledToDDR = true;
+            cur.offset = findGreedyOffset(buffers, placedDdr, cur, align);
+            ddrBytes = std::max(ddrBytes, cur.offset + cur.alignedBytes);
+            placedDdr.push_back(i);
+            spilledCount++;
+          }
+        }
       }
     }
 
-    // 4. 为 func.func 追加唯一平坦 `%workspace: memref<W x i8>` 参数并重写 alloc -> memref.view
-    auto wsType = MemRefType::get({totalWorkspaceBytes}, rewriter.getI8Type());
+    // 5. 为 func.func 追加 1 个（单区）或 2 个（SRAM + DDR 双区）工作区参数并重写 alloc -> memref.view
     auto origFnTy = funcOp.getFunctionType();
     SmallVector<Type> newInputs(origFnTy.getInputs().begin(), origFnTy.getInputs().end());
-    int64_t wsArgIdx = static_cast<int64_t>(newInputs.size());
-    newInputs.push_back(wsType);
+    BlockArgument sramWsArg = nullptr;
+    BlockArgument ddrWsArg = nullptr;
+    int64_t sramArgIdx = -1;
+    int64_t ddrArgIdx = -1;
+
+    if (sramBytes > 0) {
+      auto wsTy = MemRefType::get({sramBytes}, rewriter.getI8Type());
+      sramArgIdx = static_cast<int64_t>(newInputs.size());
+      newInputs.push_back(wsTy);
+      sramWsArg = entry.addArgument(wsTy, funcOp.getLoc());
+    }
+    if (ddrBytes > 0) {
+      auto ddrTy = MemRefType::get({ddrBytes}, rewriter.getI8Type());
+      ddrArgIdx = static_cast<int64_t>(newInputs.size());
+      newInputs.push_back(ddrTy);
+      ddrWsArg = entry.addArgument(ddrTy, funcOp.getLoc());
+    }
     funcOp.setType(rewriter.getFunctionType(newInputs, origFnTy.getResults()));
-    BlockArgument wsArg = entry.addArgument(wsType, funcOp.getLoc());
 
     SmallVector<Attribute> planAttrs;
     for (auto &pb : buffers) {
       Location loc = pb.allocOp.getLoc();
       rewriter.setInsertionPoint(pb.allocOp);
       Value shift = rewriter.create<arith::ConstantIndexOp>(loc, pb.offset);
-      Value view = rewriter.create<memref::ViewOp>(loc, pb.allocOp.getType(), wsArg, shift, ValueRange{});
+      Value baseWs = pb.spilledToDDR ? Value(ddrWsArg) : Value(sramWsArg);
+      Value view = rewriter.create<memref::ViewOp>(loc, pb.allocOp.getType(), baseWs, shift, ValueRange{});
       rewriter.replaceOp(pb.allocOp, view);
       for (auto dealloc : pb.deallocOps)
         rewriter.eraseOp(dealloc);
@@ -253,21 +303,28 @@ struct AetherStaticMemoryPlanPass
       entryDict.set("size", rewriter.getI64IntegerAttr(pb.alignedBytes));
       entryDict.set("birth", rewriter.getI64IntegerAttr(pb.birth));
       entryDict.set("death", rewriter.getI64IntegerAttr(pb.death));
+      entryDict.set("tier", rewriter.getStringAttr(pb.spilledToDDR ? "ddr" : "sram"));
       planAttrs.push_back(rewriter.getDictionaryAttr(entryDict));
     }
 
-    // 5. 写入结构化 Co-Design & Runtime 静态内存规划契约属性
-    funcOp->setAttr("aether.workspace_bytes", rewriter.getI64IntegerAttr(totalWorkspaceBytes));
+    int64_t totalPlannedBytes = sramBytes + ddrBytes;
+    funcOp->setAttr("aether.workspace_bytes", rewriter.getI64IntegerAttr(totalPlannedBytes));
+    funcOp->setAttr("aether.sram_workspace_bytes", rewriter.getI64IntegerAttr(sramBytes));
+    funcOp->setAttr("aether.ddr_workspace_bytes", rewriter.getI64IntegerAttr(ddrBytes));
+    funcOp->setAttr("aether.spilled_buffer_count", rewriter.getI64IntegerAttr(spilledCount));
     funcOp->setAttr("aether.workspace_unplanned_bytes", rewriter.getI64IntegerAttr(totalUnplannedBytes));
     funcOp->setAttr("aether.workspace_alignment", rewriter.getI64IntegerAttr(align));
     funcOp->setAttr("aether.workspace_num_buffers",
                     rewriter.getI64IntegerAttr(static_cast<int64_t>(buffers.size())));
-    funcOp->setAttr("aether.workspace_arg_index", rewriter.getI64IntegerAttr(wsArgIdx));
+    if (sramArgIdx >= 0)
+      funcOp->setAttr("aether.workspace_arg_index", rewriter.getI64IntegerAttr(sramArgIdx));
+    if (ddrArgIdx >= 0)
+      funcOp->setAttr("aether.ddr_workspace_arg_index", rewriter.getI64IntegerAttr(ddrArgIdx));
     funcOp->setAttr("aether.workspace_plan", rewriter.getArrayAttr(planAttrs));
     if (sramCap > 0) {
       funcOp->setAttr("aether.sram_capacity_bytes", rewriter.getI64IntegerAttr(sramCap));
       funcOp->setAttr("aether.workspace_fits_sram",
-                      rewriter.getBoolAttr(totalWorkspaceBytes <= sramCap));
+                      rewriter.getBoolAttr(sramBytes <= sramCap));
     }
     if (!resolvedTarget.empty())
       funcOp->setAttr("aether.target_profile", rewriter.getStringAttr(resolvedTarget));

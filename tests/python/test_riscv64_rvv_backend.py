@@ -229,3 +229,107 @@ def test_riscv64_static_workspace_zero_malloc_and_npu_target_abstraction(tmp_pat
     assert res["dyn_model_allocs"] > 0 and res["stat_model_allocs"] == 0
     assert res["ws_bytes"] < res["unplanned_bytes"]
     assert res["rvv_insns"] >= 30
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_min_peak_scheduler_and_dual_tier_npu_json_qemu(tmp_path: Path):
+    """Verify --aether-schedule-min-peak (-33% .bss workspace on 4-tower DAG) AND
+    external JSON TargetProfile + dual-tier SRAM/DDR spill running with 0 model mallocs on qemu-riscv64."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    dev = DeviceRef.CPU(0)
+    m, d, wide = 32, 64, 256
+    with Graph("interleaved_4tower_test", [TensorType(DType.f32, [m, d], device=dev)]) as g:
+        x = g.inputs[0]
+        w_up = [g.add_weight(Weight(f"t{i}.up", DType.f32, [d, wide], device=dev)) for i in range(4)]
+        w_dn = [g.add_weight(Weight(f"t{i}.dn", DType.f32, [wide, d], device=dev)) for i in range(4)]
+        h_wide = [ops.silu(ops.matmul(x, w_up[i])) for i in range(4)]
+        h_out = [ops.matmul(h_wide[i], w_dn[i]) for i in range(4)]
+        g.output(ops.add(ops.add(h_out[0], h_out[1]), ops.add(h_out[2], h_out[3])))
+
+    cm = CompiledModel(g.build_ir(run_pipeline=True))
+    bc_path = tmp_path / "4tower.aetherbc"
+    cm.export_aetherbc(bc_path, opt_pipeline=False)
+
+    abi_no = compile_aetherbc_to_riscv(
+        bc_path, tmp_path / "no_sched", arch="rv64gc", fuse=True, schedule_min_peak=False, target_profile="rv64gcv-v256", static_plan=True
+    )
+    abi_yes = compile_aetherbc_to_riscv(
+        bc_path, tmp_path / "with_sched", arch="rv64gc", fuse=True, schedule_min_peak=True, target_profile="rv64gcv-v256", static_plan=True
+    )
+    # Also test external JSON target + dual-tier spill (64KB custom SRAM -> spills overflow to DDR!)
+    custom_json = tmp_path / "tiny_npu_64k.json"
+    custom_json.write_text(
+        """{
+          "target_id": "test-npu-sram64k",
+          "compute": {"id": "cube", "kind": "systolic_cube", "mac_m": 16, "mac_n": 16, "mac_k": 16, "supports_async_dma": true},
+          "memory_tiers": [
+            {"name": "sram", "space_id": 1, "capacity_bytes": 65536, "alignment_bytes": 128, "read_bandwidth_gbs": 512.0},
+            {"name": "ddr",  "space_id": 0, "capacity_bytes": 0,     "alignment_bytes": 128, "read_bandwidth_gbs": 128.0}
+          ]
+        }""",
+        encoding="utf-8",
+    )
+    abi_dual = compile_aetherbc_to_riscv(
+        bc_path, tmp_path / "dual_spill", arch="rv64gc", fuse=True, schedule_min_peak=True, target_json=custom_json, static_plan=True, enable_tier_spill=True
+    )
+
+    assert abi_yes["workspace_bytes"] < abi_no["workspace_bytes"]
+    assert abi_yes["schedule_reordered_ops"] > 0
+    assert abi_dual["sram_workspace_bytes"] <= 65536
+    assert abi_dual["ddr_workspace_bytes"] > 0
+    assert abi_dual["spilled_buffer_count"] > 0
+    assert abi_dual["workspace_fits_sram"] is True
+    assert abi_dual["remaining_dynamic_allocs"] == 0
+
+    rng = np.random.default_rng(77)
+    x_np = (rng.standard_normal((m, d)) * 0.4).astype(np.float32)
+    weights = {}
+    for i in range(4):
+        weights[f"t{i}.up"] = (rng.standard_normal((d, wide)) * 0.2).astype(np.float32)
+        weights[f"t{i}.dn"] = (rng.standard_normal((wide, d)) * 0.2).astype(np.float32)
+
+    tel_yes: dict[str, int] = {}
+    tel_dual: dict[str, int] = {}
+    (y_no,) = run_riscv_elf(abi_no["runtime_abi_path"], [x_np], weights, [(m, d)])
+    (y_yes,) = run_riscv_elf(abi_yes["runtime_abi_path"], [x_np], weights, [(m, d)], telemetry_out=tel_yes)
+    (y_dual,) = run_riscv_elf(abi_dual["runtime_abi_path"], [x_np], weights, [(m, d)], telemetry_out=tel_dual)
+    assert float(np.max(np.abs(y_yes - y_no))) < 1e-6
+    assert float(np.max(np.abs(y_dual - y_no))) < 1e-5
+    assert tel_yes["model_alloc_count"] == 0
+    assert tel_dual["model_alloc_count"] == 0
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_real_qwen3_0_6b_layer0_if_downloaded():
+    """Run real 60MB SafeTensors Qwen3-0.6B Layer 0 on static zero-malloc RISC-V ELF (qemu-riscv64)."""
+    model_dir = Path("/home/kaikai/learn/models/Qwen3-0.6B")
+    if not model_dir.exists():
+        pytest.skip("Qwen3-0.6B weights not downloaded locally")
+    try:
+        import safetensors  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError:
+        pytest.skip("torch/safetensors not installed in lightweight venv")
+
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import run_qwen3_0_6b_layer_riscv as q3
+
+    res = q3.run_qwen3_layer0_riscv_e2e(
+        model_dir=str(model_dir),
+        seq_len=8,
+        fuse=True,
+        target_profile="rv64gcv-v256",
+        static_plan=True,
+        schedule_min_peak=True,
+    )
+    assert res["cos_sim"] > 0.999999 and res["max_diff"] < 1e-4
+    assert res["model_alloc_count"] == 0 and res["remaining_dynamic_allocs"] == 0
+    assert res["rvv_insn_count"] >= 100

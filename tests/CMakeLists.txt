@@ -84,6 +84,11 @@ if(FILECHECK_BIN)
   )
 
   add_test(
+    NAME mlir_conv_aether_schedule_and_dual_tier_spill
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_schedule_and_dual_tier_spill.mlir --aether-static-memory-plan='sram-capacity=8192 alignment=128 enable-tier-spill=true' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_schedule_and_dual_tier_spill.mlir"
+  )
+
+  add_test(
     NAME mlir_conv_aether_to_linalg_full_llm
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir"
   )

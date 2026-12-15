@@ -134,9 +134,10 @@ def _generate_c_harness(abi: dict) -> str:
             lines.append(f"}} {sname};")
             lines.append("")
 
-    ws_bytes = int(abi.get("workspace_bytes", 0))
+    sram_ws_bytes = int(abi.get("sram_workspace_bytes", abi.get("workspace_bytes", 0)))
+    ddr_ws_bytes = int(abi.get("ddr_workspace_bytes", 0))
     ws_align = int(abi.get("workspace_alignment", 64))
-    if ws_bytes > 0:
+    if sram_ws_bytes > 0 or ddr_ws_bytes > 0:
         if "MemRef_i8_1D" not in defined:
             defined.add("MemRef_i8_1D")
             lines.append("typedef struct {")
@@ -147,13 +148,18 @@ def _generate_c_harness(abi: dict) -> str:
             lines.append("  int64_t strides[1];")
             lines.append("} MemRef_i8_1D;")
             lines.append("")
-        lines.append(f"static int8_t g_static_workspace[{ws_bytes}] __attribute__((aligned({ws_align})));")
+        if sram_ws_bytes > 0:
+            lines.append(f"static int8_t g_static_sram_workspace[{sram_ws_bytes}] __attribute__((aligned({ws_align})));")
+        if ddr_ws_bytes > 0:
+            lines.append(f"static int8_t g_static_ddr_workspace[{ddr_ws_bytes}] __attribute__((aligned({ws_align})));")
         lines.append("")
 
     # Declare _mlir_ciface_<fn>
     sig_list = [f"{sn} *arg{i}" for i, sn in enumerate(struct_names)]
-    if ws_bytes > 0:
-        sig_list.append("MemRef_i8_1D *ws_arg")
+    if sram_ws_bytes > 0:
+        sig_list.append("MemRef_i8_1D *ws_sram_arg")
+    if ddr_ws_bytes > 0:
+        sig_list.append("MemRef_i8_1D *ws_ddr_arg")
     sig_params = ", ".join(sig_list)
     lines.append(f"extern void {abi['c_symbol']}({sig_params});")
     lines.append("")
@@ -182,14 +188,22 @@ def _generate_c_harness(abi: dict) -> str:
             lines.append(f"  for (int64_t k = 0; k < numel{i}; ++k) buf{i}[k] = 0;")
 
     call_list = [f"&mr{i}" for i in range(len(all_args))]
-    if ws_bytes > 0:
-        lines.append("  MemRef_i8_1D mr_ws;")
-        lines.append("  mr_ws.allocated = g_static_workspace;")
-        lines.append("  mr_ws.aligned = g_static_workspace;")
-        lines.append("  mr_ws.offset = 0;")
-        lines.append(f"  mr_ws.sizes[0] = {ws_bytes};")
-        lines.append("  mr_ws.strides[0] = 1;")
-        call_list.append("&mr_ws")
+    if sram_ws_bytes > 0:
+        lines.append("  MemRef_i8_1D mr_ws_sram;")
+        lines.append("  mr_ws_sram.allocated = g_static_sram_workspace;")
+        lines.append("  mr_ws_sram.aligned = g_static_sram_workspace;")
+        lines.append("  mr_ws_sram.offset = 0;")
+        lines.append(f"  mr_ws_sram.sizes[0] = {sram_ws_bytes};")
+        lines.append("  mr_ws_sram.strides[0] = 1;")
+        call_list.append("&mr_ws_sram")
+    if ddr_ws_bytes > 0:
+        lines.append("  MemRef_i8_1D mr_ws_ddr;")
+        lines.append("  mr_ws_ddr.allocated = g_static_ddr_workspace;")
+        lines.append("  mr_ws_ddr.aligned = g_static_ddr_workspace;")
+        lines.append("  mr_ws_ddr.offset = 0;")
+        lines.append(f"  mr_ws_ddr.sizes[0] = {ddr_ws_bytes};")
+        lines.append("  mr_ws_ddr.strides[0] = 1;")
+        call_list.append("&mr_ws_ddr")
     call_args = ", ".join(call_list)
     lines.append("  aether_rv_begin_model();")
     lines.append(f"  {abi['c_symbol']}({call_args});")
@@ -217,10 +231,13 @@ def compile_aetherbc_to_riscv(
     vlen_bits: int = 256,
     opt_level: str = "O3",
     fuse: bool = False,
+    schedule_min_peak: bool = False,
     tile_sizes: tuple[int, int, int] | None = None,
     dealloc_buffers: bool = False,
     target_profile: str | None = None,
+    target_json: str | Path | None = None,
     static_plan: bool = False,
+    enable_tier_spill: bool = False,
     aether_opt: str | None = None,
 ) -> dict:
     """Compile frozen `.aetherbc` into a static RISC-V 64-bit ELF (`rv64gc` or `rv64gcv`)."""
@@ -243,9 +260,13 @@ def compile_aetherbc_to_riscv(
     stage1_cmd = [aether_opt_bin, str(bc_path), "--aether-to-linalg"]
     if fuse:
         stage1_cmd.extend(["--aether-linalg-fuse", "--canonicalize", "--cse"])
-    if tile_sizes is not None or target_profile:
+    if schedule_min_peak:
+        stage1_cmd.append("--aether-schedule-min-peak")
+    if tile_sizes is not None or target_profile or target_json:
         tile_opts = []
-        if target_profile:
+        if target_json:
+            tile_opts.append(f"target-json={Path(target_json).resolve()}")
+        elif target_profile:
             tile_opts.append(f"target={target_profile}")
         if tile_sizes is not None:
             ts_str = ",".join(str(int(x)) for x in tile_sizes)
@@ -286,7 +307,15 @@ def compile_aetherbc_to_riscv(
             ],
             check=True,
         )
-        plan_opts = [f"target={target_profile}"] if target_profile else ["alignment=64"]
+        plan_opts = []
+        if target_json:
+            plan_opts.append(f"target-json={Path(target_json).resolve()}")
+        elif target_profile:
+            plan_opts.append(f"target={target_profile}")
+        else:
+            plan_opts.append("alignment=64")
+        if enable_tier_spill:
+            plan_opts.append("enable-tier-spill=true")
         res_plan = subprocess.run(
             [aether_opt_bin, str(buf_mlir_path), f"--aether-static-memory-plan={' '.join(plan_opts)}"],
             capture_output=True,
@@ -300,6 +329,9 @@ def compile_aetherbc_to_riscv(
             return int(m.group(1)) if m else default
 
         ws_meta["workspace_bytes"] = _extract_i64("workspace_bytes", 0)
+        ws_meta["sram_workspace_bytes"] = _extract_i64("sram_workspace_bytes", ws_meta["workspace_bytes"])
+        ws_meta["ddr_workspace_bytes"] = _extract_i64("ddr_workspace_bytes", 0)
+        ws_meta["spilled_buffer_count"] = _extract_i64("spilled_buffer_count", 0)
         ws_meta["workspace_unplanned_bytes"] = _extract_i64("workspace_unplanned_bytes", 0)
         ws_meta["workspace_alignment"] = _extract_i64("workspace_alignment", 64)
         ws_meta["workspace_num_buffers"] = _extract_i64("workspace_num_buffers", 0)
@@ -421,6 +453,13 @@ def compile_aetherbc_to_riscv(
 
     abi["target_arch"] = arch
     abi["fused"] = bool(fuse)
+    abi["schedule_min_peak"] = bool(schedule_min_peak)
+    m_sb = re.search(r"aether\.schedule_peak_before_bytes\s*=\s*(\d+)", res1.stdout)
+    m_sa = re.search(r"aether\.schedule_peak_after_bytes\s*=\s*(\d+)", res1.stdout)
+    m_sr = re.search(r"aether\.schedule_reordered_ops\s*=\s*(\d+)", res1.stdout)
+    abi["schedule_peak_before_bytes"] = int(m_sb.group(1)) if m_sb else 0
+    abi["schedule_peak_after_bytes"] = int(m_sa.group(1)) if m_sa else 0
+    abi["schedule_reordered_ops"] = int(m_sr.group(1)) if m_sr else 0
     abi["dealloc_buffers"] = bool(dealloc_buffers)
     abi["tile_sizes"] = list(tile_sizes) if tile_sizes is not None else None
     abi["linalg_generic_count"] = res1.stdout.count("linalg.generic")
@@ -450,12 +489,15 @@ def main() -> None:
     parser.add_argument("--opt-level", default="O3", choices=["O0", "O1", "O2", "O3"])
     parser.add_argument("--fuse", action="store_true", help="Enable --aether-linalg-fuse elementwise fusion")
     parser.add_argument("--dealloc", action="store_true", help="Enable MLIR buffer-deallocation-pipeline for heap reuse")
+    parser.add_argument("--schedule-min-peak", action="store_true", help="Enable --aether-schedule-min-peak Sethi-Ullman DAG scheduler")
     parser.add_argument("--target", default="", help="Hardware-agnostic TargetProfile preset (rv64gc | rv64gcv-v256 | generic-npu-sram256k | generic-npu-sram2m)")
+    parser.add_argument("--target-json", default="", help="External JSON TargetProfile file path")
     parser.add_argument("--static-plan", action="store_true", help="Enable --aether-static-memory-plan (zero model malloc/free via .bss workspace)")
+    parser.add_argument("--enable-tier-spill", action="store_true", help="Split overflowing buffers into %sram_workspace + %ddr_workspace")
     parser.add_argument("--tile-sizes", default="", help="Optional M,N,K tile sizes override for --aether-linalg-tile, e.g. 16,16,16")
     args = parser.parse_args()
     ts = tuple(int(x) for x in args.tile_sizes.split(",")) if args.tile_sizes.strip() else None
-    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, fuse=args.fuse, tile_sizes=ts, dealloc_buffers=args.dealloc, target_profile=args.target or None, static_plan=args.static_plan)
+    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, fuse=args.fuse, schedule_min_peak=args.schedule_min_peak, tile_sizes=ts, dealloc_buffers=args.dealloc, target_profile=args.target or None, target_json=args.target_json or None, static_plan=args.static_plan, enable_tier_spill=args.enable_tier_spill)
     print(json.dumps(abi, indent=2))
 
 

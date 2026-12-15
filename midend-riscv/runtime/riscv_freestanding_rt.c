@@ -45,7 +45,7 @@ void rv_write_exact(int fd, const void *buf, size_t n) {
 }
 
 // --- Static 32 MB Free-List Arena Allocator (64-byte aligned for RVV + live peak telemetry!) ---
-#define AETHER_RV_HEAP_BYTES (32u * 1024u * 1024u)
+#define AETHER_RV_HEAP_BYTES (128u * 1024u * 1024u)
 #define AETHER_BLK_MAGIC 0xAE74E8015A5A5A5AULL
 
 typedef struct AetherBlkHdr {

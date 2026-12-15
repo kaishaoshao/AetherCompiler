@@ -2,6 +2,7 @@ add_mlir_library(AetherToLinalg
   TargetSpec.cpp
   AetherToLinalg.cpp
   AetherLinalgFuse.cpp
+  AetherScheduleMinPeak.cpp
   AetherLinalgTile.cpp
   AetherStaticMemoryPlan.cpp
 
