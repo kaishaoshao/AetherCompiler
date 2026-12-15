@@ -24,7 +24,14 @@ from aether.models.qwen2_awq import (
     Qwen2AWQForCausalLM,
     load_qwen2_awq_weights,
 )
-from aether.models.qwen3 import Qwen3Config, Qwen3DecoderLayer, Qwen3ForCausalLM, load_qwen3_weights
+from aether.models.qwen3 import (
+    PagedQwen3DecoderLayer,
+    PagedQwen3ForCausalLM,
+    Qwen3Config,
+    Qwen3DecoderLayer,
+    Qwen3ForCausalLM,
+    load_qwen3_weights,
+)
 from aether.models.qwen4_moe import (
     Qwen4MoeConfig,
     Qwen4MoeForCausalLM,
@@ -60,6 +67,8 @@ __all__ = [
     "Qwen2AWQForCausalLM",
     "Qwen3Config",
     "Qwen3DecoderLayer",
+    "PagedQwen3DecoderLayer",
+    "PagedQwen3ForCausalLM",
     "Qwen3ForCausalLM",
     "Qwen4MoeConfig",
     "Qwen4MoeForCausalLM",

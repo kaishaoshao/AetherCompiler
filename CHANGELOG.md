@@ -10,6 +10,7 @@
 - **商业在线服务一等原语（Ch18）**：新增 `aether.paged_kv_write` 与 `aether.paged_attention`（显式 `!aether.chain` 偏序 + C++ GQA/Shape 强校验器 + 双解释器参考实现 + `aether-analyze` 注意力 FLOPs/KV 带宽建模）。
 - **连续批处理、投机回滚与多租户 LoRA 模块（`python/aether/nn/serving.py`）**：新增 `PagedKVCacheBlockManager`（支持混合 Prefill+Decode 与投机解码 `rollback`）、`PagedGQAAttention` 与零自定义算子的 `MultiTenantLoRALinear`（基于 `aether.grouped_matmul`）。
 - **黑盒导入器扩容**：`torch.export` 扩展至 **50 算子**（新增 `rms_norm` / `rsqrt` / `pow` / `expand` / `split` / `chunk` / `clone` 及标量字面量与 `operator.getitem` 修复，支持标准 HuggingFace `RMSNorm+SwiGLU` 零 Fallback 导入）；`ONNX` 扩展至 **42 算子**（新增 `RMSNormalization` / `SimplifiedLayerNormalization` / `QuickGelu` / `Reciprocal` / `Expand` / `CastLike`）。
+- **真实 28 层 `PagedQwen3ForCausalLM` 连续批与投机回滚闭环**：为 `PagedKVCacheBlockManager` 与 `PagedGQAAttention` 补齐 `positions[num_tokens]` Ragged NeoX RoPE 与可选 QK-Norm；在真实 28 层 `Qwen3-0.6B` 上验证混合 Prefill + Continuous-Batch Decode + Speculative Rollback 与独立稠密 Golden 逐位对齐（`CosSim = 1.000000`，`MaxDiff <= 3.05e-05`，生成文本 100% 一致，`.aetherbc = 32.2 KB`）。
 - **质量门禁升级**：`CTest 28/28` + `Clang-19 ASan/UBSan 28/28` 全绿。
 
 ---
