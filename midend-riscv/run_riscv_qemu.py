@@ -15,6 +15,7 @@ _NP_DTYPE = {
     "i64": np.int64,
     "i32": np.int32,
     "i8": np.int8,
+    "i1": np.uint8,
 }
 
 
@@ -74,18 +75,21 @@ def run_riscv_elf(
     for arr, spec in zip(user_inputs, abi["user_inputs"]):
         np_dt = _NP_DTYPE[spec["dtype"]]
         a = np.ascontiguousarray(arr.view(np.int8) if (arr.dtype == np.uint8 and np_dt == np.int8) else np.asarray(arr, dtype=np_dt))
-        chunks.append(np.array(a.shape, dtype=np.int64).tobytes())
+        if len(spec["dims"]) > 0:
+            chunks.append(np.array(a.shape, dtype=np.int64).tobytes())
         chunks.append(a.tobytes())
 
     for wspec in abi["weight_args"]:
         w_raw = weights[wspec["name"]]
         np_dt = _NP_DTYPE[wspec["dtype"]]
         a = np.ascontiguousarray(w_raw.view(np.int8) if (w_raw.dtype == np.uint8 and np_dt == np.int8) else np.asarray(w_raw, dtype=np_dt))
-        chunks.append(np.array(a.shape, dtype=np.int64).tobytes())
+        if len(wspec["dims"]) > 0:
+            chunks.append(np.array(a.shape, dtype=np.int64).tobytes())
         chunks.append(a.tobytes())
 
     for shp in output_shapes:
-        chunks.append(np.array(shp, dtype=np.int64).tobytes())
+        if len(shp) > 0:
+            chunks.append(np.array(shp, dtype=np.int64).tobytes())
 
     cmd = [qemu]
     if abi.get("target_arch") == "rv64gcv":

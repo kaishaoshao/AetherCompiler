@@ -69,6 +69,11 @@ if(FILECHECK_BIN)
   )
 
   add_test(
+    NAME mlir_conv_aether_to_linalg_cf_and_tile
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_cf_and_tile.mlir --aether-to-linalg --aether-linalg-tile=tile-sizes=16,16,16 | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_cf_and_tile.mlir"
+  )
+
+  add_test(
     NAME mlir_conv_aether_to_linalg_full_llm
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir"
   )

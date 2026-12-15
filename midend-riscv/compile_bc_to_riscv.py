@@ -28,6 +28,7 @@ _C_DTYPE = {
     "i64": "int64_t",
     "i32": "int32_t",
     "i8": "int8_t",
+    "i1": "uint8_t",
 }
 
 
@@ -120,8 +121,9 @@ def _generate_c_harness(abi: dict) -> str:
             lines.append(f"  {ct} *allocated;")
             lines.append(f"  {ct} *aligned;")
             lines.append(f"  int64_t offset;")
-            lines.append(f"  int64_t sizes[{max(1, rk)}];")
-            lines.append(f"  int64_t strides[{max(1, rk)}];")
+            if rk > 0:
+                lines.append(f"  int64_t sizes[{rk}];")
+                lines.append(f"  int64_t strides[{rk}];")
             lines.append(f"}} {sname};")
             lines.append("")
 
@@ -139,12 +141,13 @@ def _generate_c_harness(abi: dict) -> str:
         is_output = i >= num_in_and_w
         lines.append(f"  {sname} mr{i};")
         lines.append(f"  mr{i}.offset = 0;")
-        lines.append(f"  rv_read_exact(0, mr{i}.sizes, {rk} * sizeof(int64_t));")
         lines.append(f"  int64_t numel{i} = 1;")
-        lines.append(f"  for (int d = {rk - 1}; d >= 0; --d) {{")
-        lines.append(f"    mr{i}.strides[d] = numel{i};")
-        lines.append(f"    numel{i} *= mr{i}.sizes[d];")
-        lines.append(f"  }}")
+        if rk > 0:
+            lines.append(f"  rv_read_exact(0, mr{i}.sizes, {rk} * sizeof(int64_t));")
+            lines.append(f"  for (int d = {rk - 1}; d >= 0; --d) {{")
+            lines.append(f"    mr{i}.strides[d] = numel{i};")
+            lines.append(f"    numel{i} *= mr{i}.sizes[d];")
+            lines.append(f"  }}")
         lines.append(f"  {ct} *buf{i} = ({ct} *)malloc((size_t)numel{i} * sizeof({ct}));")
         lines.append(f"  mr{i}.allocated = buf{i}; mr{i}.aligned = buf{i};")
         if not is_output:
@@ -171,6 +174,7 @@ def compile_aetherbc_to_riscv(
     arch: str = "rv64gc",
     vlen_bits: int = 256,
     opt_level: str = "O3",
+    tile_sizes: tuple[int, int, int] | None = None,
     aether_opt: str | None = None,
 ) -> dict:
     """Compile frozen `.aetherbc` into a static RISC-V 64-bit ELF (`rv64gc` or `rv64gcv`)."""
@@ -188,10 +192,14 @@ def compile_aetherbc_to_riscv(
     clang_bin = _find_tool("clang-19")
     objdump_bin = _find_tool("llvm-objdump-19")
 
-    # Stage 1: .aetherbc -> Standard MLIR Linalg
+    # Stage 1: .aetherbc -> Standard MLIR Linalg (+ optional L1/SRAM Matmul Tiling)
     linalg_path = out_root / f"{stem}.linalg.mlir"
+    stage1_cmd = [aether_opt_bin, str(bc_path), "--aether-to-linalg"]
+    if tile_sizes is not None:
+        ts_str = ",".join(str(int(x)) for x in tile_sizes)
+        stage1_cmd.append(f"--aether-linalg-tile=tile-sizes={ts_str}")
     res1 = subprocess.run(
-        [aether_opt_bin, str(bc_path), "--aether-to-linalg"],
+        stage1_cmd,
         capture_output=True,
         text=True,
         check=True,
@@ -205,7 +213,7 @@ def compile_aetherbc_to_riscv(
         [
             mlir_opt_bin,
             str(linalg_path),
-            "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map",
+            "--one-shot-bufferize=bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map allow-return-allocs-from-loops=true",
             "--buffer-results-to-out-params=hoist-static-allocs=false",
             "--convert-linalg-to-loops",
             "--expand-strided-metadata",
@@ -288,6 +296,8 @@ def compile_aetherbc_to_riscv(
     ]
 
     abi["target_arch"] = arch
+    abi["tile_sizes"] = list(tile_sizes) if tile_sizes is not None else None
+    abi["scf_for_loop_count"] = res1.stdout.count("scf.for")
     abi["vlen_bits"] = vlen_bits if arch == "rv64gcv" else 0
     abi["bytecode_source"] = str(bc_path)
     abi["asm_path"] = str(asm_path)
@@ -310,8 +320,10 @@ def main() -> None:
     parser.add_argument("--arch", default="rv64gc", choices=["rv64gc", "rv64gcv"])
     parser.add_argument("--vlen", type=int, default=256)
     parser.add_argument("--opt-level", default="O3", choices=["O0", "O1", "O2", "O3"])
+    parser.add_argument("--tile-sizes", default="", help="Optional M,N,K tile sizes for --aether-linalg-tile, e.g. 16,16,16")
     args = parser.parse_args()
-    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level)
+    ts = tuple(int(x) for x in args.tile_sizes.split(",")) if args.tile_sizes.strip() else None
+    abi = compile_aetherbc_to_riscv(args.bytecode, args.out_dir, arch=args.arch, vlen_bits=args.vlen, opt_level=args.opt_level, tile_sizes=ts)
     print(json.dumps(abi, indent=2))
 
 

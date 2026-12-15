@@ -1,5 +1,6 @@
 add_mlir_library(AetherToLinalg
   AetherToLinalg.cpp
+  AetherLinalgTile.cpp
 
   DEPENDS
   AetherConversionPassIncGen
@@ -7,12 +8,16 @@ add_mlir_library(AetherToLinalg
   LINK_LIBS PUBLIC
   AetherDialect
   AetherSHDialect
+  MLIRAffineDialect
   MLIRArithDialect
   MLIRFuncDialect
   MLIRLinalgDialect
+  MLIRLinalgTransforms
   MLIRMathDialect
   MLIRSCFDialect
+  MLIRSCFTransforms
   MLIRTensorDialect
+  MLIRTilingInterface
   MLIRIR
   MLIRPass
   MLIRTransforms

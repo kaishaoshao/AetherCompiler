@@ -8,8 +8,8 @@
   [Frozen Frontend Contract]
    model.aetherbc + model.weights_plan.json
         │
-        ▼  aether-opt --aether-to-linalg
-   model.linalg.mlir    (Embedding / RMSNorm / LayerNorm / Softmax / Matmul / GroupedMatmul / UE8M0 Quant)
+        ▼  aether-opt --aether-to-linalg [--aether-linalg-tile=tile-sizes=16,16,16]
+   model.linalg.mlir    (Embedding / RMSNorm / LayerNorm / Softmax / Tiled Matmul / GroupedMatmul / UE8M0 / scf.if / scf.while)
         │
         ▼  mlir-opt-19  (One-Shot Bufferize -> Out-Params -> Loops -> LLVM Dialect -> C ABI Wrappers)
    model.llvm.mlir  ──►  mlir-translate-19 --mlir-to-llvmir  ──►  model.ll

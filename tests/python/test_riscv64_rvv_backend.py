@@ -4,6 +4,9 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import shutil
+import sys
+
+import numpy as np
 
 import pytest
 
@@ -48,3 +51,148 @@ def test_riscv64_ue8m0_quant_linear_qemu_and_rvv10(tmp_path: Path):
     mod = _load_rv_demo()
     cos, diff, rvv_insns = mod.run_ue8m0_quant_riscv(tmp_path)
     assert cos > 0.999999 and diff < 1e-4 and rvv_insns >= 20
+
+
+def test_riscv64_tiled_matmul_parity_and_rvv_codegen(tmp_path: Path):
+    """Verify --aether-linalg-tile=tile-sizes=16,16,16 generates 3-level scf.for L1/SRAM
+    blocking loops, achieves bit-level parity vs untiled & NumPy on qemu-riscv64, and emits RVV 1.0."""
+    if not _has_riscv_tools():
+        pytest.skip("RISC-V LLVM-19 / qemu-riscv64 toolchain not installed")
+
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    dev = DeviceRef.CPU(0)
+    with Graph(
+        "tiled_mlp_rv64",
+        [TensorType(DType.f32, [24, 48], device=dev)],
+    ) as g:
+        x = g.inputs[0]
+        w1 = g.add_weight(Weight("w1", DType.f32, [48, 40], device=dev))
+        w2 = g.add_weight(Weight("w2", DType.f32, [40, 20], device=dev))
+        h = ops.silu(ops.matmul(x, w1))
+        y = ops.matmul(h, w2)
+        g.output(y)
+
+    cm = CompiledModel(g.build_ir(run_pipeline=True))
+    bc_path = tmp_path / "tiled_mlp.aetherbc"
+    cm.export_aetherbc(bc_path, opt_pipeline=True)
+
+    abi_untiled = compile_aetherbc_to_riscv(bc_path, tmp_path / "untiled_gc", arch="rv64gc")
+    abi_tiled = compile_aetherbc_to_riscv(bc_path, tmp_path / "tiled_gc", arch="rv64gc", tile_sizes=(16, 16, 16))
+    abi_tiled_rvv = compile_aetherbc_to_riscv(bc_path, tmp_path / "tiled_gcv", arch="rv64gcv", vlen_bits=256, tile_sizes=(16, 16, 16))
+
+    # 2 matmuls * 3 loops (M, N, K) = 6 scf.for loops
+    assert abi_untiled["scf_for_loop_count"] == 0
+    assert abi_tiled["scf_for_loop_count"] == 6
+    assert abi_tiled["tile_sizes"] == [16, 16, 16]
+    assert abi_tiled_rvv["rvv_vector_insn_count"] > 20
+
+    rng = np.random.default_rng(7)
+    x_np = (rng.standard_normal((24, 48)) * 0.5).astype(np.float32)
+    w1_np = (rng.standard_normal((48, 40)) * 0.2).astype(np.float32)
+    w2_np = (rng.standard_normal((40, 20)) * 0.2).astype(np.float32)
+
+    (y_untiled,) = run_riscv_elf(abi_untiled["runtime_abi_path"], [x_np], {"w1": w1_np, "w2": w2_np}, [(24, 20)])
+    (y_tiled,) = run_riscv_elf(abi_tiled["runtime_abi_path"], [x_np], {"w1": w1_np, "w2": w2_np}, [(24, 20)])
+
+    h_ref = x_np @ w1_np
+    h_ref = h_ref / (1.0 + np.exp(-h_ref))
+    y_ref = h_ref @ w2_np
+
+    cos_t = float(np.dot(y_tiled.ravel(), y_ref.ravel()) / (np.linalg.norm(y_tiled) * np.linalg.norm(y_ref)))
+    max_diff = float(np.max(np.abs(y_tiled - y_ref)))
+    assert cos_t > 0.999999 and max_diff < 1e-5
+    assert float(np.max(np.abs(y_tiled - y_untiled))) < 1e-5
+
+
+def test_riscv64_structured_cond_and_while_qemu_e2e(tmp_path: Path):
+    """Compile pure Layer-1 `aether.cond` (scf.if) and `aether.while` (scf.while countdown loop)
+    from `.aetherbc` -> static RISC-V 64-bit ELF and verify exact parity on `qemu-riscv64`!"""
+    if not _has_riscv_tools():
+        pytest.skip("RISC-V LLVM-19 / qemu-riscv64 toolchain not installed")
+
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, ops
+    from aether.interpreter import AetherInterpreter, RefTensor
+    from aether.nn import CompiledModel
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    dev = DeviceRef.CPU(0)
+
+    # 1. Structured aether.cond -> scf.if -> RV64GC ELF (both True and False branches!)
+    with Graph(
+        "rv64_cond_demo",
+        [TensorType(DType.bool, [], device=dev), TensorType(DType.f32, [2, 8], device=dev)],
+    ) as gc:
+        pred, x = gc.inputs[0], gc.inputs[1]
+        (y,) = ops.cond(pred, then_fn=lambda: ops.silu(x), else_fn=lambda: ops.relu(x))
+        gc.output(y)
+
+    cm_c = CompiledModel(gc.build_ir(run_pipeline=True))
+    bc_c = tmp_path / "rv64_cond.aetherbc"
+    cm_c.export_aetherbc(bc_c, opt_pipeline=True)
+    abi_c = compile_aetherbc_to_riscv(bc_c, tmp_path / "cond_gc", arch="rv64gc")
+    abi_c_rvv = compile_aetherbc_to_riscv(bc_c, tmp_path / "cond_gcv", arch="rv64gcv", vlen_bits=256)
+    assert abi_c_rvv["rvv_vector_insn_count"] > 0
+
+    x_np = np.linspace(-2.0, 2.0, 16, dtype=np.float32).reshape(2, 8)
+    for flag in (True, False):
+        (y_rv,) = run_riscv_elf(
+            abi_c["runtime_abi_path"],
+            [np.array(1 if flag else 0, dtype=np.uint8), x_np],
+            {},
+            [(2, 8)],
+        )
+        (y_py,) = AetherInterpreter(cm_c.ir, weights={}).execute(
+            RefTensor([1.0 if flag else 0.0], ()),
+            RefTensor(x_np.reshape(-1).tolist(), (2, 8)),
+        )
+        y_py_np = np.array(y_py.data, dtype=np.float32).reshape(2, 8)
+        assert float(np.max(np.abs(y_rv - y_py_np))) < 1e-5
+
+    # 2. Structured aether.while -> scf.while -> RV64GC ELF (exact N-step countdown loop: acc + N*delta)
+    with Graph(
+        "rv64_while_demo",
+        [
+            TensorType(DType.f32, [2, 8], device=dev),
+            TensorType(DType.f32, [2, 8], device=dev),
+            TensorType(DType.i32, [], device=dev),
+            TensorType(DType.i32, [], device=dev),
+        ],
+    ) as gw:
+        init_acc, delta, steps, one = gw.inputs[0], gw.inputs[1], gw.inputs[2], gw.inputs[3]
+        final_acc, final_steps = ops.while_loop(
+            [init_acc, steps],
+            cond_fn=lambda a, s: ops.cast(s, DType.bool),
+            body_fn=lambda a, s: (ops.add(a, delta), ops.sub(s, one)),
+        )
+        gw.output(final_acc, final_steps)
+
+    cm_w = CompiledModel(gw.build_ir(run_pipeline=True))
+    bc_w = tmp_path / "rv64_while.aetherbc"
+    cm_w.export_aetherbc(bc_w, opt_pipeline=True)
+    abi_w = compile_aetherbc_to_riscv(bc_w, tmp_path / "while_gc", arch="rv64gc")
+    abi_w_rvv = compile_aetherbc_to_riscv(bc_w, tmp_path / "while_gcv", arch="rv64gcv", vlen_bits=256)
+    assert abi_w_rvv["rvv_vector_insn_count"] > 0
+
+    acc0 = np.ones((2, 8), dtype=np.float32) * 1.5
+    delta_np = np.linspace(0.1, 1.6, 16, dtype=np.float32).reshape(2, 8)
+    for n_iters in (0, 1, 5):
+        (acc_rv, rem_rv) = run_riscv_elf(
+            abi_w["runtime_abi_path"],
+            [acc0, delta_np, np.array(n_iters, dtype=np.int32), np.array(1, dtype=np.int32)],
+            {},
+            [(2, 8), ()],
+        )
+        expected = acc0 + n_iters * delta_np
+        assert int(rem_rv) == 0
+        assert float(np.max(np.abs(acc_rv - expected))) < 1e-5

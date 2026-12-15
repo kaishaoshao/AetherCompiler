@@ -583,3 +583,8 @@ def all_to_all(
         attrs={"split_axis": norm_split, "concat_axis": norm_concat},
     )
     return [v for v in res]  # type: ignore[return-value]
+
+
+def cast(x: TensorValue, dtype: DType) -> TensorValue:
+    out_ty = TensorType(dtype, x.type.shape, device=x.type.device)
+    return Graph.current().emit_op("aether.cast", [x], [out_ty])[0]  # type: ignore[return-value]

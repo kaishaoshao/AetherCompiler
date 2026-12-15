@@ -234,13 +234,125 @@ def run_ue8m0_quant_riscv(work_dir: Path) -> tuple[float, float, int]:
     return cos, diff, abi_gcv["rvv_vector_insn_count"]
 
 
+
+
+def run_tiled_matmul_riscv(work_dir: Path) -> tuple[float, float, int, int]:
+    """RISC-V #4: 2-Layer MLP with --aether-linalg-tile=tile-sizes=16,16,16 (L1/SRAM blocking)."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    dev = DeviceRef.CPU(0)
+    with Graph("tiled_mlp_rv64", [TensorType(DType.f32, [24, 48], device=dev)]) as g:
+        x = g.inputs[0]
+        w1 = g.add_weight(Weight("w1", DType.f32, [48, 40], device=dev))
+        w2 = g.add_weight(Weight("w2", DType.f32, [40, 20], device=dev))
+        y = ops.matmul(ops.silu(ops.matmul(x, w1)), w2)
+        g.output(y)
+    cm = CompiledModel(g.build_ir(run_pipeline=True))
+    bc_path = work_dir / "tiled_mlp_rv.aetherbc"
+    cm.export_aetherbc(bc_path, opt_pipeline=True)
+
+    abi_untiled = compile_aetherbc_to_riscv(bc_path, work_dir / "rv_untiled", arch="rv64gc")
+    abi_tiled_gc = compile_aetherbc_to_riscv(bc_path, work_dir / "rv_tiled_gc", arch="rv64gc", tile_sizes=(16, 16, 16))
+    abi_tiled_gcv = compile_aetherbc_to_riscv(bc_path, work_dir / "rv_tiled_gcv", arch="rv64gcv", vlen_bits=256, tile_sizes=(16, 16, 16))
+
+    rng = np.random.default_rng(11)
+    x_np = (rng.standard_normal((24, 48)) * 0.5).astype(np.float32)
+    w1_np = (rng.standard_normal((48, 40)) * 0.2).astype(np.float32)
+    w2_np = (rng.standard_normal((40, 20)) * 0.2).astype(np.float32)
+
+    (y_untiled,) = run_riscv_elf(abi_untiled["runtime_abi_path"], [x_np], {"w1": w1_np, "w2": w2_np}, [(24, 20)])
+    (y_tiled,) = run_riscv_elf(abi_tiled_gc["runtime_abi_path"], [x_np], {"w1": w1_np, "w2": w2_np}, [(24, 20)])
+    h = x_np @ w1_np
+    y_ref = (h / (1.0 + np.exp(-h))) @ w2_np
+    cos, diff = _cos_and_diff(y_tiled, y_ref)
+    diff_vs_untiled = float(np.max(np.abs(y_tiled - y_untiled)))
+    print(
+        f"[RISC-V #4: Linalg-Tiled MLP (--aether-linalg-tile=16,16,16 -> {abi_tiled_gc['scf_for_loop_count']} scf.for loops)]\n"
+        f"  ELF={abi_tiled_gc['elf_bytes'] / 1024:.1f} KB | Parity on qemu-riscv64: CosSim={cos:.6f}, "
+        f"MaxAbsDiff={diff:.2e} (vs untiled={diff_vs_untiled:.2e}) | RV64GCV RVV insns={abi_tiled_gcv['rvv_vector_insn_count']}"
+    )
+    assert cos > 0.999999 and diff < 1e-4 and abi_tiled_gc["scf_for_loop_count"] == 6
+    return cos, diff, abi_tiled_gc["scf_for_loop_count"], abi_tiled_gcv["rvv_vector_insn_count"]
+
+
+def run_control_flow_riscv(work_dir: Path) -> tuple[float, float, int]:
+    """RISC-V #5: Structured Control Flow (aether.cond -> scf.if & aether.while -> scf.while)."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    dev = DeviceRef.CPU(0)
+    with Graph(
+        "rv64_cond_demo",
+        [TensorType(DType.bool, [], device=dev), TensorType(DType.f32, [2, 8], device=dev)],
+    ) as gc:
+        pred, x = gc.inputs[0], gc.inputs[1]
+        (y,) = ops.cond(pred, then_fn=lambda: ops.silu(x), else_fn=lambda: ops.relu(x))
+        gc.output(y)
+    cm_c = CompiledModel(gc.build_ir(run_pipeline=True))
+    bc_c = work_dir / "cf_cond_rv.aetherbc"
+    cm_c.export_aetherbc(bc_c, opt_pipeline=True)
+    abi_c_gc = compile_aetherbc_to_riscv(bc_c, work_dir / "rv_cond_gc", arch="rv64gc")
+    abi_c_gcv = compile_aetherbc_to_riscv(bc_c, work_dir / "rv_cond_gcv", arch="rv64gcv", vlen_bits=256)
+
+    x_np = np.linspace(-2.0, 2.0, 16, dtype=np.float32).reshape(2, 8)
+    (y_t,) = run_riscv_elf(abi_c_gc["runtime_abi_path"], [np.array(1, dtype=np.uint8), x_np], {}, [(2, 8)])
+    (y_f,) = run_riscv_elf(abi_c_gc["runtime_abi_path"], [np.array(0, dtype=np.uint8), x_np], {}, [(2, 8)])
+    diff_cond = max(
+        float(np.max(np.abs(y_t - (x_np / (1.0 + np.exp(-x_np)))))),
+        float(np.max(np.abs(y_f - np.maximum(x_np, 0.0)))),
+    )
+
+    with Graph(
+        "rv64_while_demo",
+        [
+            TensorType(DType.f32, [2, 8], device=dev),
+            TensorType(DType.f32, [2, 8], device=dev),
+            TensorType(DType.i32, [], device=dev),
+            TensorType(DType.i32, [], device=dev),
+        ],
+    ) as gw:
+        init_acc, delta, steps, one = gw.inputs[0], gw.inputs[1], gw.inputs[2], gw.inputs[3]
+        final_acc, final_steps = ops.while_loop(
+            [init_acc, steps],
+            cond_fn=lambda a, s: ops.cast(s, DType.bool),
+            body_fn=lambda a, s: (ops.add(a, delta), ops.sub(s, one)),
+        )
+        gw.output(final_acc, final_steps)
+    cm_w = CompiledModel(gw.build_ir(run_pipeline=True))
+    bc_w = work_dir / "cf_while_rv.aetherbc"
+    cm_w.export_aetherbc(bc_w, opt_pipeline=True)
+    abi_w_gc = compile_aetherbc_to_riscv(bc_w, work_dir / "rv_while_gc", arch="rv64gc")
+    abi_w_gcv = compile_aetherbc_to_riscv(bc_w, work_dir / "rv_while_gcv", arch="rv64gcv", vlen_bits=256)
+
+    acc0 = np.ones((2, 8), dtype=np.float32) * 1.5
+    delta_np = np.linspace(0.1, 1.6, 16, dtype=np.float32).reshape(2, 8)
+    (acc_rv, rem_rv) = run_riscv_elf(
+        abi_w_gc["runtime_abi_path"],
+        [acc0, delta_np, np.array(5, dtype=np.int32), np.array(1, dtype=np.int32)],
+        {},
+        [(2, 8), ()],
+    )
+    diff_while = float(np.max(np.abs(acc_rv - (acc0 + 5 * delta_np))))
+    total_rvv = abi_c_gcv["rvv_vector_insn_count"] + abi_w_gcv["rvv_vector_insn_count"]
+    print(
+        f"[RISC-V #5: Structured Control Flow (aether.cond -> scf.if & aether.while -> scf.while, 5 iters)]\n"
+        f"  Cond MaxDiff={diff_cond:.2e} | While(5x) MaxDiff={diff_while:.2e} (rem={int(rem_rv)}) | "
+        f"RV64GCV RVV insns={total_rvv} (cond={abi_c_gcv['rvv_vector_insn_count']}, while={abi_w_gcv['rvv_vector_insn_count']})"
+    )
+    assert diff_cond < 1e-5 and diff_while < 1e-5 and int(rem_rv) == 0 and total_rvv > 0
+    return diff_cond, diff_while, total_rvv
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="aether_riscv_e2e_") as td:
         wd = Path(td)
         run_mini_transformer_riscv(wd)
         run_grouped_moe_riscv(wd)
         run_ue8m0_quant_riscv(wd)
-        print("\n=== ALL 3 RISC-V 64-BIT (RV64GC QEMU + RV64GCV RVV 1.0) E2E DEMOS PASSED ===")
+        run_tiled_matmul_riscv(wd)
+        run_control_flow_riscv(wd)
+        print("\n=== ALL 5 RISC-V 64-BIT (RV64GC QEMU + RV64GCV RVV 1.0) E2E DEMOS PASSED ===")
 
 
 if __name__ == "__main__":

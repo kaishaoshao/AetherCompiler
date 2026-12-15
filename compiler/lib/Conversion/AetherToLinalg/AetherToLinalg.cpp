@@ -94,28 +94,119 @@ static void hoistExternalWeightsToGraphArgs(ModuleOp module) {
       return;
     Block &entry = graphOp.getBody().front();
 
-    // Step A: 剥离 aether.output 与 Graph 签名中的 !aether.chain
+    // Step A: 先剥离 aether.output 中的 !aether.chain，使尾部控制流链结果变为 dead
     if (auto outOp = llvm::dyn_cast<aether::OutputOp>(entry.getTerminator())) {
       SmallVector<Value> nonChainOuts;
-      SmallVector<Type> nonChainOutTypes;
       for (Value v : outOp.getOperands()) {
-        if (!llvm::isa<aether::ChainType>(v.getType())) {
+        if (!llvm::isa<aether::ChainType>(v.getType()))
           nonChainOuts.push_back(v);
-          nonChainOutTypes.push_back(v.getType());
-        }
       }
       if (nonChainOuts.size() != outOp.getNumOperands()) {
         OpBuilder ob(outOp);
         ob.create<aether::OutputOp>(outOp.getLoc(), nonChainOuts);
         outOp.erase();
       }
-      SmallVector<Type> nonChainInTypes;
-      for (int i = static_cast<int>(entry.getNumArguments()) - 1; i >= 0; --i) {
-        BlockArgument arg = entry.getArgument(i);
-        if (llvm::isa<aether::ChainType>(arg.getType()) && arg.use_empty()) {
-          entry.eraseArgument(i);
+    }
+
+    // Step B0: 按逆程序序（从后往前）剥离 aether.cond / aether.while 中的 !aether.chain，
+    // 保证消费者先丢弃 chain 操作数，再重写生产者，绝不产生悬空 use！
+    SmallVector<Operation *> cfOps;
+    graphOp.walk([&](Operation *op) {
+      if (llvm::isa<aether::CondOp, aether::WhileOp>(op))
+        cfOps.push_back(op);
+    });
+    for (auto it = cfOps.rbegin(); it != cfOps.rend(); ++it) {
+      Operation *op = *it;
+      if (auto condOp = llvm::dyn_cast<aether::CondOp>(op)) {
+        SmallVector<unsigned> keepIdx;
+        SmallVector<Type> keepTypes;
+        bool allDeadChains = true;
+        for (unsigned i = 0; i < condOp.getNumResults(); ++i) {
+          if (llvm::isa<aether::ChainType>(condOp.getResult(i).getType())) {
+            if (!condOp.getResult(i).use_empty()) allDeadChains = false;
+          } else {
+            keepIdx.push_back(i);
+            keepTypes.push_back(condOp.getResult(i).getType());
+          }
+        }
+        if (allDeadChains && keepIdx.size() != condOp.getNumResults()) {
+          OpBuilder ob(condOp);
+          auto newCond = ob.create<aether::CondOp>(condOp.getLoc(), keepTypes, condOp.getPred());
+          auto moveRegion = [&](Region &srcReg, Region &dstReg) {
+            dstReg.takeBody(srcReg);
+            if (!dstReg.empty()) {
+              if (auto y = llvm::dyn_cast<aether::YieldOp>(dstReg.front().getTerminator())) {
+                SmallVector<Value> newYields;
+                for (unsigned idx : keepIdx)
+                  newYields.push_back(y.getOperand(idx));
+                OpBuilder yb(y);
+                yb.create<aether::YieldOp>(y.getLoc(), newYields);
+                y.erase();
+              }
+            }
+          };
+          moveRegion(condOp.getThenRegion(), newCond.getThenRegion());
+          moveRegion(condOp.getElseRegion(), newCond.getElseRegion());
+          for (unsigned newI = 0; newI < keepIdx.size(); ++newI)
+            condOp.getResult(keepIdx[newI]).replaceAllUsesWith(newCond.getResult(newI));
+          condOp.erase();
+        }
+      } else if (auto whileOp = llvm::dyn_cast<aether::WhileOp>(op)) {
+        SmallVector<unsigned> keepIdx;
+        SmallVector<Type> keepTypes;
+        SmallVector<Value> keepInits;
+        bool allDeadChains = true;
+        for (unsigned i = 0; i < whileOp.getNumResults(); ++i) {
+          if (llvm::isa<aether::ChainType>(whileOp.getResult(i).getType())) {
+            if (!whileOp.getResult(i).use_empty()) allDeadChains = false;
+          } else {
+            keepIdx.push_back(i);
+            keepTypes.push_back(whileOp.getResult(i).getType());
+            keepInits.push_back(whileOp.getInits()[i]);
+          }
+        }
+        if (allDeadChains && keepIdx.size() != whileOp.getNumResults()) {
+          OpBuilder ob(whileOp);
+          auto newWhile = ob.create<aether::WhileOp>(whileOp.getLoc(), keepTypes, keepInits);
+          newWhile.getCondRegion().takeBody(whileOp.getCondRegion());
+          newWhile.getBodyRegion().takeBody(whileOp.getBodyRegion());
+          auto stripBlockArgs = [&](Region &reg, bool stripYield) {
+            if (reg.empty()) return;
+            Block &blk = reg.front();
+            if (stripYield) {
+              if (auto y = llvm::dyn_cast<aether::YieldOp>(blk.getTerminator())) {
+                SmallVector<Value> newYields;
+                for (unsigned idx : keepIdx)
+                  newYields.push_back(y.getOperand(idx));
+                OpBuilder yb(y);
+                yb.create<aether::YieldOp>(y.getLoc(), newYields);
+                y.erase();
+              }
+            }
+            for (int i = static_cast<int>(blk.getNumArguments()) - 1; i >= 0; --i) {
+              if (llvm::isa<aether::ChainType>(blk.getArgument(i).getType()) &&
+                  blk.getArgument(i).use_empty())
+                blk.eraseArgument(i);
+            }
+          };
+          stripBlockArgs(newWhile.getCondRegion(), false);
+          stripBlockArgs(newWhile.getBodyRegion(), true);
+          for (unsigned newI = 0; newI < keepIdx.size(); ++newI)
+            whileOp.getResult(keepIdx[newI]).replaceAllUsesWith(newWhile.getResult(newI));
+          whileOp.erase();
         }
       }
+    }
+
+    // Step A2: 擦除已无使用的 !aether.chain Graph 参数并同步函数签名
+    if (auto outOp = llvm::dyn_cast<aether::OutputOp>(entry.getTerminator())) {
+      SmallVector<Type> nonChainOutTypes(outOp.getOperandTypes().begin(), outOp.getOperandTypes().end());
+      for (int i = static_cast<int>(entry.getNumArguments()) - 1; i >= 0; --i) {
+        BlockArgument arg = entry.getArgument(i);
+        if (llvm::isa<aether::ChainType>(arg.getType()) && arg.use_empty())
+          entry.eraseArgument(i);
+      }
+      SmallVector<Type> nonChainInTypes;
       for (BlockArgument arg : entry.getArguments())
         nonChainInTypes.push_back(arg.getType());
       graphOp.setFunctionTypeAttr(
@@ -124,10 +215,9 @@ static void hoistExternalWeightsToGraphArgs(ModuleOp module) {
 
     // Step B: 收集并提升全部 aether.constant.external 为函数末尾输入参数
     llvm::MapVector<StringRef, SmallVector<aether::ConstantExternalOp>> grouped;
-    for (Operation &op : entry) {
-      if (auto ext = llvm::dyn_cast<aether::ConstantExternalOp>(op))
-        grouped[ext.getWeightName()].push_back(ext);
-    }
+    graphOp.walk([&](aether::ConstantExternalOp ext) {
+      grouped[ext.getWeightName()].push_back(ext);
+    });
     if (grouped.empty())
       return;
 
@@ -205,7 +295,7 @@ struct LowerAssumeOp : public OpConversionPattern<aether::AssumeOp> {
   }
 };
 
-template <typename AetherOp, typename ArithOp>
+template <typename AetherOp, typename FloatArithOp, typename IntArithOp>
 struct LowerBinaryElemOp : public OpConversionPattern<AetherOp> {
   using OpConversionPattern<AetherOp>::OpConversionPattern;
 
@@ -218,12 +308,14 @@ struct LowerBinaryElemOp : public OpConversionPattern<AetherOp> {
     auto idMap = rewriter.getMultiDimIdentityMap(rank);
     SmallVector<AffineMap> maps(3, idMap);
     SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+    bool isInt = isa<IntegerType>(outTy.getElementType());
 
     auto generic = rewriter.create<linalg::GenericOp>(
         op.getLoc(), outTy, ValueRange{adaptor.getLhs(), adaptor.getRhs()},
         ValueRange{init}, maps, iters,
         [&](OpBuilder &nb, Location loc, ValueRange args) {
-          Value res = nb.create<ArithOp>(loc, args[0], args[1]);
+          Value res = isInt ? Value(nb.create<IntArithOp>(loc, args[0], args[1]))
+                            : Value(nb.create<FloatArithOp>(loc, args[0], args[1]));
           nb.create<linalg::YieldOp>(loc, res);
         });
     rewriter.replaceOp(op, generic.getResults());
@@ -333,15 +425,32 @@ struct LowerCastOp : public OpConversionPattern<aether::CastOp> {
         [&](OpBuilder &nb, Location loc, ValueRange args) {
           Value v = args[0];
           Value res = v;
-          if (isa<FloatType>(srcElem) && isa<FloatType>(dstElem)) {
+          if (dstElem.isInteger(1)) {
+            if (isa<FloatType>(srcElem)) {
+              Value zero = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(srcElem, 0.0));
+              res = nb.create<arith::CmpFOp>(loc, arith::CmpFPredicate::ONE, v, zero);
+            } else if (isa<IntegerType>(srcElem)) {
+              Value zero = nb.create<arith::ConstantOp>(loc, nb.getIntegerAttr(srcElem, 0));
+              res = nb.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, v, zero);
+            }
+          } else if (isa<FloatType>(srcElem) && isa<FloatType>(dstElem)) {
             if (srcElem.getIntOrFloatBitWidth() < dstElem.getIntOrFloatBitWidth())
               res = nb.create<arith::ExtFOp>(loc, dstElem, v);
             else if (srcElem.getIntOrFloatBitWidth() > dstElem.getIntOrFloatBitWidth())
               res = nb.create<arith::TruncFOp>(loc, dstElem, v);
           } else if (isa<IntegerType>(srcElem) && isa<FloatType>(dstElem)) {
-            res = nb.create<arith::SIToFPOp>(loc, dstElem, v);
+            res = srcElem.isInteger(1) ? Value(nb.create<arith::UIToFPOp>(loc, dstElem, v))
+                                       : Value(nb.create<arith::SIToFPOp>(loc, dstElem, v));
           } else if (isa<FloatType>(srcElem) && isa<IntegerType>(dstElem)) {
             res = nb.create<arith::FPToSIOp>(loc, dstElem, v);
+          } else if (isa<IntegerType>(srcElem) && isa<IntegerType>(dstElem)) {
+            unsigned sw = srcElem.getIntOrFloatBitWidth();
+            unsigned dw = dstElem.getIntOrFloatBitWidth();
+            if (sw < dw)
+              res = sw == 1 ? Value(nb.create<arith::ExtUIOp>(loc, dstElem, v))
+                            : Value(nb.create<arith::ExtSIOp>(loc, dstElem, v));
+            else if (sw > dw)
+              res = nb.create<arith::TruncIOp>(loc, dstElem, v);
           }
           nb.create<linalg::YieldOp>(loc, res);
         });
@@ -1109,6 +1218,106 @@ struct LowerTransposeOp : public OpConversionPattern<aether::TransposeOp> {
   }
 };
 
+
+static Value extractScalarI1Predicate(OpBuilder &b, Location loc, Value predTensor) {
+  auto predTy = cast<RankedTensorType>(predTensor.getType());
+  SmallVector<Value> indices;
+  for (int64_t i = 0; i < predTy.getRank(); ++i)
+    indices.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
+  Value elem = b.create<tensor::ExtractOp>(loc, predTensor, indices);
+  Type elemTy = predTy.getElementType();
+  if (elemTy.isInteger(1))
+    return elem;
+  if (isa<FloatType>(elemTy)) {
+    Value zero = b.create<arith::ConstantOp>(loc, b.getFloatAttr(elemTy, 0.0));
+    return b.create<arith::CmpFOp>(loc, arith::CmpFPredicate::ONE, elem, zero);
+  }
+  Value zero = b.create<arith::ConstantOp>(loc, b.getIntegerAttr(elemTy, 0));
+  return b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, elem, zero);
+}
+
+struct LowerCondOp : public OpConversionPattern<aether::CondOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::CondOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    SmallVector<Type> resTypes;
+    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(), resTypes)))
+      return failure();
+
+    Value condI1 = extractScalarI1Predicate(rewriter, loc, adaptor.getPred());
+    auto ifOp = rewriter.create<scf::IfOp>(loc, resTypes, condI1, /*withElseRegion=*/true);
+
+    // Replace default empty blocks created by scf::IfOp::build with Aether regions
+    rewriter.eraseBlock(&ifOp.getThenRegion().front());
+    rewriter.eraseBlock(&ifOp.getElseRegion().front());
+    rewriter.inlineRegionBefore(op.getThenRegion(), ifOp.getThenRegion(), ifOp.getThenRegion().end());
+    rewriter.inlineRegionBefore(op.getElseRegion(), ifOp.getElseRegion(), ifOp.getElseRegion().end());
+
+    if (failed(rewriter.convertRegionTypes(&ifOp.getThenRegion(), *getTypeConverter())) ||
+        failed(rewriter.convertRegionTypes(&ifOp.getElseRegion(), *getTypeConverter())))
+      return failure();
+
+    rewriter.replaceOp(op, ifOp.getResults());
+    return success();
+  }
+};
+
+struct LowerWhileOp : public OpConversionPattern<aether::WhileOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::WhileOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    SmallVector<Type> resTypes;
+    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(), resTypes)))
+      return failure();
+
+    auto whileOp = rewriter.create<scf::WhileOp>(loc, resTypes, adaptor.getInits());
+    rewriter.inlineRegionBefore(op.getCondRegion(), whileOp.getBefore(), whileOp.getBefore().end());
+    rewriter.inlineRegionBefore(op.getBodyRegion(), whileOp.getAfter(), whileOp.getAfter().end());
+
+    TypeConverter::SignatureConversion beforeConv(op.getInits().size());
+    TypeConverter::SignatureConversion afterConv(op.getInits().size());
+    for (size_t i = 0; i < resTypes.size(); ++i) {
+      beforeConv.addInputs(i, resTypes[i]);
+      afterConv.addInputs(i, resTypes[i]);
+    }
+    if (failed(rewriter.convertRegionTypes(&whileOp.getBefore(), *getTypeConverter(), &beforeConv)) ||
+        failed(rewriter.convertRegionTypes(&whileOp.getAfter(), *getTypeConverter(), &afterConv)))
+      return failure();
+
+    rewriter.replaceOp(op, whileOp.getResults());
+    return success();
+  }
+};
+
+struct LowerYieldOp : public OpConversionPattern<aether::YieldOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::YieldOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Operation *parent = op->getParentOp();
+    if (isa<scf::IfOp>(parent)) {
+      rewriter.replaceOpWithNewOp<scf::YieldOp>(op, adaptor.getOperands());
+      return success();
+    }
+    if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+      if (op->getParentRegion() == &whileOp.getBefore()) {
+        if (adaptor.getOperands().empty())
+          return failure();
+        Value condI1 = extractScalarI1Predicate(rewriter, op.getLoc(), adaptor.getOperands()[0]);
+        rewriter.replaceOpWithNewOp<scf::ConditionOp>(op, condI1, op->getBlock()->getArguments());
+        return success();
+      }
+      rewriter.replaceOpWithNewOp<scf::YieldOp>(op, adaptor.getOperands());
+      return success();
+    }
+    return failure();
+  }
+};
+
 struct ConvertAetherToLinalgPass
     : public aether::conversion::impl::ConvertAetherToLinalgBase<ConvertAetherToLinalgPass> {
   void runOnOperation() override {
@@ -1129,10 +1338,11 @@ struct ConvertAetherToLinalgPass
 
     RewritePatternSet patterns(ctx);
     patterns.add<LowerGraphOp, LowerOutputOp, LowerAssumeOp,
-                 LowerBinaryElemOp<aether::AddOp, arith::AddFOp>,
-                 LowerBinaryElemOp<aether::SubOp, arith::SubFOp>,
-                 LowerBinaryElemOp<aether::MulOp, arith::MulFOp>,
-                 LowerBinaryElemOp<aether::DivOp, arith::DivFOp>,
+                 LowerCondOp, LowerWhileOp, LowerYieldOp,
+                 LowerBinaryElemOp<aether::AddOp, arith::AddFOp, arith::AddIOp>,
+                 LowerBinaryElemOp<aether::SubOp, arith::SubFOp, arith::SubIOp>,
+                 LowerBinaryElemOp<aether::MulOp, arith::MulFOp, arith::MulIOp>,
+                 LowerBinaryElemOp<aether::DivOp, arith::DivFOp, arith::DivSIOp>,
                  LowerScaleOp, LowerReluOp, LowerSiluOp, LowerCastOp,
                  LowerBroadcastToOp, LowerSliceOp, LowerRMSNormOp,
                  LowerMatmulOp, LowerGroupedMatmulOp,
