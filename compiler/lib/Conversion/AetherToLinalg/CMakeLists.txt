@@ -1,5 +1,6 @@
 add_mlir_library(AetherToLinalg
   AetherToLinalg.cpp
+  AetherLinalgFuse.cpp
   AetherLinalgTile.cpp
 
   DEPENDS
@@ -10,10 +11,12 @@ add_mlir_library(AetherToLinalg
   AetherSHDialect
   MLIRAffineDialect
   MLIRArithDialect
+  MLIRBufferizationDialect
   MLIRFuncDialect
   MLIRLinalgDialect
   MLIRLinalgTransforms
   MLIRMathDialect
+  MLIRMemRefDialect
   MLIRSCFDialect
   MLIRSCFTransforms
   MLIRTensorDialect

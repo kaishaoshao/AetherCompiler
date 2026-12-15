@@ -196,3 +196,24 @@ def test_riscv64_structured_cond_and_while_qemu_e2e(tmp_path: Path):
         expected = acc0 + n_iters * delta_np
         assert int(rem_rv) == 0
         assert float(np.max(np.abs(acc_rv - expected))) < 1e-5
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_paged_attention_continuous_batch_and_rollback_qemu(tmp_path: Path):
+    """Multi-step Continuous-Batching + Speculative-Rollback PagedGQAAttention on qemu-riscv64 + RVV 1.0."""
+    mod = _load_rv_demo()
+    cos, diff, rvv_insns = mod.run_paged_attention_continuous_batch_riscv(tmp_path)
+    assert cos > 0.999999 and diff < 1e-4 and rvv_insns > 20
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_fusion_tiling_and_dealloc_memory_savings_qemu(tmp_path: Path):
+    """Baseline vs Fused+Tiled(16x16x16)+Buffer-Dealloc live peak memory & kernel-count benchmark on qemu-riscv64."""
+    mod = _load_rv_demo()
+    res = mod.run_fusion_tiling_dealloc_benchmark_riscv(tmp_path)
+    assert res["cos"] > 0.999999 and res["diff"] < 1e-4
+    assert res["opt_generics"] < res["base_generics"]
+    assert res["opt_peak"] < res["base_peak"]
+    assert res["opt_hwm"] < res["base_hwm"]
+    assert res["opt_frees"] > 0
+    assert res["rvv_insns"] > 30

@@ -344,6 +344,204 @@ def run_control_flow_riscv(work_dir: Path) -> tuple[float, float, int]:
     return diff_cond, diff_while, total_rvv
 
 
+
+
+def _dense_causal_gqa_numpy(x, wq, wk, wv, wo, n_heads, n_kv, hd):
+    t = x.shape[0]
+    q = (x @ wq).reshape(t, n_heads, hd)
+    k = (x @ wk).reshape(t, n_kv, hd)
+    v = (x @ wv).reshape(t, n_kv, hd)
+    rep = n_heads // n_kv
+    k_rep = np.repeat(k, rep, axis=1)
+    v_rep = np.repeat(v, rep, axis=1)
+    scale = 1.0 / np.sqrt(float(hd))
+    scores = np.einsum("thd,shd->hts", q, k_rep) * scale
+    mask = np.triu(np.ones((t, t), dtype=bool), k=1)
+    scores = np.where(mask[None, :, :], -1e30, scores)
+    scores -= scores.max(axis=-1, keepdims=True)
+    probs = np.exp(scores)
+    probs /= probs.sum(axis=-1, keepdims=True)
+    out = np.einsum("hts,shd->thd", probs, v_rep).reshape(t, n_heads * hd)
+    return (out @ wo).astype(np.float32)
+
+
+def run_paged_attention_continuous_batch_riscv(work_dir: Path) -> tuple[float, float, int]:
+    """RISC-V #6: Multi-Step Continuous Batching + Speculative Rollback PagedGQAAttention on qemu-riscv64!"""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import BufferType, TensorType
+    from aether.nn import PagedGQAAttention, PagedKVCacheBlockManager
+
+    dev = DeviceRef.CPU(0)
+    h, n_heads, n_kv, hd = 32, 4, 2, 8
+    num_blocks, block_size, max_blks = 16, 4, 4
+
+    attn = PagedGQAAttention(h, n_heads, n_kv, hd, "layer0.attn", dtype=DType.f32, device=dev)
+    cm = attn.compile(
+        TensorType(DType.f32, ["num_tokens", h], device=dev),
+        BufferType(DType.f32, [num_blocks, block_size, n_kv, hd], device=dev),
+        BufferType(DType.f32, [num_blocks, block_size, n_kv, hd], device=dev),
+        TensorType(DType.i32, ["num_tokens"], device=dev),
+        TensorType(DType.i32, ["num_seqs", max_blks], device=dev),
+        TensorType(DType.i32, ["num_seqs"], device=dev),
+        TensorType(DType.i32, ["num_seqs_p1"], device=dev),
+        name="paged_gqa_rv64",
+    )
+    bc_path = work_dir / "paged_gqa_rv64.aetherbc"
+    art = cm.export_aetherbc(bc_path, opt_pipeline=True)
+    wp_path = work_dir / "paged_gqa_rv64.weights_plan.json"
+    wp_path.write_text(json.dumps(list(art.weight_plan), indent=2), encoding="utf-8")
+
+    abi_gc = compile_aetherbc_to_riscv(bc_path, work_dir / "rv_paged_gc", arch="rv64gc", fuse=True, dealloc_buffers=True)
+    abi_gcv = compile_aetherbc_to_riscv(bc_path, work_dir / "rv_paged_gcv", arch="rv64gcv", vlen_bits=256, fuse=True, dealloc_buffers=True)
+
+    rng = np.random.default_rng(123)
+    wq = (rng.standard_normal((h, n_heads * hd)) * 0.25).astype(np.float32)
+    wk = (rng.standard_normal((h, n_kv * hd)) * 0.25).astype(np.float32)
+    wv = (rng.standard_normal((h, n_kv * hd)) * 0.25).astype(np.float32)
+    wo = (rng.standard_normal((n_heads * hd, h)) * 0.25).astype(np.float32)
+    raw_weights = {
+        "layer0.attn.q_proj.weight": wq,
+        "layer0.attn.k_proj.weight": wk,
+        "layer0.attn.v_proj.weight": wv,
+        "layer0.attn.o_proj.weight": wo,
+    }
+
+    seq0 = rng.standard_normal((7, h)).astype(np.float32)
+    seq1 = rng.standard_normal((6, h)).astype(np.float32)
+    ref0 = _dense_causal_gqa_numpy(seq0, wq, wk, wv, wo, n_heads, n_kv, hd)
+    ref1 = _dense_causal_gqa_numpy(seq1, wq, wk, wv, wo, n_heads, n_kv, hd)
+
+    mgr = PagedKVCacheBlockManager(num_blocks=num_blocks, block_size=block_size)
+    k_pool = np.zeros((num_blocks, block_size, n_kv, hd), dtype=np.float32)
+    v_pool = np.zeros((num_blocks, block_size, n_kv, hd), dtype=np.float32)
+
+    def _rv_step(x_in: np.ndarray, spec: list[tuple[int, int]]) -> np.ndarray:
+        meta = mgr.build_batch_metadata(spec, max_blocks_per_seq=max_blks)
+        (out,) = run_riscv_elf(
+            abi_gc["runtime_abi_path"],
+            [
+                x_in,
+                k_pool,  # Mutated IN-PLACE across QEMU invocations!
+                v_pool,  # Mutated IN-PLACE across QEMU invocations!
+                np.array(meta["slot_mapping"], dtype=np.int32),
+                np.array(meta["block_tables"], dtype=np.int32),
+                np.array(meta["context_lens"], dtype=np.int32),
+                np.array(meta["cu_seqlens_q"], dtype=np.int32),
+            ],
+            raw_weights,
+            [(x_in.shape[0], h)],
+            weights_plan_path=wp_path,
+        )
+        return out
+
+    # Step 1: Seq 0 Prefill (5 tokens)
+    out1 = _rv_step(seq0[:5], [(0, 5)])
+    # Step 2: Mixed Continuous Batch: Seq 0 Speculative Verify (2 draft toks, 2nd bogus) + Seq 1 Prefill (6 toks)
+    bogus = rng.standard_normal((1, h)).astype(np.float32)
+    out2 = _rv_step(np.concatenate([seq0[5:6], bogus, seq1], axis=0), [(0, 2), (1, 6)])
+    # Step 3: Reject Seq 0's bogus 2nd draft token -> zero-copy rollback ctx_len 7 -> 6 & recycle block
+    mgr.rollback(seq_id=0, new_context_len=6)
+    # Step 4: Decode final token for Seq 0 after rollback!
+    out3 = _rv_step(seq0[6:7], [(0, 1)])
+
+    actual_all = np.concatenate([out1, out2[:1], out3, out2[2:]], axis=0)
+    gold_all = np.concatenate([ref0, ref1], axis=0)
+    cos, diff = _cos_and_diff(actual_all, gold_all)
+    print(
+        f"[RISC-V #6: Multi-Step Continuous-Batch + Speculative Rollback PagedGQAAttention]\n"
+        f"  ELF={abi_gc['elf_bytes'] / 1024:.1f} KB (mutable memref KV pools={abi_gc['buffer_arg_indices']}) | "
+        f"Parity on qemu-riscv64: CosSim={cos:.6f}, MaxAbsDiff={diff:.2e} | RV64GCV RVV insns={abi_gcv['rvv_vector_insn_count']}"
+    )
+    assert cos > 0.999999 and diff < 1e-4 and abi_gcv["rvv_vector_insn_count"] > 20
+    return cos, diff, abi_gcv["rvv_vector_insn_count"]
+
+
+def run_fusion_tiling_dealloc_benchmark_riscv(work_dir: Path) -> dict:
+    """RISC-V #7: Baseline vs Fused + Tiled(16,16,16) + Buffer-Dealloc Arena Peak Memory Benchmark on qemu-riscv64!"""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+
+    dev = DeviceRef.CPU(0)
+    m, h, inter = 32, 64, 128
+    with Graph("swiglu_ffn_bench", [TensorType(DType.f32, [m, h], device=dev)]) as g:
+        x = g.inputs[0]
+        w_gate = g.add_weight(Weight("w_gate", DType.f32, [h, inter], device=dev))
+        w_up = g.add_weight(Weight("w_up", DType.f32, [h, inter], device=dev))
+        w_down = g.add_weight(Weight("w_down", DType.f32, [inter, h], device=dev))
+        # Multi-stage elementwise chain (silu -> scale -> mul) + residual add after down_proj!
+        gate = ops.scale(ops.silu(ops.matmul(x, w_gate)), 0.5)
+        up = ops.matmul(x, w_up)
+        fused_act = ops.mul(gate, up)
+        y = ops.add(ops.matmul(fused_act, w_down), x)
+        g.output(y)
+
+    cm = CompiledModel(g.build_ir(run_pipeline=True))
+    bc_path = work_dir / "swiglu_ffn_bench.aetherbc"
+    art = cm.export_aetherbc(bc_path, opt_pipeline=True)
+    wp_path = work_dir / "swiglu_ffn_bench.weights_plan.json"
+    wp_path.write_text(json.dumps(list(art.weight_plan), indent=2), encoding="utf-8")
+
+    abi_base = compile_aetherbc_to_riscv(
+        bc_path, work_dir / "bench_base_gc", arch="rv64gc", fuse=False, tile_sizes=None, dealloc_buffers=False
+    )
+    abi_opt = compile_aetherbc_to_riscv(
+        bc_path, work_dir / "bench_opt_gc", arch="rv64gc", fuse=True, tile_sizes=(16, 16, 16), dealloc_buffers=True
+    )
+    abi_opt_rvv = compile_aetherbc_to_riscv(
+        bc_path, work_dir / "bench_opt_gcv", arch="rv64gcv", vlen_bits=256, fuse=True, tile_sizes=(16, 16, 16), dealloc_buffers=True
+    )
+
+    rng = np.random.default_rng(99)
+    x_np = (rng.standard_normal((m, h)) * 0.4).astype(np.float32)
+    weights = {
+        "w_gate": (rng.standard_normal((h, inter)) * 0.2).astype(np.float32),
+        "w_up": (rng.standard_normal((h, inter)) * 0.2).astype(np.float32),
+        "w_down": (rng.standard_normal((inter, h)) * 0.2).astype(np.float32),
+    }
+
+    tel_base: dict[str, int] = {}
+    tel_opt: dict[str, int] = {}
+    (y_base,) = run_riscv_elf(abi_base["runtime_abi_path"], [x_np], weights, [(m, h)], weights_plan_path=wp_path, telemetry_out=tel_base)
+    (y_opt,) = run_riscv_elf(abi_opt["runtime_abi_path"], [x_np], weights, [(m, h)], weights_plan_path=wp_path, telemetry_out=tel_opt)
+
+    g_ref = x_np @ weights["w_gate"]
+    g_ref = 0.5 * (g_ref / (1.0 + np.exp(-g_ref)))
+    y_ref = (g_ref * (x_np @ weights["w_up"])) @ weights["w_down"] + x_np
+    cos, diff = _cos_and_diff(y_opt, y_ref)
+    diff_base_opt = float(np.max(np.abs(y_opt - y_base)))
+
+    peak_saved_pct = 100.0 * (1.0 - tel_opt["peak_bytes"] / max(1, tel_base["peak_bytes"]))
+    arena_saved_pct = 100.0 * (1.0 - tel_opt["arena_hwm_bytes"] / max(1, tel_base["arena_hwm_bytes"]))
+    print(
+        f"[RISC-V #7: Fusion + Tiling(16x16x16) + Buffer-Dealloc Peak Memory Benchmark]\n"
+        f"  Linalg Generic Kernels: {abi_base['linalg_generic_count']} -> {abi_opt['linalg_generic_count']} | "
+        f"scf.for Tiling Loops: {abi_base['scf_for_loop_count']} -> {abi_opt['scf_for_loop_count']}\n"
+        f"  QEMU Peak Live Heap: {tel_base['peak_bytes'] / 1024:.1f} KB -> {tel_opt['peak_bytes'] / 1024:.1f} KB (-{peak_saved_pct:.1f}%) | "
+        f"Arena HWM: {tel_base['arena_hwm_bytes'] / 1024:.1f} KB -> {tel_opt['arena_hwm_bytes'] / 1024:.1f} KB (-{arena_saved_pct:.1f}%) | "
+        f"frees={tel_opt['free_count']}\n"
+        f"  Parity: CosSim={cos:.6f}, MaxAbsDiff={diff:.2e} (vs base={diff_base_opt:.2e}) | RV64GCV RVV insns={abi_opt_rvv['rvv_vector_insn_count']}"
+    )
+    assert cos > 0.999999 and diff < 1e-4
+    assert abi_opt["linalg_generic_count"] < abi_base["linalg_generic_count"]
+    assert abi_opt["scf_for_loop_count"] == 6  # L3 fused 3->2 matmuls * 3 loops
+    assert tel_opt["free_count"] > 0
+    assert tel_opt["peak_bytes"] < tel_base["peak_bytes"]
+    assert tel_opt["arena_hwm_bytes"] < tel_base["arena_hwm_bytes"]
+    return {
+        "cos": cos,
+        "diff": diff,
+        "base_generics": abi_base["linalg_generic_count"],
+        "opt_generics": abi_opt["linalg_generic_count"],
+        "base_peak": tel_base["peak_bytes"],
+        "opt_peak": tel_opt["peak_bytes"],
+        "base_hwm": tel_base["arena_hwm_bytes"],
+        "opt_hwm": tel_opt["arena_hwm_bytes"],
+        "opt_frees": tel_opt["free_count"],
+        "rvv_insns": abi_opt_rvv["rvv_vector_insn_count"],
+    }
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="aether_riscv_e2e_") as td:
         wd = Path(td)
@@ -352,7 +550,9 @@ def main() -> None:
         run_ue8m0_quant_riscv(wd)
         run_tiled_matmul_riscv(wd)
         run_control_flow_riscv(wd)
-        print("\n=== ALL 5 RISC-V 64-BIT (RV64GC QEMU + RV64GCV RVV 1.0) E2E DEMOS PASSED ===")
+        run_paged_attention_continuous_batch_riscv(wd)
+        run_fusion_tiling_dealloc_benchmark_riscv(wd)
+        print("\n=== ALL 7 RISC-V 64-BIT (RV64GC QEMU + RV64GCV RVV 1.0) E2E DEMOS PASSED ===")
 
 
 if __name__ == "__main__":

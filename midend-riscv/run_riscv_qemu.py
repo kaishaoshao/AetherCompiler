@@ -48,6 +48,24 @@ def apply_weight_plan_numpy(
     return packed
 
 
+def _parse_mem_telemetry(stderr_bytes: bytes) -> dict[str, int]:
+    import re
+    text = stderr_bytes.decode("utf-8", errors="ignore")
+    m = re.search(
+        r"AETHER_RV_MEM\s+peak_bytes=(\d+)\s+total_alloc_bytes=(\d+)\s+arena_hwm_bytes=(\d+)\s+alloc_count=(\d+)\s+free_count=(\d+)",
+        text,
+    )
+    if not m:
+        return {}
+    return {
+        "peak_bytes": int(m.group(1)),
+        "total_alloc_bytes": int(m.group(2)),
+        "arena_hwm_bytes": int(m.group(3)),
+        "alloc_count": int(m.group(4)),
+        "free_count": int(m.group(5)),
+    }
+
+
 def run_riscv_elf(
     runtime_abi_path: str | Path,
     user_inputs: Sequence[np.ndarray],
@@ -56,6 +74,7 @@ def run_riscv_elf(
     *,
     weights_plan_path: str | Path | None = None,
     qemu_bin: str | None = None,
+    telemetry_out: dict[str, int] | None = None,
 ) -> list[np.ndarray]:
     """Execute a compiled static RISC-V 64-bit ELF inside `qemu-riscv64` via binary stdin/stdout."""
     abi = json.loads(Path(runtime_abi_path).read_text(encoding="utf-8"))
@@ -97,15 +116,31 @@ def run_riscv_elf(
     cmd.append(abi["elf_path"])
 
     proc = subprocess.run(cmd, input=b"".join(chunks), capture_output=True, check=True)
+    if telemetry_out is not None:
+        telemetry_out.clear()
+        telemetry_out.update(_parse_mem_telemetry(proc.stderr))
     raw_out = proc.stdout
 
     outputs: list[np.ndarray] = []
     off = 0
     for shp, ospec in zip(output_shapes, abi["outputs"]):
         np_dt = _NP_DTYPE[ospec["dtype"]]
-        nbytes = int(np.prod(shp)) * np.dtype(np_dt).itemsize
-        arr = np.frombuffer(raw_out, dtype=np_dt, count=int(np.prod(shp)), offset=off).reshape(shp).copy()
+        cnt = int(np.prod(shp)) if len(shp) > 0 else 1
+        nbytes = cnt * np.dtype(np_dt).itemsize
+        arr = np.frombuffer(raw_out, dtype=np_dt, count=cnt, offset=off).reshape(shp).copy()
         off += nbytes
         outputs.append(arr)
+
+    # Copy back any mutated in-place `!aether.buffer` (memref) arguments into caller's NumPy arrays!
+    for i, spec in enumerate(abi["user_inputs"]):
+        if spec.get("is_buffer", False):
+            buf_arr = user_inputs[i]
+            np_dt = _NP_DTYPE[spec["dtype"]]
+            cnt = int(buf_arr.size)
+            nbytes = cnt * np.dtype(np_dt).itemsize
+            updated = np.frombuffer(raw_out, dtype=np_dt, count=cnt, offset=off).reshape(buf_arr.shape)
+            buf_arr[...] = updated
+            off += nbytes
+
     assert off == len(raw_out), f"Output byte mismatch: consumed {off} vs got {len(raw_out)}"
     return outputs

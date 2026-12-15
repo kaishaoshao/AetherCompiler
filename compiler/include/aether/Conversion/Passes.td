@@ -4,22 +4,41 @@
 include "mlir/Pass/PassBase.td"
 
 def ConvertAetherToLinalg : Pass<"aether-to-linalg", "mlir::ModuleOp"> {
-  let summary = "Reference midend lowering: Layer 1 `aether` contract -> MLIR standard `func + tensor + linalg + scf`";
+  let summary = "Reference midend lowering: Layer 1 `aether` contract -> MLIR standard `func + tensor + memref + linalg + scf`";
   let description = [{
     Strictly isolated reference lowering template demonstrating how a future
     NPU/RISC-V midend/backend consumes the Layer 1 `aether` dialect / `.aetherbc`
-    contract and lowers it into standard MLIR `func`, `tensor`, `linalg`,
-    `scf`, `arith`, and `math` dialects with zero `aether` ops remaining.
-    Supports structured control flow (`aether.cond` -> `scf.if`,
-    `aether.while` -> `scf.while`), 3D MoE `grouped_matmul`, UE8M0 quantization,
-    and full Transformer LLM ops.
+    contract and lowers it into standard MLIR `func`, `tensor`, `memref`, `linalg`,
+    `scf`, `arith`, `math`, and `bufferization` dialects with zero `aether` ops
+    remaining. Supports mutable `!aether.buffer` KV pools (`paged_kv_write`,
+    `paged_attention`, `buffer.slice_store`), structured control flow
+    (`aether.cond` -> `scf.if`, `aether.while` -> `scf.while`), 3D MoE
+    `grouped_matmul`, UE8M0 quantization, and full Transformer LLM ops.
   }];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
+    "::mlir::bufferization::BufferizationDialect",
     "::mlir::func::FuncDialect",
     "::mlir::linalg::LinalgDialect",
     "::mlir::math::MathDialect",
+    "::mlir::memref::MemRefDialect",
     "::mlir::scf::SCFDialect",
+    "::mlir::tensor::TensorDialect"
+  ];
+}
+
+def AetherLinalgFuse : Pass<"aether-linalg-fuse", "mlir::func::FuncOp"> {
+  let summary = "Fuse single-use elementwise linalg.generic producer-consumer chains to eliminate intermediate buffers";
+  let description = [{
+    Applies MLIR-19 `linalg::populateElementwiseOpsFusionPatterns` with a
+    single-use producer predicate (preventing redundant recomputation of
+    expensive ops such as `math.exp`) plus dead operand/result cleanup.
+    Eliminates intermediate `tensor.empty` allocations and DRAM round-trips
+    before bufferization and RISC-V / NPU codegen.
+  }];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::linalg::LinalgDialect",
     "::mlir::tensor::TensorDialect"
   ];
 }

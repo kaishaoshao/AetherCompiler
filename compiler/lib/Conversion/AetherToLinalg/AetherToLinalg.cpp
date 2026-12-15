@@ -24,7 +24,9 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -68,6 +70,18 @@ static RankedTensorType convertAetherTensorType(aether::TensorType ty) {
       shape.push_back(ShapedType::kDynamic);
   }
   return RankedTensorType::get(shape, convertElementType(ty.getElementType()));
+}
+
+/// 将可变设备状态 `!aether.buffer<#aether_sh.shape<...>, T, dev>` 映射为原地可变 `memref<...xT>`。
+static MemRefType convertAetherBufferType(aether::BufferType ty) {
+  SmallVector<int64_t> shape;
+  for (Attribute d : ty.getShape().getDims()) {
+    if (auto c = llvm::dyn_cast<aether::sh::ConstDimAttr>(d))
+      shape.push_back(c.getValue());
+    else
+      shape.push_back(ShapedType::kDynamic);
+  }
+  return MemRefType::get(shape, convertElementType(ty.getElementType()));
 }
 
 static Value createEmptyLike(OpBuilder &b, Location loc, RankedTensorType outTy,
@@ -203,8 +217,14 @@ static void hoistExternalWeightsToGraphArgs(ModuleOp module) {
       SmallVector<Type> nonChainOutTypes(outOp.getOperandTypes().begin(), outOp.getOperandTypes().end());
       for (int i = static_cast<int>(entry.getNumArguments()) - 1; i >= 0; --i) {
         BlockArgument arg = entry.getArgument(i);
-        if (llvm::isa<aether::ChainType>(arg.getType()) && arg.use_empty())
+        if (llvm::isa<aether::ChainType>(arg.getType())) {
+          if (!arg.use_empty()) {
+            OpBuilder cb = OpBuilder::atBlockBegin(&entry);
+            auto initCh = cb.create<aether::ChainCreateOp>(graphOp.getLoc(), arg.getType(), ValueRange{});
+            arg.replaceAllUsesWith(initCh.getResult());
+          }
           entry.eraseArgument(i);
+        }
       }
       SmallVector<Type> nonChainInTypes;
       for (BlockArgument arg : entry.getArguments())
@@ -1318,6 +1338,324 @@ struct LowerYieldOp : public OpConversionPattern<aether::YieldOp> {
   }
 };
 
+
+struct LowerChainCreateOp : public OpConversionPattern<aether::ChainCreateOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::ChainCreateOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Value tok = rewriter.create<arith::ConstantIntOp>(op.getLoc(), 0, 1);
+    rewriter.replaceOp(op, tok);
+    return success();
+  }
+};
+
+/// 原地降级 `aether.buffer.slice_store` -> 递归 `scf.for` + `memref.store`
+struct LowerBufferSliceStoreOp : public OpConversionPattern<aether::BufferSliceStoreOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::BufferSliceStoreOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value buf = adaptor.getBuffer();
+    Value val = adaptor.getValue();
+    auto valTy = cast<RankedTensorType>(val.getType());
+    int64_t rank = valTy.getRank();
+    int64_t axis = op.getAxis();
+    if (axis < 0) axis += rank;
+
+    // 读取 0-D 起始位置标量 -> index
+    Value startScalar = rewriter.create<tensor::ExtractOp>(loc, adaptor.getStartPos(), ValueRange{});
+    Value startIdx = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), startScalar);
+
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    SmallVector<Value> ubs;
+    for (int64_t i = 0; i < rank; ++i) {
+      if (valTy.isDynamicDim(i))
+        ubs.push_back(rewriter.create<tensor::DimOp>(loc, val, i));
+      else
+        ubs.push_back(rewriter.create<arith::ConstantIndexOp>(loc, valTy.getDimSize(i)));
+    }
+
+    SmallVector<Value> ivs;
+    std::function<void(int64_t)> emitLoops = [&](int64_t dim) {
+      if (dim == rank) {
+        Value elem = rewriter.create<tensor::ExtractOp>(loc, val, ivs);
+        SmallVector<Value> dstIdx = ivs;
+        dstIdx[axis] = rewriter.create<arith::AddIOp>(loc, ivs[axis], startIdx);
+        rewriter.create<memref::StoreOp>(loc, elem, buf, dstIdx);
+        return;
+      }
+      auto loop = rewriter.create<scf::ForOp>(loc, c0, ubs[dim], c1);
+      OpBuilder::InsertionGuard g(rewriter);
+      rewriter.setInsertionPointToStart(loop.getBody());
+      ivs.push_back(loop.getInductionVar());
+      emitLoops(dim + 1);
+      ivs.pop_back();
+    };
+    emitLoops(0);
+
+    rewriter.replaceOp(op, adaptor.getInChain());
+    return success();
+  }
+};
+
+/// 原地降级 `aether.paged_kv_write` -> `scf.for + scf.if(slot >= 0) + memref.store`
+/// 零临时分配，直接将 ragged `[num_tokens, n_kv, hd]` 分散写入物理分页 KV 池 `[num_blocks, block_size, n_kv, hd]`。
+struct LowerPagedKVWriteOp : public OpConversionPattern<aether::PagedKVWriteOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::PagedKVWriteOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value key = adaptor.getKey();
+    Value val = adaptor.getValue();
+    Value kCache = adaptor.getKCache();
+    Value vCache = adaptor.getVCache();
+    Value slotMapping = adaptor.getSlotMapping();
+
+    auto keyTy = cast<RankedTensorType>(key.getType());
+    auto cacheTy = cast<MemRefType>(kCache.getType());
+
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value numTokens = keyTy.isDynamicDim(0)
+                          ? Value(rewriter.create<tensor::DimOp>(loc, key, 0))
+                          : Value(rewriter.create<arith::ConstantIndexOp>(loc, keyTy.getDimSize(0)));
+    Value nKv = keyTy.isDynamicDim(1)
+                    ? Value(rewriter.create<tensor::DimOp>(loc, key, 1))
+                    : Value(rewriter.create<arith::ConstantIndexOp>(loc, keyTy.getDimSize(1)));
+    Value headDim = keyTy.isDynamicDim(2)
+                        ? Value(rewriter.create<tensor::DimOp>(loc, key, 2))
+                        : Value(rewriter.create<arith::ConstantIndexOp>(loc, keyTy.getDimSize(2)));
+    Value blockSize = cacheTy.isDynamicDim(1)
+                          ? Value(rewriter.create<memref::DimOp>(loc, kCache, 1))
+                          : Value(rewriter.create<arith::ConstantIndexOp>(loc, cacheTy.getDimSize(1)));
+
+    auto tokLoop = rewriter.create<scf::ForOp>(loc, c0, numTokens, c1);
+    {
+      OpBuilder::InsertionGuard g1(rewriter);
+      rewriter.setInsertionPointToStart(tokLoop.getBody());
+      Value t = tokLoop.getInductionVar();
+      Value slotRaw = rewriter.create<tensor::ExtractOp>(loc, slotMapping, ValueRange{t});
+      Value slot = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), slotRaw);
+      Value valid = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, slot, c0);
+      auto ifValid = rewriter.create<scf::IfOp>(loc, valid, /*withElseRegion=*/false);
+      rewriter.setInsertionPointToStart(&ifValid.getThenRegion().front());
+      Value blkId = rewriter.create<arith::DivSIOp>(loc, slot, blockSize);
+      Value blkOff = rewriter.create<arith::RemSIOp>(loc, slot, blockSize);
+
+      auto hLoop = rewriter.create<scf::ForOp>(loc, c0, nKv, c1);
+      rewriter.setInsertionPointToStart(hLoop.getBody());
+      Value h = hLoop.getInductionVar();
+
+      auto dLoop = rewriter.create<scf::ForOp>(loc, c0, headDim, c1);
+      rewriter.setInsertionPointToStart(dLoop.getBody());
+      Value d = dLoop.getInductionVar();
+
+      Value kElem = rewriter.create<tensor::ExtractOp>(loc, key, ValueRange{t, h, d});
+      Value vElem = rewriter.create<tensor::ExtractOp>(loc, val, ValueRange{t, h, d});
+      rewriter.create<memref::StoreOp>(loc, kElem, kCache, ValueRange{blkId, blkOff, h, d});
+      rewriter.create<memref::StoreOp>(loc, vElem, vCache, ValueRange{blkId, blkOff, h, d});
+    }
+
+    rewriter.replaceOp(op, adaptor.getInChain());
+    return success();
+  }
+};
+
+/// 降级 `aether.paged_attention` -> 零 scores 临时分配的两趟数值稳定 Softmax + GQA PagedAttention！
+/// 最内层 `d = 0..head_dim` 连续步长 1 访存，LLVM-19 自动向量化为 RVV 1.0 `vfmacc.vf` / `vle32.v` / `vse32.v`！
+struct LowerPagedAttentionOp : public OpConversionPattern<aether::PagedAttentionOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::PagedAttentionOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value query = adaptor.getQuery();
+    Value kCache = adaptor.getKCache();
+    Value vCache = adaptor.getVCache();
+    Value blockTables = adaptor.getBlockTables();
+    Value contextLens = adaptor.getContextLens();
+    Value cuSeqlensQ = adaptor.getCuSeqlensQ();
+
+    auto qTy = cast<RankedTensorType>(query.getType());
+    auto cacheTy = cast<MemRefType>(kCache.getType());
+    auto ctxTy = cast<RankedTensorType>(contextLens.getType());
+    Type elemTy = qTy.getElementType();
+    auto outMemRefTy = MemRefType::get(qTy.getShape(), elemTy);
+
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value numTokens = qTy.isDynamicDim(0)
+                          ? Value(rewriter.create<tensor::DimOp>(loc, query, 0))
+                          : Value(rewriter.create<arith::ConstantIndexOp>(loc, qTy.getDimSize(0)));
+    Value nHeads = qTy.isDynamicDim(1)
+                       ? Value(rewriter.create<tensor::DimOp>(loc, query, 1))
+                       : Value(rewriter.create<arith::ConstantIndexOp>(loc, qTy.getDimSize(1)));
+    Value headDim = qTy.isDynamicDim(2)
+                        ? Value(rewriter.create<tensor::DimOp>(loc, query, 2))
+                        : Value(rewriter.create<arith::ConstantIndexOp>(loc, qTy.getDimSize(2)));
+    Value blockSize = cacheTy.isDynamicDim(1)
+                          ? Value(rewriter.create<memref::DimOp>(loc, kCache, 1))
+                          : Value(rewriter.create<arith::ConstantIndexOp>(loc, cacheTy.getDimSize(1)));
+    Value nKv = cacheTy.isDynamicDim(2)
+                    ? Value(rewriter.create<memref::DimOp>(loc, kCache, 2))
+                    : Value(rewriter.create<arith::ConstantIndexOp>(loc, cacheTy.getDimSize(2)));
+    Value numSeqs = ctxTy.isDynamicDim(0)
+                        ? Value(rewriter.create<tensor::DimOp>(loc, contextLens, 0))
+                        : Value(rewriter.create<arith::ConstantIndexOp>(loc, ctxTy.getDimSize(0)));
+    Value gqaGroup = rewriter.create<arith::DivSIOp>(loc, nHeads, nKv);
+
+    SmallVector<Value> outDynDims;
+    if (qTy.isDynamicDim(0)) outDynDims.push_back(numTokens);
+    if (qTy.isDynamicDim(1)) outDynDims.push_back(nHeads);
+    if (qTy.isDynamicDim(2)) outDynDims.push_back(headDim);
+    Value outBuf = rewriter.create<memref::AllocOp>(loc, outMemRefTy, outDynDims);
+
+    Value scaleVal = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getFloatAttr(elemTy, op.getScale().convertToDouble()));
+    Value zeroF = rewriter.create<arith::ConstantOp>(loc, rewriter.getFloatAttr(elemTy, 0.0));
+    Value oneF = rewriter.create<arith::ConstantOp>(loc, rewriter.getFloatAttr(elemTy, 1.0));
+    Value negInfF = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getFloatAttr(elemTy, -1.0e30));
+    bool isCausal = op.getCausal();
+
+    auto seqLoop = rewriter.create<scf::ForOp>(loc, c0, numSeqs, c1);
+    {
+      OpBuilder::InsertionGuard gSeq(rewriter);
+      rewriter.setInsertionPointToStart(seqLoop.getBody());
+      Value sIdx = seqLoop.getInductionVar();
+      Value sNext = rewriter.create<arith::AddIOp>(loc, sIdx, c1);
+
+      Value qStartRaw = rewriter.create<tensor::ExtractOp>(loc, cuSeqlensQ, ValueRange{sIdx});
+      Value qEndRaw = rewriter.create<tensor::ExtractOp>(loc, cuSeqlensQ, ValueRange{sNext});
+      Value qStart = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), qStartRaw);
+      Value qEnd = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), qEndRaw);
+      Value qLen = rewriter.create<arith::SubIOp>(loc, qEnd, qStart);
+
+      Value ctxLenRaw = rewriter.create<tensor::ExtractOp>(loc, contextLens, ValueRange{sIdx});
+      Value ctxLen = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), ctxLenRaw);
+
+      auto qiLoop = rewriter.create<scf::ForOp>(loc, c0, qLen, c1);
+      rewriter.setInsertionPointToStart(qiLoop.getBody());
+      Value qi = qiLoop.getInductionVar();
+      Value tokPos = rewriter.create<arith::AddIOp>(loc, qStart, qi);
+
+      Value maxK = ctxLen;
+      if (isCausal) {
+        Value baseCtx = rewriter.create<arith::SubIOp>(loc, ctxLen, qLen);
+        Value causalBound = rewriter.create<arith::AddIOp>(
+            loc, rewriter.create<arith::AddIOp>(loc, baseCtx, qi), c1);
+        maxK = causalBound;
+      }
+
+      auto hLoop = rewriter.create<scf::ForOp>(loc, c0, nHeads, c1);
+      rewriter.setInsertionPointToStart(hLoop.getBody());
+      Value hIdx = hLoop.getInductionVar();
+      Value kvH = rewriter.create<arith::DivSIOp>(loc, hIdx, gqaGroup);
+
+      // 初始化输出槽 outBuf[tokPos, hIdx, 0..headDim] = 0.0
+      {
+        auto zLoop = rewriter.create<scf::ForOp>(loc, c0, headDim, c1);
+        OpBuilder::InsertionGuard gZ(rewriter);
+        rewriter.setInsertionPointToStart(zLoop.getBody());
+        rewriter.create<memref::StoreOp>(loc, zeroF, outBuf, ValueRange{tokPos, hIdx, zLoop.getInductionVar()});
+      }
+
+      // Pass 1: 标量扫描计算 maxScore（零 scratch buffer 分配！）
+      auto maxLoop = rewriter.create<scf::ForOp>(loc, c0, maxK, c1, ValueRange{negInfF});
+      {
+        OpBuilder::InsertionGuard gM(rewriter);
+        rewriter.setInsertionPointToStart(maxLoop.getBody());
+        Value ki = maxLoop.getInductionVar();
+        Value curMax = maxLoop.getRegionIterArg(0);
+
+        Value logicalBlk = rewriter.create<arith::DivSIOp>(loc, ki, blockSize);
+        Value blkOff = rewriter.create<arith::RemSIOp>(loc, ki, blockSize);
+        Value physBlkRaw = rewriter.create<tensor::ExtractOp>(loc, blockTables, ValueRange{sIdx, logicalBlk});
+        Value physBlk = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), physBlkRaw);
+
+        auto dotLoop = rewriter.create<scf::ForOp>(loc, c0, headDim, c1, ValueRange{zeroF});
+        {
+          OpBuilder::InsertionGuard gD(rewriter);
+          rewriter.setInsertionPointToStart(dotLoop.getBody());
+          Value d = dotLoop.getInductionVar();
+          Value qv = rewriter.create<tensor::ExtractOp>(loc, query, ValueRange{tokPos, hIdx, d});
+          Value kv = rewriter.create<memref::LoadOp>(loc, kCache, ValueRange{physBlk, blkOff, kvH, d});
+          Value prod = rewriter.create<arith::MulFOp>(loc, qv, kv);
+          Value acc = rewriter.create<arith::AddFOp>(loc, dotLoop.getRegionIterArg(0), prod);
+          rewriter.create<scf::YieldOp>(loc, acc);
+        }
+        Value score = rewriter.create<arith::MulFOp>(loc, dotLoop.getResult(0), scaleVal);
+        Value nextMax = rewriter.create<arith::MaximumFOp>(loc, curMax, score);
+        rewriter.create<scf::YieldOp>(loc, nextMax);
+      }
+      Value maxScore = maxLoop.getResult(0);
+
+      // Pass 2: 融合 exp(score - max) 累加分母 sumExp 与加权 V 向量 FMA
+      auto accLoop = rewriter.create<scf::ForOp>(loc, c0, maxK, c1, ValueRange{zeroF});
+      {
+        OpBuilder::InsertionGuard gA(rewriter);
+        rewriter.setInsertionPointToStart(accLoop.getBody());
+        Value ki = accLoop.getInductionVar();
+        Value curSum = accLoop.getRegionIterArg(0);
+
+        Value logicalBlk = rewriter.create<arith::DivSIOp>(loc, ki, blockSize);
+        Value blkOff = rewriter.create<arith::RemSIOp>(loc, ki, blockSize);
+        Value physBlkRaw = rewriter.create<tensor::ExtractOp>(loc, blockTables, ValueRange{sIdx, logicalBlk});
+        Value physBlk = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), physBlkRaw);
+
+        auto dotLoop = rewriter.create<scf::ForOp>(loc, c0, headDim, c1, ValueRange{zeroF});
+        {
+          OpBuilder::InsertionGuard gD(rewriter);
+          rewriter.setInsertionPointToStart(dotLoop.getBody());
+          Value d = dotLoop.getInductionVar();
+          Value qv = rewriter.create<tensor::ExtractOp>(loc, query, ValueRange{tokPos, hIdx, d});
+          Value kv = rewriter.create<memref::LoadOp>(loc, kCache, ValueRange{physBlk, blkOff, kvH, d});
+          Value prod = rewriter.create<arith::MulFOp>(loc, qv, kv);
+          Value acc = rewriter.create<arith::AddFOp>(loc, dotLoop.getRegionIterArg(0), prod);
+          rewriter.create<scf::YieldOp>(loc, acc);
+        }
+        Value score = rewriter.create<arith::MulFOp>(loc, dotLoop.getResult(0), scaleVal);
+        Value shifted = rewriter.create<arith::SubFOp>(loc, score, maxScore);
+        Value weight = rewriter.create<math::ExpOp>(loc, shifted);
+        Value nextSum = rewriter.create<arith::AddFOp>(loc, curSum, weight);
+
+        auto vLoop = rewriter.create<scf::ForOp>(loc, c0, headDim, c1);
+        {
+          OpBuilder::InsertionGuard gV(rewriter);
+          rewriter.setInsertionPointToStart(vLoop.getBody());
+          Value d = vLoop.getInductionVar();
+          Value vv = rewriter.create<memref::LoadOp>(loc, vCache, ValueRange{physBlk, blkOff, kvH, d});
+          Value oldO = rewriter.create<memref::LoadOp>(loc, outBuf, ValueRange{tokPos, hIdx, d});
+          Value updO = rewriter.create<arith::AddFOp>(loc, oldO, rewriter.create<arith::MulFOp>(loc, weight, vv));
+          rewriter.create<memref::StoreOp>(loc, updO, outBuf, ValueRange{tokPos, hIdx, d});
+        }
+        rewriter.create<scf::YieldOp>(loc, nextSum);
+      }
+
+      // 归一化：outBuf[tokPos, hIdx, d] *= (1.0 / sumExp)
+      Value invSum = rewriter.create<arith::DivFOp>(loc, oneF, accLoop.getResult(0));
+      auto normLoop = rewriter.create<scf::ForOp>(loc, c0, headDim, c1);
+      {
+        OpBuilder::InsertionGuard gN(rewriter);
+        rewriter.setInsertionPointToStart(normLoop.getBody());
+        Value d = normLoop.getInductionVar();
+        Value oldO = rewriter.create<memref::LoadOp>(loc, outBuf, ValueRange{tokPos, hIdx, d});
+        Value finO = rewriter.create<arith::MulFOp>(loc, oldO, invSum);
+        rewriter.create<memref::StoreOp>(loc, finO, outBuf, ValueRange{tokPos, hIdx, d});
+      }
+    }
+
+    Value outTensor = rewriter.create<bufferization::ToTensorOp>(
+        loc, outBuf, rewriter.getUnitAttr(), rewriter.getUnitAttr());
+    rewriter.replaceOp(op, ValueRange{outTensor, adaptor.getInChain()});
+    return success();
+  }
+};
+
 struct ConvertAetherToLinalgPass
     : public aether::conversion::impl::ConvertAetherToLinalgBase<ConvertAetherToLinalgPass> {
   void runOnOperation() override {
@@ -1329,15 +1667,24 @@ struct ConvertAetherToLinalgPass
     converter.addConversion([](aether::TensorType t) -> Type {
       return convertAetherTensorType(t);
     });
+    converter.addConversion([](aether::BufferType t) -> Type {
+      return convertAetherBufferType(t);
+    });
+    converter.addConversion([](aether::ChainType t) -> Type {
+      return IntegerType::get(t.getContext(), 1);
+    });
 
     ConversionTarget target(*ctx);
-    target.addLegalDialect<arith::ArithDialect, func::FuncDialect,
-                           linalg::LinalgDialect, math::MathDialect,
+    target.addLegalDialect<arith::ArithDialect, bufferization::BufferizationDialect,
+                           func::FuncDialect, linalg::LinalgDialect,
+                           math::MathDialect, memref::MemRefDialect,
                            scf::SCFDialect, tensor::TensorDialect>();
     target.addIllegalDialect<aether::AetherDialect>();
 
     RewritePatternSet patterns(ctx);
     patterns.add<LowerGraphOp, LowerOutputOp, LowerAssumeOp,
+                 LowerChainCreateOp, LowerBufferSliceStoreOp,
+                 LowerPagedKVWriteOp, LowerPagedAttentionOp,
                  LowerCondOp, LowerWhileOp, LowerYieldOp,
                  LowerBinaryElemOp<aether::AddOp, arith::AddFOp, arith::AddIOp>,
                  LowerBinaryElemOp<aether::SubOp, arith::SubFOp, arith::SubIOp>,

@@ -8,14 +8,14 @@
   [Frozen Frontend Contract]
    model.aetherbc + model.weights_plan.json
         │
-        ▼  aether-opt --aether-to-linalg [--aether-linalg-tile=tile-sizes=16,16,16]
-   model.linalg.mlir    (Embedding / RMSNorm / LayerNorm / Softmax / Tiled Matmul / GroupedMatmul / UE8M0 / scf.if / scf.while)
+        ▼  aether-opt --aether-to-linalg [--aether-linalg-fuse] [--aether-linalg-tile=tile-sizes=16,16,16]
+   model.linalg.mlir    (PagedAttention / Mutable MemRef KV Pool / Fused Elementwise / Tiled Matmul / MoE / UE8M0 / scf.if / scf.while)
         │
-        ▼  mlir-opt-19  (One-Shot Bufferize -> Out-Params -> Loops -> LLVM Dialect -> C ABI Wrappers)
+        ▼  mlir-opt-19  (One-Shot Bufferize -> Out-Params -> [Buffer Deallocation] -> Loops -> LLVM Dialect -> C ABI Wrappers)
    model.llvm.mlir  ──►  mlir-translate-19 --mlir-to-llvmir  ──►  model.ll
         │
         ▼  clang-19 --target=riscv64-unknown-linux-gnu -march=rv64gc|rv64gcv -O3 -nostdlib -fuse-ld=lld-19
-           + runtime/riscv_freestanding_rt.c (Linux ecall + 32MB 64B-aligned arena + fsqrt.s/expf/tanhf + memrefCopy)
+           + runtime/riscv_freestanding_rt.c (Linux ecall + 32MB 64B-aligned Free-List Arena w/ peak telemetry + fsqrt.s/expf/tanhf + memrefCopy)
    model.rv64gc.elf  (qemu-riscv64 真机执行)   /   model.rv64gcv.elf  (RVV 1.0 向量化指令集)
 ```
 

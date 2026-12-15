@@ -44,29 +44,114 @@ void rv_write_exact(int fd, const void *buf, size_t n) {
   }
 }
 
-// --- Static 32 MB Bump Arena Allocator (64-byte aligned for RVV vector loads!) ---
+// --- Static 32 MB Free-List Arena Allocator (64-byte aligned for RVV + live peak telemetry!) ---
 #define AETHER_RV_HEAP_BYTES (32u * 1024u * 1024u)
+#define AETHER_BLK_MAGIC 0xAE74E8015A5A5A5AULL
+
+typedef struct AetherBlkHdr {
+  size_t size;
+  struct AetherBlkHdr *next_free;
+  uint64_t magic;
+  uint64_t _pad[5]; // Exact 64 bytes so payload is always 64-byte aligned
+} AetherBlkHdr;
+
 static uint8_t g_heap[AETHER_RV_HEAP_BYTES] __attribute__((aligned(64)));
 static size_t g_heap_off = 0;
+static AetherBlkHdr *g_free_list = NULL;
+static size_t g_live_bytes = 0;
+static size_t g_peak_bytes = 0;
+static size_t g_total_alloc_bytes = 0;
+static size_t g_alloc_count = 0;
+static size_t g_free_count = 0;
 
 void *malloc(size_t size) {
-  size_t aligned = (size + 63u) & ~(size_t)63u;
-  if (aligned == 0) aligned = 64;
-  if (g_heap_off + aligned > AETHER_RV_HEAP_BYTES) rv_exit(103);
-  void *ptr = &g_heap[g_heap_off];
-  g_heap_off += aligned;
-  return ptr;
+  size_t req = (size + 63u) & ~(size_t)63u;
+  if (req == 0) req = 64;
+
+  // First-fit reuse from free list (enabled when MLIR buffer-deallocation emits free())
+  AetherBlkHdr **pp = &g_free_list;
+  while (*pp != NULL) {
+    AetherBlkHdr *blk = *pp;
+    if (blk->size >= req) {
+      *pp = blk->next_free;
+      blk->next_free = NULL;
+      g_live_bytes += blk->size;
+      if (g_live_bytes > g_peak_bytes) g_peak_bytes = g_live_bytes;
+      g_total_alloc_bytes += blk->size;
+      g_alloc_count += 1;
+      return (void *)(blk + 1);
+    }
+    pp = &blk->next_free;
+  }
+
+  size_t total = sizeof(AetherBlkHdr) + req;
+  if (g_heap_off + total > AETHER_RV_HEAP_BYTES) rv_exit(103);
+  AetherBlkHdr *hdr = (AetherBlkHdr *)&g_heap[g_heap_off];
+  g_heap_off += total;
+  hdr->size = req;
+  hdr->next_free = NULL;
+  hdr->magic = AETHER_BLK_MAGIC;
+  g_live_bytes += req;
+  if (g_live_bytes > g_peak_bytes) g_peak_bytes = g_live_bytes;
+  g_total_alloc_bytes += req;
+  g_alloc_count += 1;
+  return (void *)(hdr + 1);
 }
 
 void *aligned_alloc(size_t alignment, size_t size) {
-  size_t a = alignment < 64 ? 64 : alignment;
-  size_t start = (g_heap_off + (a - 1u)) & ~(a - 1u);
-  if (start + size > AETHER_RV_HEAP_BYTES) rv_exit(103);
-  g_heap_off = start + size;
-  return &g_heap[start];
+  (void)alignment;
+  return malloc(size);
 }
 
-void free(void *ptr) { (void)ptr; }
+void free(void *ptr) {
+  if (ptr == NULL) return;
+  uintptr_t p = (uintptr_t)ptr;
+  uintptr_t base = (uintptr_t)&g_heap[0];
+  if (p < base + sizeof(AetherBlkHdr) || p >= base + AETHER_RV_HEAP_BYTES) return;
+  AetherBlkHdr *hdr = ((AetherBlkHdr *)ptr) - 1;
+  if (hdr->magic != AETHER_BLK_MAGIC) return;
+  if (g_live_bytes >= hdr->size) g_live_bytes -= hdr->size;
+  g_free_count += 1;
+  hdr->next_free = g_free_list;
+  g_free_list = hdr;
+}
+
+static void rv_write_str(int fd, const char *s) {
+  size_t n = 0;
+  while (s[n] != '\0') ++n;
+  if (n > 0) rv_write_exact(fd, s, n);
+}
+
+static void rv_write_u64(int fd, uint64_t v) {
+  char buf[24];
+  int i = 0;
+  if (v == 0) {
+    buf[i++] = '0';
+  } else {
+    char rev[24];
+    int j = 0;
+    while (v > 0) {
+      rev[j++] = (char)('0' + (v % 10u));
+      v /= 10u;
+    }
+    while (j > 0) buf[i++] = rev[--j];
+  }
+  rv_write_exact(fd, buf, (size_t)i);
+}
+
+static void rv_emit_mem_telemetry(void) {
+  rv_write_str(2, "AETHER_RV_MEM peak_bytes=");
+  rv_write_u64(2, (uint64_t)g_peak_bytes);
+  rv_write_str(2, " total_alloc_bytes=");
+  rv_write_u64(2, (uint64_t)g_total_alloc_bytes);
+  rv_write_str(2, " arena_hwm_bytes=");
+  rv_write_u64(2, (uint64_t)g_heap_off);
+  rv_write_str(2, " alloc_count=");
+  rv_write_u64(2, (uint64_t)g_alloc_count);
+  rv_write_str(2, " free_count=");
+  rv_write_u64(2, (uint64_t)g_free_count);
+  rv_write_str(2, "\n");
+}
 
 // --- Freestanding Memory Primitives ---
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -178,5 +263,6 @@ extern int aether_rv_main(void);
 
 void _start(void) {
   int rc = aether_rv_main();
+  rv_emit_mem_telemetry();
   rv_exit(rc);
 }

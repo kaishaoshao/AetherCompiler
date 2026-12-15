@@ -61,6 +61,16 @@
    - 基于 MLIR-19 `mlir::scf::tileUsingSCF` + `TilingInterface`（并在 `aether-opt.cpp` 注册 `linalg::registerTilingInterfaceExternalModels`），将 `linalg.matmul` 与 `linalg.batch_matmul` 自动切分为 `(M_tile, N_tile, K_tile)` 三层 `scf.for` 循环，自动生成边界安全 `affine.min` + `tensor.extract_slice` / `tensor.insert_slice`。
    - 在 `midend-riscv/compile_bc_to_riscv.py` 中通过 `--tile-sizes 16,16,16` 一键开启：既用于 **RISC-V CPU L1 Cache 分块与 RVV 1.0 向量化**，也为未来 **自研 NPU 片上 SRAM 双缓冲 / DMA 调度** 提供标准 Tiling 锚点。
 
+3. **可变 `!aether.buffer`、PagedAttention 连续批降级与原地 KV 池持久化（`AetherToLinalg.cpp`）**：
+   - 将不可变 `!aether.tensor` 映射为 `tensor<...>`，将可变状态 `!aether.buffer` 直接映射为原地可变 `memref<...>`；入口 `!aether.chain` 参数在提升阶段被替换为图内 `aether.chain.create` 并从 `func.func` 签名彻底擦除。
+   - `aether.paged_kv_write` 与 `aether.buffer.slice_store` 直接降级为 `scf.for + memref.store` 原地散射写入（零中间缓冲）；
+   - `aether.paged_attention` 降级为**零 `scores[]` 临时缓冲的两趟数值稳定 Softmax + GQA 嵌套循环**（内层 `d = 0..head_dim` 连续步长 1 访存，LLVM-19 自动向量化为 RVV 1.0 `vfmacc.vf` / `vle32.v` / `vse32.v`），输出经 `bufferization.to_tensor restrict writable` 无缝衔接后续 Linalg 图；
+   - `midend-riscv/compile_bc_to_riscv.py` 与 `run_riscv_qemu.py` 支持 `is_buffer=True` 的 `memref` 双向透传：QEMU 执行结束后将原地修改过的 `k_pool` / `v_pool` 写回宿主机 NumPy 数组，支持真正跨步执行的**混合 Prefill + 投机验证 + Rollback + 并发 Decode**！
+4. **Elementwise 算子融合（`--aether-linalg-fuse`）+ Buffer Deallocation + Free-List Arena 峰值内存监控**：
+   - 新增 `AetherLinalgFuse.cpp`（`--aether-linalg-fuse`）：基于 MLIR-19 `linalg::populateElementwiseOpsFusionPatterns` 的单消费者融合策略，将连续逐元素链（如 `silu -> scale -> mul`）合并为单个融合 Kernel，避免重复计算 `math.exp` 并直接砍掉中间张量分配；
+   - 升级 `riscv_freestanding_rt.c` 为 **64 字节对齐的 First-Fit Free-List Arena 分配器**，配合 MLIR-19 `--buffer-deallocation-pipeline --convert-bufferization-to-memref`（CLI 参数 `--dealloc`）实现真实 `free()` 内存复用，并在退出前通过 `stderr (fd=2)` 输出 `AETHER_RV_MEM peak_bytes=... arena_hwm_bytes=... free_count=...`（零干扰 `stdout` 二进制张量流）。
+
+
 ---
 
 ## 4. `RV64GC` 真机运行 vs `RV64GCV`（RVV 1.0）向量化实测
@@ -69,28 +79,30 @@
 - Ubuntu 22.04 自带的 `qemu-riscv64 6.2.0` 仅含早期 RVV 0.7.1 实验模拟，尚未支持 LLVM-19 发射的正式定稿 **RVV 1.0** 编码（Ubuntu 24.04 的 QEMU 8.2+ 原生支持 `-cpu rv64,v=true,vlen=256`）。
 - 因此 `midend-riscv/compile_bc_to_riscv.py` 同时支持 `--arch rv64gc`（全版本 QEMU 直接执行）与 `--arch rv64gcv --vlen 256`（发射正式 RVV 1.0 向量化机器码并由 `llvm-objdump-19 -d --mattr=+v` 自动验证）。
 
-### 五大负载实测结果（`.venv/bin/python -B midend-riscv/demo_riscv_e2e.py`）
+### 七大负载实测结果（`.venv/bin/python -B midend-riscv/demo_riscv_e2e.py`）
 
-| RISC-V 64-bit 负载（仅消费 `.aetherbc` + `weights_plan.json`） | 静态 ELF 体积 | `qemu-riscv64` 对拍结果 | `RV64GCV` RVV 1.0 向量指令数 |
+| RISC-V 64-bit 负载（仅消费 `.aetherbc` + `weights_plan.json`） | 静态 ELF 体积 | `qemu-riscv64` 对拍与内存实测 | `RV64GCV` RVV 1.0 向量指令数 |
 |---|---:|---|---:|
-| **#1 完整 Mini-Transformer LLM** (`Embedding + RMSNorm + QKV 融合 Attn + SwiGLU + LMHead`) | **13.0 KB** | **`CosSim=1.000000, MaxAbsDiff=1.07e-06, argmax 100% 一致`** (`7.6 ms`) | **254 条** (`vsetvli`, `vfmul.vv`, ...) |
+| **#1 完整 Mini-Transformer LLM** (`Embedding + RMSNorm + QKV 融合 Attn + SwiGLU + LMHead`) | **15.2 KB** | **`CosSim=1.000000, MaxAbsDiff=1.07e-06, argmax 100% 一致`** (`7.1 ms`) | **254 条** (`vsetvli`, `vfmul.vv`, ...) |
 | **#2 `RMSNorm` + 3D `GroupedExpertSwiGLU` MoE**（含空专家 #1 + `#transpose_0_2_1`） | 静态 ELF | **`CosSim=1.000000, MaxAbsDiff=9.54e-07`** | **129 条** |
 | **#3 `RMSNorm` + 量化转置折叠 `UE8M0` Linear**（IEEE-754 单指令解码） | 静态 ELF | **`CosSim=1.000000, MaxAbsDiff=4.58e-05`** | **71 条** |
-| **#4 Linalg-Tiled 2-Layer MLP** (`--aether-linalg-tile=16,16,16` → **6 层 `scf.for`**) | **7.3 KB** | **`CosSim=1.000000, MaxAbsDiff=3.58e-07`（vs 未分块 `0.00e+00`）** | **132 条** |
+| **#4 Linalg-Tiled 2-Layer MLP** (`--aether-linalg-tile=16,16,16` → **6 层 `scf.for`**) | **9.5 KB** | **`CosSim=1.000000, MaxAbsDiff=3.58e-07`（vs 未分块 `0.00e+00`）** | **132 条** |
 | **#5 结构化控制流** (`aether.cond → scf.if` 双分支 + `aether.while → scf.while` 5 轮循环) | 静态 ELF | **Cond `MaxDiff=1.19e-07`；While(5x) `MaxDiff=4.77e-07`** | **4 条** (`cond=2, while=2`) |
+| **#6 连续批 + 投机回滚 `PagedGQAAttention`**（原地可变 `memref` KV 池跨 3 步持久化） | **11.3 KB** | **`CosSim=1.000000, MaxAbsDiff=1.28e-06`**（混合 Prefill+Verify+Rollback+Decode） | **84 条** |
+| **#7 融合 + 分块 + 内存回收对比** (`--fuse --tile-sizes 16,16,16 --dealloc`) | 静态 ELF | **Linalg Kernel `4 → 2`；Peak Live Heap `208.4 → 176.2 KB (-15.4%)`；Arena HWM `-15.4%`（`frees=4`）；`CosSim=1.000000`** | **74 条** |
 
 ---
 
 ## 5. 一键复现命令
 
 ```bash
-# 运行完整 5 负载 RISC-V 64-bit 编译、QEMU 真机对拍与 RVV 1.0 反汇编校验
+# 运行完整 7 负载 RISC-V 64-bit 编译、QEMU 真机对拍、峰值内存对比与 RVV 1.0 反汇编校验
 .venv/bin/python -B midend-riscv/demo_riscv_e2e.py
 
-# 手动启用 Linalg Tiling (16x16x16) 交叉编译任意 `.aetherbc` 到 RVV 1.0
-python3 -B midend-riscv/compile_bc_to_riscv.py --bytecode model.aetherbc --out-dir out_rv --arch rv64gcv --tile-sizes 16,16,16
+# 手动启用 融合 + 16x16x16 分块 + 内存回收 交叉编译任意 `.aetherbc` 到 RVV 1.0
+python3 -B midend-riscv/compile_bc_to_riscv.py --bytecode model.aetherbc --out-dir out_rv --arch rv64gcv --fuse --tile-sizes 16,16,16 --dealloc
 
-# 运行全套中后端门禁（30/30 CTest + Clang-19 ASan/UBSan + 5/5 RISC-V Pytest）
+# 运行全套中后端门禁（31/31 CTest + Clang-19 ASan/UBSan + 7/7 RISC-V Pytest）
 ctest --test-dir build --output-on-failure
 .venv/bin/python -B -m pytest tests/python/test_riscv64_rvv_backend.py -v
 ```
