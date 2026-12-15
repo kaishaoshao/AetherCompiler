@@ -1,0 +1,78 @@
+{
+  "target_id": "datacenter-npu-sram2m-v1",
+  "prefer_static_workspace": true,
+  "compute": {
+    "id": "dc_systolic_cube",
+    "kind": "systolic_cube",
+    "count": 2,
+    "vector_bits": 1024,
+    "mac_m": 32,
+    "mac_n": 32,
+    "mac_k": 32,
+    "supports_async_dma": true,
+    "local_tier": "onchip_sram",
+    "supported_ops": [
+      "linalg.matmul",
+      "linalg.batch_matmul"
+    ]
+  },
+  "engines": [
+    {
+      "id": "dc_systolic_cube",
+      "kind": "systolic_cube",
+      "count": 2,
+      "vector_bits": 1024,
+      "mac_m": 32,
+      "mac_n": 32,
+      "mac_k": 32,
+      "supports_async_dma": true,
+      "local_tier": "onchip_sram",
+      "supported_ops": [
+        "linalg.matmul",
+        "linalg.batch_matmul"
+      ]
+    },
+    {
+      "id": "dc_vpu",
+      "kind": "vector",
+      "count": 4,
+      "vector_bits": 1024,
+      "local_tier": "onchip_sram",
+      "supported_ops": [
+        "linalg.generic",
+        "linalg.fill"
+      ]
+    },
+    {
+      "id": "dc_ctrl",
+      "kind": "scalar",
+      "count": 1,
+      "local_tier": "onchip_sram",
+      "supported_ops": [
+        "*"
+      ]
+    }
+  ],
+  "memory_tiers": [
+    {
+      "name": "onchip_sram",
+      "space_id": 1,
+      "capacity_bytes": 2097152,
+      "alignment_bytes": 128,
+      "read_bandwidth_gbs": 2048.0,
+      "write_bandwidth_gbs": 2048.0,
+      "latency_cycles": 2,
+      "is_scratchpad": true
+    },
+    {
+      "name": "hbm3e_main",
+      "space_id": 0,
+      "capacity_bytes": 0,
+      "alignment_bytes": 128,
+      "read_bandwidth_gbs": 512.0,
+      "write_bandwidth_gbs": 512.0,
+      "latency_cycles": 70,
+      "is_scratchpad": false
+    }
+  ]
+}

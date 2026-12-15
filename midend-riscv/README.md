@@ -43,3 +43,18 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/le
 ```
 
 覆盖 `Qwen3-0.6B`、`Qwen3-0.6B-FP8`、`Qwen2.5-0.5B-Instruct`、`ViT-Tiny-Patch16`、`Whisper-Tiny` 5 大真实权重模型，全系在 `qemu-riscv64` 上达到 `CosSim = 1.000000`、`0` 次模型 `malloc` 与 RVV 1.0 向量化代码生成。详见 [Ch21 教程](../tutorials/ch21-fused-dequant-microkernel-and-dma-staging/README.md)。
+
+
+## Route 3：面向未来自研 NPU 的命令流 Codegen 骨架 + 周期精确仿真器 + Chrome Tracing DSE
+
+在不绑定任何具体未发布芯片 ISA 的前提下，同一份冻结 `.aetherbc` 可直接通过 `--aether-emit-npu-cmdstream` 发射规范化多引擎命令流（`DMA_LOAD_2D` / `GEMM_TILE` / `VPU_OP` / `DMA_STORE_2D` / `SYNC_BARRIER` + Ping-Pong 双槽位事件 DAG），并由 [npu_sim.py](npu_sim.py) 执行周期精确多引擎仿真与 Chrome Tracing / Perfetto（`ui.perfetto.dev`）时间线导出：
+
+```bash
+# 一键运行 4 大模型 x 3 档 NPU 芯片（Edge-128K / Mid-256K / DC-2MB）DSE + Ping-Pong 消融
+.venv/bin/python -B midend-riscv/benchmark_npu_dse.py
+
+# 单模型 CLI 仿真并导出 Chrome Tracing JSON
+.venv/bin/python -B midend-riscv/npu_sim.py model.aetherbc --target-json midend-riscv/targets/custom_npu_256k.json --trace-out trace.json
+```
+
+详见 [第 22 章教程](../tutorials/ch22-npu-cmdstream-and-cycle-accurate-sim/README.md)。

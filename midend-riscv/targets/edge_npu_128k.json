@@ -1,0 +1,78 @@
+{
+  "target_id": "edge-npu-sram128k-v1",
+  "prefer_static_workspace": true,
+  "compute": {
+    "id": "edge_cube",
+    "kind": "systolic_cube",
+    "count": 1,
+    "vector_bits": 256,
+    "mac_m": 16,
+    "mac_n": 16,
+    "mac_k": 16,
+    "supports_async_dma": true,
+    "local_tier": "onchip_sram",
+    "supported_ops": [
+      "linalg.matmul",
+      "linalg.batch_matmul"
+    ]
+  },
+  "engines": [
+    {
+      "id": "edge_cube",
+      "kind": "systolic_cube",
+      "count": 1,
+      "vector_bits": 256,
+      "mac_m": 16,
+      "mac_n": 16,
+      "mac_k": 16,
+      "supports_async_dma": true,
+      "local_tier": "onchip_sram",
+      "supported_ops": [
+        "linalg.matmul",
+        "linalg.batch_matmul"
+      ]
+    },
+    {
+      "id": "edge_vpu",
+      "kind": "vector",
+      "count": 1,
+      "vector_bits": 256,
+      "local_tier": "onchip_sram",
+      "supported_ops": [
+        "linalg.generic",
+        "linalg.fill"
+      ]
+    },
+    {
+      "id": "edge_ctrl",
+      "kind": "scalar",
+      "count": 1,
+      "local_tier": "onchip_sram",
+      "supported_ops": [
+        "*"
+      ]
+    }
+  ],
+  "memory_tiers": [
+    {
+      "name": "onchip_sram",
+      "space_id": 1,
+      "capacity_bytes": 131072,
+      "alignment_bytes": 64,
+      "read_bandwidth_gbs": 256.0,
+      "write_bandwidth_gbs": 256.0,
+      "latency_cycles": 2,
+      "is_scratchpad": true
+    },
+    {
+      "name": "lpddr5_main",
+      "space_id": 0,
+      "capacity_bytes": 0,
+      "alignment_bytes": 64,
+      "read_bandwidth_gbs": 32.0,
+      "write_bandwidth_gbs": 32.0,
+      "latency_cycles": 120,
+      "is_scratchpad": false
+    }
+  ]
+}

@@ -6,6 +6,7 @@ add_mlir_library(AetherToLinalg
   AetherLinalgTile.cpp
   AetherStaticMemoryPlan.cpp
   AetherDMAStaging.cpp
+  AetherEmitNPUCmdStream.cpp
 
   DEPENDS
   AetherConversionPassIncGen
