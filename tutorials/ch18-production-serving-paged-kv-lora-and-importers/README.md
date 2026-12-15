@@ -85,6 +85,22 @@ $$Y = X W_{\text{base}} + \frac{\alpha}{r} \cdot \text{grouped\_matmul}\big(\tex
 
 ---
 
+
+### 3.3 真实 28 层 `PagedQwen3ForCausalLM` 连续批与投机回滚（`run_qwen3_28l_paged_serving.py`）
+
+为了将生产级 Serving 原语完整闭环到真实商业大模型，我们在 `python/aether/models/qwen3/paged_model.py` 中实现了 **`PagedQwen3ForCausalLM`**，并升级 `PagedGQAAttention` 支持：
+1. **Ragged `positions[num_tokens]` NeoX RoPE**：混合连续批次中，Seq 0 的 Decode Token（如 `pos=5`）与 Seq 1 的 Prefill Token（如 `pos=0..4`）打平在同一个 `num_tokens` 维度，必须按 `positions[t]` 独立施加 NeoX 旋转位置编码；
+2. **可选 QK-Norm（一等 `aether.rms_norm`）**：直接对齐 Qwen3 的 `q_norm` / `k_norm`，实现与稠密单请求参考图逐位对齐。
+
+在真实 28 层权重 **`Qwen3-0.6B`** 上执行混合 **Prefill + 投机草稿验证 + 零拷贝 Rollback + 并发 Decode**（`run_qwen3_28l_paged_serving.py`）的实测指标：
+
+| 指标 / 验证项 | 实测结果 |
+| :--- | :--- |
+| 整图编译（28 层，`native_direct=True`） | **958 ops**，56 个 Paged KV Buffer，`.aetherbc = 32.2 KB`，耗时 **~91 ms** |
+| `aether-analyze` 离线评估 | Paged KV Pool = **28.00 MB**，Attn = **0.073 GFLOPs**，L3 `weight_plan = 56` 项 |
+| Prompt A（连续批 + 投机回滚 vs 独立稠密 Golden） | **`CosSim = 1.000000`**，`MaxDiff = 3.05e-05`，生成文本 100% 一致（`' Paris. The capital of Italy'`） |
+| Prompt B（混合批 Prefill + 并发 Decode vs 独立稠密 Golden） | **`CosSim = 1.000000`**，`MaxDiff = 2.96e-05`，生成文本 100% 一致（`' used to optimize code in a'`） |
+
 ## 4. 第三步：工业黑盒导入器扩容（50-Op `torch.export` & 42-Op ONNX）
 
 1. **`torch.export`（40 → 50 ATen 算子）**：
@@ -104,4 +120,7 @@ ctest --test-dir build --output-on-failure
 
 # 2. Paged KV 连续批 + 投机回滚 + Multi-LoRA + 50-Op torch.export + 42-Op ONNX 测试
 .venv/bin/python -B -m pytest tests/python/test_serving_paged_kv_lora_and_importers.py -v
+
+# 3. 真实 28 层 Qwen3-0.6B PagedAttention 连续批 + 投机回滚端到端验证（需本地 Qwen3-0.6B 权重与 torch）
+PYTHONPATH=python:build/bindings python3 -B tutorials/ch18-production-serving-paged-kv-lora-and-importers/run_qwen3_28l_paged_serving.py
 ```

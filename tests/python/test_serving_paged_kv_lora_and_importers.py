@@ -297,3 +297,169 @@ def test_onnx_expanded_rmsnorm_and_quickgelu():
     rms = x_np / np.sqrt(np.mean(x_np**2, axis=-1, keepdims=True) + 1e-6) * w_np
     y_ref = rms * (1.0 / (1.0 + np.exp(-1.702 * rms)))
     assert np.max(np.abs(np.array(y_py.data).reshape(2, 8) - y_ref)) < 1e-5
+
+
+def test_paged_qwen3_2layer_continuous_batch_and_rollback_numpy(tmp_path):
+    """Lightweight CI test (zero PyTorch): 2-layer PagedQwen3ForCausalLM isolated single-request
+    vs mixed Prefill + Continuous-Batch Decode + Speculative Rollback, plus .aetherbc + analyze_aetherbc."""
+    from aether.models.qwen3 import PagedQwen3ForCausalLM, Qwen3Config
+
+    cfg = Qwen3Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=4,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+    )
+    dev = DeviceRef("cpu", 0)
+    num_blocks, block_size = 16, 4
+
+    paged_specs = [
+        TensorType(DType.i64, ["num_tokens"], device=dev),
+        TensorType(DType.i32, ["num_tokens"], device=dev),
+        TensorType(DType.i32, ["num_tokens"], device=dev),
+        TensorType(DType.i32, ["num_seqs", 8], device=dev),
+        TensorType(DType.i32, ["num_seqs"], device=dev),
+        TensorType(DType.i32, ["num_seqs_p1"], device=dev),
+    ]
+    for _ in range(cfg.num_hidden_layers):
+        kv = BufferType(DType.f32, [num_blocks, block_size, cfg.num_key_value_heads, cfg.head_dim], device=dev)
+        paged_specs.extend([kv, kv])
+
+    paged_cm = PagedQwen3ForCausalLM(cfg, dtype=DType.f32, device=dev).compile(
+        *paged_specs, name="paged_qwen3_2l_test"
+    )
+    bc_path = tmp_path / "paged_qwen3_2l.aetherbc"
+    paged_cm.export_aetherbc(bc_path, opt_pipeline=True)
+    rep = analyze_aetherbc(
+        bc_path,
+        sym_bindings={"num_tokens": 6, "num_seqs": 2, "num_seqs_p1": 3, "ctx_len": 16},
+    )
+    assert rep.flops_by_category.get("attention", 0) > 0
+    assert rep.total_state_buffer_bytes == (
+        2 * cfg.num_hidden_layers * num_blocks * block_size * cfg.num_key_value_heads * cfg.head_dim * 4
+    )
+
+    rng = np.random.default_rng(42)
+    weights: dict[str, RefTensor] = {}
+    for wname, wtype in paged_cm.ir.external_weights.items():
+        shape = tuple(int(d.value) for d in wtype.shape)
+        arr = np.ones(shape, dtype=np.float32) if "norm" in wname else (rng.standard_normal(shape) * 0.1).astype(np.float32)
+        weights[wname] = RefTensor(arr.reshape(-1).tolist(), shape)
+
+    paged_interp = AetherInterpreter(paged_cm.ir, weights=weights)
+
+    def _run_isolated_single_request(seq_ids: list[int], extra_steps: int) -> tuple[list[int], np.ndarray]:
+        iso_mgr = PagedKVCacheBlockManager(num_blocks=num_blocks, block_size=block_size)
+        iso_kvs = [
+            RefTensor(
+                [0.0] * (num_blocks * block_size * cfg.num_key_value_heads * cfg.head_dim),
+                (num_blocks, block_size, cfg.num_key_value_heads, cfg.head_dim),
+            )
+            for _ in range(2 * cfg.num_hidden_layers)
+        ]
+
+        def _one(toks: list[int]) -> np.ndarray:
+            m = iso_mgr.build_batch_metadata([(0, len(toks))], max_blocks_per_seq=8)
+            (o,) = paged_interp.execute(
+                RefTensor(toks, (len(toks),)),
+                RefTensor(m["positions"], (len(toks),)),
+                RefTensor(m["slot_mapping"], (len(toks),)),
+                RefTensor([x for row in m["block_tables"] for x in row], (1, 8)),
+                RefTensor(m["context_lens"], (1,)),
+                RefTensor(m["cu_seqlens_q"], (2,)),
+                *iso_kvs,
+            )
+            return np.array(o.data, dtype=np.float32).reshape(len(toks), cfg.vocab_size)
+
+        pf_arr = _one(seq_ids)[-1]
+        out_ids = [int(pf_arr.argmax())]
+        last = pf_arr
+        for _ in range(extra_steps):
+            last = _one([out_ids[-1]])[0]
+            out_ids.append(int(last.argmax()))
+        return out_ids, last
+
+    seq_a = [1, 5, 9, 13, 17]
+    seq_b = [2, 6, 10, 14]
+    gold_a, logits_a_gold = _run_isolated_single_request(seq_a, extra_steps=2)
+    gold_b, logits_b_gold = _run_isolated_single_request(seq_b, extra_steps=1)
+
+    mgr = PagedKVCacheBlockManager(num_blocks=num_blocks, block_size=block_size)
+    paged_kvs = [
+        RefTensor(
+            [0.0] * (num_blocks * block_size * cfg.num_key_value_heads * cfg.head_dim),
+            (num_blocks, block_size, cfg.num_key_value_heads, cfg.head_dim),
+        )
+        for _ in range(2 * cfg.num_hidden_layers)
+    ]
+
+    def _step_paged(token_ids: list[int], batch_spec: list[tuple[int, int]]) -> np.ndarray:
+        meta = mgr.build_batch_metadata(batch_spec, max_blocks_per_seq=8)
+        n = len(token_ids)
+        ns = len(batch_spec)
+        (out,) = paged_interp.execute(
+            RefTensor(token_ids, (n,)),
+            RefTensor(meta["positions"], (n,)),
+            RefTensor(meta["slot_mapping"], (n,)),
+            RefTensor([x for row in meta["block_tables"] for x in row], (ns, 8)),
+            RefTensor(meta["context_lens"], (ns,)),
+            RefTensor(meta["cu_seqlens_q"], (ns + 1,)),
+            *paged_kvs,
+        )
+        return np.array(out.data, dtype=np.float32).reshape(n, cfg.vocab_size)
+
+    # Step 1: Prefill Seq A
+    out1 = _step_paged(seq_a, [(0, len(seq_a))])
+    tok_a0 = int(out1[-1].argmax())
+    assert tok_a0 == gold_a[0]
+
+    # Step 2: Speculative draft 2 tokens for Seq A + Prefill Seq B in ONE mixed batch!
+    out2 = _step_paged([tok_a0, 31] + seq_b, [(0, 2), (1, len(seq_b))])
+    tok_a1 = int(out2[0].argmax())
+    tok_b0 = int(out2[-1].argmax())
+    assert tok_a1 == gold_a[1]
+    assert tok_b0 == gold_b[0]
+
+    # Step 3: Reject Seq A's bogus 2nd draft token (31) -> rollback KV length & free blocks
+    mgr.rollback(seq_id=0, new_context_len=len(seq_a) + 1)
+
+    # Step 4: Parallel decode for both Seq A and Seq B
+    out4 = _step_paged([tok_a1, tok_b0], [(0, 1), (1, 1)])
+    assert int(out4[0].argmax()) == gold_a[2]
+    assert int(out4[1].argmax()) == gold_b[1]
+    assert float(np.max(np.abs(out4[0] - logits_a_gold))) < 1e-5
+    assert float(np.max(np.abs(out4[1] - logits_b_gold))) < 1e-5
+
+
+def test_real_qwen3_28l_paged_continuous_batching_if_downloaded():
+    """Run real 28-layer Qwen3-0.6B mixed Prefill + Continuous-Batch Decode + Speculative Rollback
+    when local weights and torch/safetensors/tokenizers are present."""
+    model_dir = Path("/home/kaikai/learn/models/Qwen3-0.6B")
+    if not model_dir.exists():
+        pytest.skip("Qwen3-0.6B weights not downloaded locally")
+    try:
+        import safetensors  # noqa: F401
+        import tokenizers  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError:
+        pytest.skip("torch/safetensors/tokenizers not installed in this lightweight venv")
+
+    import importlib.util
+
+    demo_path = (
+        Path(__file__).resolve().parents[2]
+        / "tutorials"
+        / "ch18-production-serving-paged-kv-lora-and-importers"
+        / "run_qwen3_28l_paged_serving.py"
+    )
+    spec = importlib.util.spec_from_file_location("run_qwen3_28l_paged_serving", demo_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    mod.run_qwen3_28l_paged_serving(model_dir=str(model_dir))
