@@ -209,6 +209,7 @@ def compile_midend_to_riscv(
     abi.update({k: v for k, v in manifest["dma_staging"].items() if k != "enabled"})
     abi.update(manifest["schedule"])
     abi.update(manifest["ir_stats"])
+    abi.update({k: v for k, v in manifest.get("flash_attention", {}).items() if k != "enabled"})
     abi["target_profile"] = manifest.get("target_profile")
     abi["midend_manifest_path"] = str(Path(midend_manifest_path).resolve())
     abi["mid_mlir_path"] = str(mid_mlir_path)
@@ -347,6 +348,9 @@ def compile_aetherbc_to_riscv(
     opt_level: str = "O3",
     fuse: bool = False,
     fuse_dequant_matmul: bool = False,
+    flash_attention: bool = False,
+    flash_br: int = 32,
+    flash_bc: int = 32,
     schedule_min_peak: bool = False,
     tile_sizes: tuple[int, int, int] | None = None,
     enable_microkernel: bool = False,
@@ -367,6 +371,9 @@ def compile_aetherbc_to_riscv(
         out_dir,
         fuse=fuse,
         fuse_dequant_matmul=fuse_dequant_matmul,
+        flash_attention=flash_attention,
+        flash_br=flash_br,
+        flash_bc=flash_bc,
         schedule_min_peak=schedule_min_peak,
         tile_sizes=tile_sizes,
         enable_microkernel=enable_microkernel,
@@ -411,6 +418,7 @@ def main() -> None:
     parser.add_argument("--target-json", default="")
     parser.add_argument("--static-plan", action="store_true")
     parser.add_argument("--fuse-dequant-matmul", action="store_true")
+    parser.add_argument("--flash-attention", action="store_true")
     parser.add_argument("--microkernel", action="store_true")
     parser.add_argument("--enable-tier-spill", action="store_true")
     parser.add_argument("--sym-upper-bounds", default="")
@@ -437,6 +445,7 @@ def main() -> None:
             opt_level=args.opt_level,
             fuse=args.fuse,
             fuse_dequant_matmul=args.fuse_dequant_matmul,
+            flash_attention=args.flash_attention,
             schedule_min_peak=args.schedule_min_peak,
             tile_sizes=ts,
             enable_microkernel=args.microkernel,

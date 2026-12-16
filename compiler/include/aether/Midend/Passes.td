@@ -11,7 +11,13 @@ def ConvertAetherToLinalg : Pass<"aether-to-linalg", "mlir::ModuleOp"> {
   }];
   let options = [
     Option<"fuseDequantMatmul", "fuse-dequant-matmul", "bool", /*default=*/"false",
-           "Fuse quant.dequantize + matmul into zero-materialization online-dequant GEMM">
+           "Fuse quant.dequantize + matmul into zero-materialization online-dequant GEMM">,
+    Option<"flashAttention", "flash-attention", "bool", /*default=*/"false",
+           "Fuse matmul(Q, K^T) -> [scale] -> [add(mask)] -> softmax -> matmul(P, V) into O(Br*Bc) Online-Softmax Tiled FlashAttention">,
+    Option<"flashBr", "flash-br", "int64_t", /*default=*/"32",
+           "Query block tile size Br for Online-Softmax Tiled FlashAttention">,
+    Option<"flashBc", "flash-bc", "int64_t", /*default=*/"32",
+           "KV block tile size Bc for Online-Softmax Tiled FlashAttention">
   ];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",

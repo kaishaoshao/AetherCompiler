@@ -116,12 +116,19 @@ def compile_aetherbc_to_so(
     *,
     aether_opt: str | None = None,
     opt_level: str = "O2",
+    static_plan: bool = False,
+    flash_attention: bool = False,
+    flash_br: int = 32,
+    flash_bc: int = 32,
 ) -> dict:
     """2-Stage Facade: Stage 1 Midend (Contract #2) -> Stage 2 x86_64 `.so` Backend."""
     manifest = compile_aetherbc_to_midend(
         bytecode_path,
         out_dir,
-        static_plan=False,
+        static_plan=static_plan,
+        flash_attention=flash_attention,
+        flash_br=flash_br,
+        flash_bc=flash_bc,
         aether_opt=aether_opt,
     )
     return compile_midend_to_so(

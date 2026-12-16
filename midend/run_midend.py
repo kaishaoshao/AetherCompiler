@@ -133,6 +133,9 @@ def compile_aetherbc_to_midend(
     *,
     fuse: bool = False,
     fuse_dequant_matmul: bool = False,
+    flash_attention: bool = False,
+    flash_br: int = 32,
+    flash_bc: int = 32,
     schedule_min_peak: bool = False,
     tile_sizes: tuple[int, int, int] | None = None,
     enable_microkernel: bool = False,
@@ -157,7 +160,12 @@ def compile_aetherbc_to_midend(
 
     # Stage M1: Contract #1 (.aetherbc) -> Tensor-level Linalg (+ Fuse, Schedule, Target-Driven Tile)
     linalg_path = out_root / f"{stem}.linalg.mlir"
-    a2l_pass = "--aether-to-linalg=fuse-dequant-matmul=true" if fuse_dequant_matmul else "--aether-to-linalg"
+    a2l_opts = []
+    if fuse_dequant_matmul:
+        a2l_opts.append("fuse-dequant-matmul=true")
+    if flash_attention:
+        a2l_opts.extend(["flash-attention=true", f"flash-br={int(flash_br)}", f"flash-bc={int(flash_bc)}"])
+    a2l_pass = f"--aether-to-linalg={' '.join(a2l_opts)}" if a2l_opts else "--aether-to-linalg"
     stage1_cmd = [aether_opt_bin, str(bc_path), a2l_pass]
     if fuse:
         stage1_cmd.extend(["--aether-linalg-fuse", "--canonicalize", "--cse"])
@@ -273,6 +281,13 @@ def compile_aetherbc_to_midend(
             "tile_sizes": list(tile_sizes) if tile_sizes is not None else None,
             "enable_microkernel": bool(enable_microkernel),
         },
+        "flash_attention": {
+            "enabled": bool(flash_attention),
+            "flash_attention_ops": _extract_i64_attr(linalg_text, "flash_attention_ops", 0),
+            "flash_attention_tile_br": _extract_i64_attr(linalg_text, "flash_attention_tile_br", 0),
+            "flash_attention_tile_bc": _extract_i64_attr(linalg_text, "flash_attention_tile_bc", 0),
+            "flash_attention_saved_score_bytes": _extract_i64_attr(linalg_text, "flash_attention_saved_score_bytes", 0),
+        },
         "ir_stats": {
             "linalg_generic_count": linalg_text.count("linalg.generic"),
             "scf_for_loop_count": linalg_text.count("scf.for"),
@@ -298,6 +313,9 @@ def main() -> None:
     parser.add_argument("--target-json", default="", help="Path to external TargetProfile JSON in targets/")
     parser.add_argument("--fuse", action="store_true")
     parser.add_argument("--fuse-dequant-matmul", action="store_true")
+    parser.add_argument("--flash-attention", action="store_true")
+    parser.add_argument("--flash-br", type=int, default=32)
+    parser.add_argument("--flash-bc", type=int, default=32)
     parser.add_argument("--schedule-min-peak", action="store_true")
     parser.add_argument("--tile-sizes", default="", help="Optional M,N,K override e.g. 16,16,16")
     parser.add_argument("--microkernel", action="store_true")
@@ -315,6 +333,9 @@ def main() -> None:
         args.out_dir,
         fuse=args.fuse,
         fuse_dequant_matmul=args.fuse_dequant_matmul,
+        flash_attention=args.flash_attention,
+        flash_br=args.flash_br,
+        flash_bc=args.flash_bc,
         schedule_min_peak=args.schedule_min_peak,
         tile_sizes=ts,
         enable_microkernel=args.microkernel,

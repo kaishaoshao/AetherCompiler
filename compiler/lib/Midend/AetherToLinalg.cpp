@@ -903,6 +903,362 @@ struct LowerFusedDequantMatmulOp : public OpConversionPattern<aether::MatmulOp> 
   }
 };
 
+
+/// 硬件无关中端通用优化：Online-Softmax Tiled FlashAttention 融合！
+///
+/// 匹配标准 Attention 子图：
+///   scores = aether.matmul(Q, K^T)          // [H?, Sq, D] x [H?, D, Sk] -> [H?, Sq, Sk]
+///   [scaled = aether.scale(scores, factor)] // 可选缩放因子
+///   [masked = aether.add(scaled, mask)]     // 可选加性 Mask（如 Causal Mask）
+///   probs   = aether.softmax(masked, axis=-1)
+///   out     = aether.matmul(probs, V)       // [H?, Sq, Sk] x [H?, Sk, Dv] -> [H?, Sq, Dv]
+///
+/// 彻底消除 O(Sq * Sk) 巨型 Score / Prob 矩阵落盘，仅在片上/栈上常驻
+/// sTile[Br, Bc] + mVec[Br] + lVec[Br]（例如 Br=Bc=32 仅占 4.25 KB！），
+/// 通过 Dao et al. Online-Softmax 数值稳定递推在单次遍历内完成全图 Attention，
+/// 面向未来任意自研 NPU / RISC-V / x86 后端均直接节省 >99% Attention 峰值 SRAM！
+struct FlashAttentionTelemetry {
+  llvm::DenseMap<Operation *, int64_t> opCounts;
+  llvm::DenseMap<Operation *, int64_t> savedScoreBytes;
+};
+
+struct LowerFlashAttentionOp : public OpConversionPattern<aether::MatmulOp> {
+  int64_t br;
+  int64_t bc;
+  FlashAttentionTelemetry *telemetry;
+
+  LowerFlashAttentionOp(TypeConverter &converter, MLIRContext *ctx,
+                        int64_t brTile, int64_t bcTile,
+                        FlashAttentionTelemetry *tel)
+      : OpConversionPattern<aether::MatmulOp>(converter, ctx, /*benefit=*/15),
+        br(std::max<int64_t>(1, brTile)),
+        bc(std::max<int64_t>(1, bcTile)),
+        telemetry(tel) {}
+
+  LogicalResult matchAndRewrite(aether::MatmulOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    // 1. 匹配外层 out = matmul(probs, V) 的左操作数为单消费者 aether.softmax(axis=-1)
+    auto softmaxOp = op.getLhs().getDefiningOp<aether::SoftmaxOp>();
+    if (!softmaxOp || !softmaxOp->hasOneUse())
+      return failure();
+
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    auto vTy = cast<RankedTensorType>(adaptor.getRhs().getType());
+    int64_t rank = outTy.getRank();
+    if ((rank != 2 && rank != 3) || !outTy.getElementType().isF32() || !vTy.getElementType().isF32())
+      return failure();
+
+    int64_t smAxis = softmaxOp.getAxis();
+    if (smAxis < 0) smAxis += rank;
+    if (smAxis != rank - 1)
+      return failure();
+
+    // 2. 向回追踪可选的 aether.add(mask) 与 aether.scale(factor) -> 内层 qk = aether.matmul(Q, Kt)
+    Value cur = softmaxOp.getInput();
+    Value origMask;
+    float scaleFactor = 1.0f;
+
+    // 支持 add(scale(qk), mask) 或 scale(add(qk, mask)) 或仅 scale / 仅 add / 无修饰
+    for (int step = 0; step < 2; ++step) {
+      if (auto scOp = cur.getDefiningOp<aether::ScaleOp>()) {
+        if (!scOp->hasOneUse())
+          return failure();
+        scaleFactor *= static_cast<float>(scOp.getFactor().convertToDouble());
+        cur = scOp.getInput();
+      } else if (auto addOp = cur.getDefiningOp<aether::AddOp>()) {
+        if (!addOp->hasOneUse() || origMask)
+          return failure();
+        // 判断哪一侧来自 matmul/scale 链
+        auto isQKBranch = [](Value v) -> bool {
+          if (v.getDefiningOp<aether::MatmulOp>()) return true;
+          if (auto s = v.getDefiningOp<aether::ScaleOp>())
+            return s.getInput().getDefiningOp<aether::MatmulOp>() != nullptr;
+          return false;
+        };
+        if (isQKBranch(addOp.getLhs())) {
+          origMask = addOp.getRhs();
+          cur = addOp.getLhs();
+        } else if (isQKBranch(addOp.getRhs())) {
+          origMask = addOp.getLhs();
+          cur = addOp.getRhs();
+        } else {
+          return failure();
+        }
+      }
+    }
+
+    auto qkOp = cur.getDefiningOp<aether::MatmulOp>();
+    if (!qkOp || !qkOp->hasOneUse())
+      return failure();
+
+    Value qVal = rewriter.getRemappedValue(qkOp.getLhs());
+    Value ktVal = rewriter.getRemappedValue(qkOp.getRhs());
+    Value vVal = adaptor.getRhs();
+    if (!qVal || !ktVal)
+      return failure();
+
+    auto qTy = dyn_cast<RankedTensorType>(qVal.getType());
+    auto ktTy = dyn_cast<RankedTensorType>(ktVal.getType());
+    if (!qTy || !ktTy || qTy.getRank() != rank || ktTy.getRank() != rank ||
+        !qTy.getElementType().isF32() || !ktTy.getElementType().isF32())
+      return failure();
+
+    Value maskVal;
+    RankedTensorType maskTy;
+    if (origMask) {
+      if (auto bcMask = origMask.getDefiningOp<aether::BroadcastToOp>()) {
+        if (bcMask->hasOneUse())
+          origMask = bcMask.getInput();
+      }
+      maskVal = rewriter.getRemappedValue(origMask);
+      if (!maskVal)
+        return failure();
+      maskTy = dyn_cast<RankedTensorType>(maskVal.getType());
+      if (!maskTy || !maskTy.getElementType().isF32() ||
+          (maskTy.getRank() != 2 && maskTy.getRank() != rank))
+        return failure();
+    }
+
+    Location loc = op.getLoc();
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value cBr = rewriter.create<arith::ConstantIndexOp>(loc, br);
+    Value cBc = rewriter.create<arith::ConstantIndexOp>(loc, bc);
+
+    auto getDimVal = [&](Value t, RankedTensorType ty, int64_t axis) -> Value {
+      if (ty.isDynamicDim(axis))
+        return rewriter.create<tensor::DimOp>(loc, t, axis);
+      return rewriter.create<arith::ConstantIndexOp>(loc, ty.getDimSize(axis));
+    };
+
+    const bool hasHead = (rank == 3);
+    Value hDim = hasHead ? getDimVal(qVal, qTy, 0) : Value();
+    Value sqDim = getDimVal(qVal, qTy, hasHead ? 1 : 0);
+    Value dDim = getDimVal(qVal, qTy, hasHead ? 2 : 1);
+    Value skDim = getDimVal(ktVal, ktTy, hasHead ? 2 : 1);
+    Value dvDim = getDimVal(vVal, vTy, hasHead ? 2 : 1);
+
+    // 仅分配最终输出张量 outBuf([H?, Sq, Dv])，绝不分配 [H?, Sq, Sk]！
+    auto outMemTy = MemRefType::get(outTy.getShape(), rewriter.getF32Type());
+    SmallVector<Value> dynDims;
+    if (hasHead && outTy.isDynamicDim(0)) dynDims.push_back(hDim);
+    if (outTy.isDynamicDim(hasHead ? 1 : 0)) dynDims.push_back(sqDim);
+    if (outTy.isDynamicDim(hasHead ? 2 : 1)) dynDims.push_back(dvDim);
+    Value outBuf = rewriter.create<memref::AllocOp>(loc, outMemTy, dynDims);
+
+    // 片上/栈上微型瓦片缓冲：sTile[Br, Bc] + mVec[Br] + lVec[Br] (Br=Bc=32 时仅 4.25 KB!)
+    Value sTile = rewriter.create<memref::AllocaOp>(loc, MemRefType::get({br, bc}, rewriter.getF32Type()));
+    Value mVec = rewriter.create<memref::AllocaOp>(loc, MemRefType::get({br}, rewriter.getF32Type()));
+    Value lVec = rewriter.create<memref::AllocaOp>(loc, MemRefType::get({br}, rewriter.getF32Type()));
+
+    Value zeroF = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0f));
+    Value negInfF = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(-1.0e30f));
+    Value scaleC = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(scaleFactor));
+
+    auto emitHeadBody = [&](Value hIdx) {
+      auto qBlkLoop = rewriter.create<scf::ForOp>(loc, c0, sqDim, cBr);
+      OpBuilder::InsertionGuard gQ(rewriter);
+      rewriter.setInsertionPointToStart(qBlkLoop.getBody());
+      Value q0 = qBlkLoop.getInductionVar();
+      Value qEnd = rewriter.create<arith::MinSIOp>(
+          loc, rewriter.create<arith::AddIOp>(loc, q0, cBr), sqDim);
+      Value brLen = rewriter.create<arith::SubIOp>(loc, qEnd, q0);
+
+      // 初始化当前 Query 块的状态：mVec = -inf, lVec = 0, outBuf[q0..qEnd, :] = 0
+      {
+        auto initI = rewriter.create<scf::ForOp>(loc, c0, brLen, c1);
+        OpBuilder::InsertionGuard gInit(rewriter);
+        rewriter.setInsertionPointToStart(initI.getBody());
+        Value i = initI.getInductionVar();
+        rewriter.create<memref::StoreOp>(loc, negInfF, mVec, ValueRange{i});
+        rewriter.create<memref::StoreOp>(loc, zeroF, lVec, ValueRange{i});
+        Value qRow = rewriter.create<arith::AddIOp>(loc, q0, i);
+        auto initD = rewriter.create<scf::ForOp>(loc, c0, dvDim, c1);
+        rewriter.setInsertionPointToStart(initD.getBody());
+        Value d = initD.getInductionVar();
+        SmallVector<Value> oIdx = hasHead ? SmallVector<Value>{hIdx, qRow, d} : SmallVector<Value>{qRow, d};
+        rewriter.create<memref::StoreOp>(loc, zeroF, outBuf, oIdx);
+      }
+
+      // 遍历 KV 块 k0 = 0 .. Sk step Bc（片上仅驻留 Br x Bc 瓦片！）
+      {
+        auto kBlkLoop = rewriter.create<scf::ForOp>(loc, c0, skDim, cBc);
+        OpBuilder::InsertionGuard gK(rewriter);
+        rewriter.setInsertionPointToStart(kBlkLoop.getBody());
+        Value k0 = kBlkLoop.getInductionVar();
+        Value kEnd = rewriter.create<arith::MinSIOp>(
+            loc, rewriter.create<arith::AddIOp>(loc, k0, cBc), skDim);
+        Value bcLen = rewriter.create<arith::SubIOp>(loc, kEnd, k0);
+
+        // Phase 1: 计算瓦片得分 sTile[i, j] = scale * sum_d Q[q0+i, d] * Kt[d, k0+j] + mask
+        {
+          auto iLoop = rewriter.create<scf::ForOp>(loc, c0, brLen, c1);
+          OpBuilder::InsertionGuard gS(rewriter);
+          rewriter.setInsertionPointToStart(iLoop.getBody());
+          Value i = iLoop.getInductionVar();
+          Value qRow = rewriter.create<arith::AddIOp>(loc, q0, i);
+
+          auto jLoop = rewriter.create<scf::ForOp>(loc, c0, bcLen, c1);
+          rewriter.setInsertionPointToStart(jLoop.getBody());
+          Value j = jLoop.getInductionVar();
+          Value kCol = rewriter.create<arith::AddIOp>(loc, k0, j);
+
+          auto dLoop = rewriter.create<scf::ForOp>(loc, c0, dDim, c1, ValueRange{zeroF});
+          {
+            OpBuilder::InsertionGuard gD(rewriter);
+            rewriter.setInsertionPointToStart(dLoop.getBody());
+            Value d = dLoop.getInductionVar();
+            Value acc = dLoop.getRegionIterArg(0);
+            SmallVector<Value> qIdx = hasHead ? SmallVector<Value>{hIdx, qRow, d} : SmallVector<Value>{qRow, d};
+            SmallVector<Value> ktIdx = hasHead ? SmallVector<Value>{hIdx, d, kCol} : SmallVector<Value>{d, kCol};
+            Value qv = rewriter.create<tensor::ExtractOp>(loc, qVal, qIdx);
+            Value kv = rewriter.create<tensor::ExtractOp>(loc, ktVal, ktIdx);
+            Value nextAcc = rewriter.create<arith::AddFOp>(loc, acc, rewriter.create<arith::MulFOp>(loc, qv, kv));
+            rewriter.create<scf::YieldOp>(loc, nextAcc);
+          }
+          Value sc = rewriter.create<arith::MulFOp>(loc, dLoop.getResult(0), scaleC);
+          if (maskVal) {
+            SmallVector<Value> mIdx;
+            if (maskTy.getRank() == 3) {
+              Value mh = (maskTy.getDimSize(0) == 1) ? c0 : hIdx;
+              mIdx = {mh, qRow, kCol};
+            } else {
+              mIdx = {qRow, kCol};
+            }
+            Value mv = rewriter.create<tensor::ExtractOp>(loc, maskVal, mIdx);
+            sc = rewriter.create<arith::AddFOp>(loc, sc, mv);
+          }
+          rewriter.create<memref::StoreOp>(loc, sc, sTile, ValueRange{i, j});
+        }
+
+        // Phase 2: Online-Softmax 递推更新 + 瓦片 P·V 累加（d 维步长 1 连续向量化）
+        {
+          auto iLoop = rewriter.create<scf::ForOp>(loc, c0, brLen, c1);
+          OpBuilder::InsertionGuard gU(rewriter);
+          rewriter.setInsertionPointToStart(iLoop.getBody());
+          Value i = iLoop.getInductionVar();
+          Value qRow = rewriter.create<arith::AddIOp>(loc, q0, i);
+
+          // 2a. 求当前块行最大值 rowMax
+          auto maxLoop = rewriter.create<scf::ForOp>(loc, c0, bcLen, c1, ValueRange{negInfF});
+          {
+            OpBuilder::InsertionGuard gM(rewriter);
+            rewriter.setInsertionPointToStart(maxLoop.getBody());
+            Value j = maxLoop.getInductionVar();
+            Value curMax = maxLoop.getRegionIterArg(0);
+            Value sv = rewriter.create<memref::LoadOp>(loc, sTile, ValueRange{i, j});
+            Value nxt = rewriter.create<arith::MaximumFOp>(loc, curMax, sv);
+            rewriter.create<scf::YieldOp>(loc, nxt);
+          }
+          Value mPrev = rewriter.create<memref::LoadOp>(loc, mVec, ValueRange{i});
+          Value mNew = rewriter.create<arith::MaximumFOp>(loc, mPrev, maxLoop.getResult(0));
+          Value alpha = rewriter.create<math::ExpOp>(loc, rewriter.create<arith::SubFOp>(loc, mPrev, mNew));
+
+          // 2b. 计算 p_ij = exp(s_ij - mNew) 并累加 pSum
+          auto expLoop = rewriter.create<scf::ForOp>(loc, c0, bcLen, c1, ValueRange{zeroF});
+          {
+            OpBuilder::InsertionGuard gE(rewriter);
+            rewriter.setInsertionPointToStart(expLoop.getBody());
+            Value j = expLoop.getInductionVar();
+            Value curSum = expLoop.getRegionIterArg(0);
+            Value sv = rewriter.create<memref::LoadOp>(loc, sTile, ValueRange{i, j});
+            Value pv = rewriter.create<math::ExpOp>(loc, rewriter.create<arith::SubFOp>(loc, sv, mNew));
+            rewriter.create<memref::StoreOp>(loc, pv, sTile, ValueRange{i, j});
+            Value nextSum = rewriter.create<arith::AddFOp>(loc, curSum, pv);
+            rewriter.create<scf::YieldOp>(loc, ValueRange{nextSum});
+          }
+          Value pSum = expLoop.getResult(0);
+
+          // 2c. 缩放历史输出累加器 outBuf[qRow, d] *= alpha
+          {
+            auto rsLoop = rewriter.create<scf::ForOp>(loc, c0, dvDim, c1);
+            OpBuilder::InsertionGuard gRs(rewriter);
+            rewriter.setInsertionPointToStart(rsLoop.getBody());
+            Value d = rsLoop.getInductionVar();
+            SmallVector<Value> oIdx = hasHead ? SmallVector<Value>{hIdx, qRow, d} : SmallVector<Value>{qRow, d};
+            Value oldO = rewriter.create<memref::LoadOp>(loc, outBuf, oIdx);
+            rewriter.create<memref::StoreOp>(loc, rewriter.create<arith::MulFOp>(loc, oldO, alpha), outBuf, oIdx);
+          }
+
+          // 2d. 累加当前块 P·V（外层 j、内层 d 步长 1 广播 FMA，利于 RVV/AVX2 向量化）
+          {
+            auto pvJ = rewriter.create<scf::ForOp>(loc, c0, bcLen, c1);
+            OpBuilder::InsertionGuard gPv(rewriter);
+            rewriter.setInsertionPointToStart(pvJ.getBody());
+            Value j = pvJ.getInductionVar();
+            Value kRow = rewriter.create<arith::AddIOp>(loc, k0, j);
+            Value pv = rewriter.create<memref::LoadOp>(loc, sTile, ValueRange{i, j});
+
+            auto pvD = rewriter.create<scf::ForOp>(loc, c0, dvDim, c1);
+            rewriter.setInsertionPointToStart(pvD.getBody());
+            Value d = pvD.getInductionVar();
+            SmallVector<Value> vIdx = hasHead ? SmallVector<Value>{hIdx, kRow, d} : SmallVector<Value>{kRow, d};
+            SmallVector<Value> oIdx = hasHead ? SmallVector<Value>{hIdx, qRow, d} : SmallVector<Value>{qRow, d};
+            Value vv = rewriter.create<tensor::ExtractOp>(loc, vVal, vIdx);
+            Value oldO = rewriter.create<memref::LoadOp>(loc, outBuf, oIdx);
+            Value newO = rewriter.create<arith::AddFOp>(loc, oldO, rewriter.create<arith::MulFOp>(loc, pv, vv));
+            rewriter.create<memref::StoreOp>(loc, newO, outBuf, oIdx);
+          }
+
+          // 2e. 更新 running lVec 和 mVec
+          Value lPrev = rewriter.create<memref::LoadOp>(loc, lVec, ValueRange{i});
+          Value lNew = rewriter.create<arith::AddFOp>(
+              loc, rewriter.create<arith::MulFOp>(loc, lPrev, alpha), pSum);
+          rewriter.create<memref::StoreOp>(loc, lNew, lVec, ValueRange{i});
+          rewriter.create<memref::StoreOp>(loc, mNew, mVec, ValueRange{i});
+        }
+      }
+
+      // Phase 3: 最终归一化 outBuf[q0+i, d] /= lVec[i]
+      {
+        auto normI = rewriter.create<scf::ForOp>(loc, c0, brLen, c1);
+        OpBuilder::InsertionGuard gN(rewriter);
+        rewriter.setInsertionPointToStart(normI.getBody());
+        Value i = normI.getInductionVar();
+        Value qRow = rewriter.create<arith::AddIOp>(loc, q0, i);
+        Value invL = rewriter.create<arith::DivFOp>(
+            loc, rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(1.0f)),
+            rewriter.create<memref::LoadOp>(loc, lVec, ValueRange{i}));
+        auto normD = rewriter.create<scf::ForOp>(loc, c0, dvDim, c1);
+        rewriter.setInsertionPointToStart(normD.getBody());
+        Value d = normD.getInductionVar();
+        SmallVector<Value> oIdx = hasHead ? SmallVector<Value>{hIdx, qRow, d} : SmallVector<Value>{qRow, d};
+        Value ov = rewriter.create<memref::LoadOp>(loc, outBuf, oIdx);
+        rewriter.create<memref::StoreOp>(loc, rewriter.create<arith::MulFOp>(loc, ov, invL), outBuf, oIdx);
+      }
+    };
+
+    if (hasHead) {
+      auto hLoop = rewriter.create<scf::ForOp>(loc, c0, hDim, c1);
+      OpBuilder::InsertionGuard gH(rewriter);
+      rewriter.setInsertionPointToStart(hLoop.getBody());
+      emitHeadBody(hLoop.getInductionVar());
+    } else {
+      emitHeadBody(Value());
+    }
+
+    if (telemetry) {
+      Operation *parentFunc = op->getParentOfType<func::FuncOp>();
+      if (!parentFunc) parentFunc = op->getParentOfType<aether::GraphOp>();
+      if (parentFunc) {
+        telemetry->opCounts[parentFunc] += 1;
+        int64_t hStatic = hasHead ? (qTy.isDynamicDim(0) ? 1 : qTy.getDimSize(0)) : 1;
+        int64_t sqStatic = qTy.isDynamicDim(hasHead ? 1 : 0) ? 0 : qTy.getDimSize(hasHead ? 1 : 0);
+        int64_t skStatic = ktTy.isDynamicDim(hasHead ? 2 : 1) ? 0 : ktTy.getDimSize(hasHead ? 2 : 1);
+        if (sqStatic > 0 && skStatic > 0) {
+          // Naive Attention 至少物化 scores + probs 两张 [H, Sq, Sk] FP32 缓冲（8B/elem）
+          telemetry->savedScoreBytes[parentFunc] += hStatic * sqStatic * skStatic * 8;
+        }
+      }
+    }
+
+    Value outTensor = rewriter.create<bufferization::ToTensorOp>(
+        loc, outBuf, rewriter.getUnitAttr(), rewriter.getUnitAttr());
+    rewriter.replaceOp(op, outTensor);
+    return success();
+  }
+};
+
 struct LowerMatmulOp : public OpConversionPattern<aether::MatmulOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -2158,19 +2514,25 @@ struct ConvertAetherToLinalgPass
     if (fuseDequantMatmul)
       patterns.add<LowerFusedDequantMatmulOp>(converter, ctx);
 
+    FlashAttentionTelemetry flashTel;
+    if (flashAttention)
+      patterns.add<LowerFlashAttentionOp>(converter, ctx, flashBr, flashBc, &flashTel);
+
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
       signalPassFailure();
       return;
     }
 
-    // 清理融合后变为 dead 的独立反量化 linalg.generic / tensor.empty（零中间 FP32 权重物化！）
-    if (fuseDequantMatmul) {
+    // 清理融合后变为 dead 的独立反量化 / Naive Attention Score 链（零中间巨型缓冲物化！）
+    if (fuseDequantMatmul || flashAttention) {
       bool changed = true;
       while (changed) {
         changed = false;
         SmallVector<Operation *> deadOps;
         getOperation().walk([&](Operation *op) {
-          if (op->use_empty() && isa<linalg::GenericOp, linalg::FillOp, tensor::EmptyOp>(op))
+          if (op->use_empty() &&
+              isa<linalg::GenericOp, linalg::FillOp, linalg::MatmulOp, linalg::BatchMatmulOp,
+                  tensor::EmptyOp>(op))
             deadOps.push_back(op);
         });
         for (Operation *d : deadOps) {
@@ -2178,6 +2540,25 @@ struct ConvertAetherToLinalgPass
           changed = true;
         }
       }
+    }
+
+    if (flashAttention) {
+      Builder b(ctx);
+      getOperation().walk([&](func::FuncOp fn) {
+        int64_t cnt = flashTel.opCounts.lookup(fn.getOperation());
+        int64_t saved = flashTel.savedScoreBytes.lookup(fn.getOperation());
+        // LowerGraphOp 替换原 aether.graph 为 func.func；若按原 GraphOp 统计则回退聚合模块总和
+        if (cnt == 0 && !flashTel.opCounts.empty()) {
+          for (auto &kv : flashTel.opCounts) cnt += kv.second;
+          for (auto &kv : flashTel.savedScoreBytes) saved += kv.second;
+        }
+        if (cnt > 0) {
+          fn->setAttr("aether.flash_attention_ops", b.getI64IntegerAttr(cnt));
+          fn->setAttr("aether.flash_attention_tile_br", b.getI64IntegerAttr(flashBr));
+          fn->setAttr("aether.flash_attention_tile_bc", b.getI64IntegerAttr(flashBc));
+          fn->setAttr("aether.flash_attention_saved_score_bytes", b.getI64IntegerAttr(saved));
+        }
+      });
     }
   }
 };

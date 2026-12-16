@@ -6,6 +6,11 @@ add_test(
   COMMAND $<TARGET_FILE:aether-contract-test>
 )
 
+add_test(
+  NAME aether_c_runtime_api
+  COMMAND $<TARGET_FILE:aether-runtime-test> $<TARGET_FILE:aether_mock_kernel>
+)
+
 find_program(FILECHECK_BIN NAMES FileCheck-19 FileCheck HINTS "/usr/lib/llvm-19/bin")
 find_program(MLIR_OPT_BIN NAMES mlir-opt-19 mlir-opt HINTS "/usr/lib/llvm-19/bin")
 if(FILECHECK_BIN)
@@ -128,6 +133,11 @@ if(FILECHECK_BIN)
       )
     endif()
   endif()
+
+  add_test(
+    NAME mlir_conv_aether_flash_attention_tiled
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_flash_attention_tiled.mlir --aether-to-linalg='flash-attention=true flash-br=32 flash-bc=32' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_flash_attention_tiled.mlir"
+  )
 
   add_test(
     NAME mlir_conv_aether_to_linalg_full_llm

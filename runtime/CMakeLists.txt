@@ -1,0 +1,30 @@
+# ==============================================================================
+# AetherCompiler Commercial C Runtime Library (`libaether_rt.a`) + `aether-run`
+# Zero Python / Zero MLIR / Zero 3rd-party runtime dependencies!
+# ==============================================================================
+add_library(aether_rt STATIC
+  src/aether_runtime.c
+)
+target_include_directories(aether_rt PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_options(aether_rt PRIVATE -Wall -Wextra -std=c99)
+target_link_libraries(aether_rt PUBLIC ${CMAKE_DL_LIBS})
+
+add_executable(aether-run
+  tools/aether_run.c
+)
+target_compile_options(aether-run PRIVATE -Wall -Wextra -std=c99)
+target_link_libraries(aether-run PRIVATE aether_rt)
+
+# Pure-C unit test (x86_cpu dlopen + static workspace + ABI validation)
+add_library(aether_mock_kernel SHARED
+  tests/mock_kernel.c
+)
+target_compile_options(aether_mock_kernel PRIVATE -Wall -Wextra -std=c99 -fno-sanitize=all)
+
+add_executable(aether-runtime-test
+  tests/test_aether_runtime_c.c
+)
+target_compile_options(aether-runtime-test PRIVATE -Wall -Wextra -std=c99)
+target_link_libraries(aether-runtime-test PRIVATE aether_rt m)

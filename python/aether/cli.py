@@ -14,6 +14,7 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+import sys
 import time
 
 from aether.cache import CompileCache
@@ -317,9 +318,131 @@ def compile_model_to_bundle(
     return manifest
 
 
+
+SUPPORTED_BACKENDS = ("none", "x86_cpu", "riscv_gc", "riscv_gcv", "npu_sim")
+
+
+def compile_bytecode_to_package(
+    bytecode_path: str | Path,
+    out_dir: str | Path,
+    *,
+    backend: str = "x86_cpu",
+    target_profile: str | None = None,
+    target_json: str | Path | None = None,
+    fuse: bool = True,
+    fuse_dequant_matmul: bool = False,
+    flash_attention: bool = False,
+    flash_br: int = 32,
+    flash_bc: int = 32,
+    schedule_min_peak: bool = True,
+    static_plan: bool = True,
+    dma_staging: bool = False,
+    outline_ukernel: bool = False,
+    vlen_bits: int = 256,
+    opt_level: str = "O3",
+    num_cores: int = 1,
+) -> dict:
+    """Unified Midend + Pluggable Backend Driver -> `aether_package.json` (`aether.package.v1`)."""
+    if backend not in ("x86_cpu", "riscv_gc", "riscv_gcv", "npu_sim"):
+        raise ValueError(f"Unsupported backend '{backend}'")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    from midend.run_midend import compile_aetherbc_to_midend
+
+    bc_path = Path(bytecode_path).resolve()
+    out_root = Path(out_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    mid_dir = out_root / "midend"
+    be_dir = out_root / "backend"
+    manifest = compile_aetherbc_to_midend(
+        bc_path,
+        mid_dir,
+        fuse=fuse,
+        fuse_dequant_matmul=fuse_dequant_matmul,
+        flash_attention=flash_attention,
+        flash_br=flash_br,
+        flash_bc=flash_bc,
+        schedule_min_peak=schedule_min_peak,
+        target_profile=target_profile,
+        target_json=target_json,
+        static_plan=static_plan,
+        dma_staging=dma_staging or (backend == "npu_sim"),
+        dma_materialize_copies=False,
+    )
+    mid_manifest_path = Path(manifest["midend_manifest_path"])
+
+    target_id = target_profile or (Path(target_json).stem if target_json else backend)
+    pkg: dict = {
+        "package_version": "aether.package.v1",
+        "backend": backend,
+        "target_id": target_id,
+        "bytecode_source": str(bc_path),
+        "midend_manifest_path": str(mid_manifest_path.relative_to(out_root)),
+        "flash_attention": manifest.get("flash_attention", {}),
+        "memory_plan": manifest.get("memory_plan", {}),
+    }
+
+    if backend == "x86_cpu":
+        from backends.x86_cpu.compile_x86 import compile_midend_to_so
+
+        abi = compile_midend_to_so(mid_manifest_path, be_dir, opt_level=opt_level)
+        pkg["artifact_path"] = str(Path(abi["shared_library"]).relative_to(out_root))
+        pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
+    elif backend in ("riscv_gc", "riscv_gcv"):
+        from backends.riscv.compile_riscv import compile_midend_to_riscv
+
+        rv_arch = "rv64gcv" if backend == "riscv_gcv" else "rv64gc"
+        abi = compile_midend_to_riscv(
+            mid_manifest_path,
+            be_dir,
+            arch=rv_arch,
+            vlen_bits=vlen_bits,
+            opt_level=opt_level,
+            outline_ukernel=outline_ukernel,
+        )
+        pkg["artifact_path"] = str(Path(abi["elf_path"]).relative_to(out_root))
+        pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
+        pkg["outlined_ukernel_calls"] = abi.get("outlined_ukernel_calls", 0)
+        pkg["outlined_fp8_ukernel_calls"] = abi.get("outlined_fp8_ukernel_calls", 0)
+        pkg["rvv_vector_insn_count"] = abi.get("rvv_vector_insn_count", 0)
+    else:
+        from backends.npu_sim.npu_sim import compile_midend_to_npu_cmdstream, simulate_npu_cmdstream
+
+        cs = compile_midend_to_npu_cmdstream(
+            mid_manifest_path,
+            be_dir,
+            target_profile=target_profile,
+            target_json=target_json,
+            enable_pingpong=True,
+            num_cores=num_cores,
+        )
+        sim = simulate_npu_cmdstream(cs)
+        pkg["artifact_path"] = str(Path(cs["cmdstream_path"]).relative_to(out_root))
+        pkg["runtime_abi_path"] = str(mid_manifest_path.relative_to(out_root))
+        pkg["npu_sim_summary"] = {
+            "total_cycles": sim["total_cycles"],
+            "latency_ms": sim["latency_ms"],
+            "cube_util_pct": sim["cube_util_pct"],
+            "dma_util_pct": sim["dma_util_pct"],
+        }
+
+    pkg_path = out_root / "aether_package.json"
+    pkg_path.write_text(json.dumps(pkg, indent=2), encoding="utf-8")
+    pkg["package_path"] = str(pkg_path)
+    return pkg
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AetherCompiler Frontend CLI -> native C++ MLIR-19 .aetherbc")
-    parser.add_argument("--model", required=True, choices=list(SUPPORTED_MODELS))
+    parser = argparse.ArgumentParser(
+        description="AetherCompiler Unified Commercial CLI: Frontend (.aetherbc) -> Midend (Contract #2) -> Pluggable Backends (aether_package.json)"
+    )
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--model", choices=list(SUPPORTED_MODELS), help="Frontend model family to compile")
+    src.add_argument("--bytecode", default=None, help="Existing frozen Contract #1 `.aetherbc` to compile directly to a backend package")
     parser.add_argument(
         "--model-dir",
         default=None,
@@ -364,7 +487,52 @@ def main() -> None:
         default="v0",
         help="Target NPU spec preset for --analyze (default: v0)",
     )
+    # Unified Midend + Backend Packaging flags (`aether_package.json` for `libaether_rt.a`)
+    parser.add_argument(
+        "--backend",
+        choices=list(SUPPORTED_BACKENDS),
+        default="none",
+        help="Target backend to compile into a deployable `aether_package.json` (default: none = frontend .aetherbc only)",
+    )
+    parser.add_argument("--target-profile", default=None, help="Midend TargetProfile preset name")
+    parser.add_argument("--target-json", default=None, help="External TargetProfile JSON path (e.g. targets/custom_npu_256k.json)")
+    parser.add_argument("--flash-attention", action="store_true", help="Enable Midend Online-Softmax Tiled FlashAttention fusion")
+    parser.add_argument("--flash-br", type=int, default=32, help="FlashAttention query tile size Br (default: 32)")
+    parser.add_argument("--flash-bc", type=int, default=32, help="FlashAttention KV tile size Bc (default: 32)")
+    parser.add_argument("--static-plan", action="store_true", help="Enable Midend zero-malloc static workspace planning")
+    parser.add_argument("--fuse", action="store_true", help="Enable Midend Linalg elementwise producer-consumer fusion")
+    parser.add_argument("--fuse-dequant-matmul", action="store_true", help="Enable zero-materialization FP8/INT8 dequant-matmul fusion")
+    parser.add_argument("--schedule-min-peak", action="store_true", help="Enable Sethi-Ullman minimum-peak DAG scheduling")
+    parser.add_argument("--dma-staging", action="store_true", help="Enable Midend DMA staging & Ping-Pong analysis")
+    parser.add_argument("--outline-ukernel", action="store_true", help="Outline FP32 & FP8 GEMMs to handwritten RVV 1.0 UKernel (RISC-V backend)")
+    parser.add_argument("--vlen", type=int, default=256, help="RVV 1.0 VLEN bits for riscv_gcv backend (default: 256)")
+    parser.add_argument("--opt-level", default="O3", choices=["O0", "O1", "O2", "O3"])
+    parser.add_argument("--num-cores", type=int, default=1, help="Number of NPU cores for npu_sim backend")
     args = parser.parse_args()
+
+    if args.bytecode:
+        be = args.backend if args.backend != "none" else "x86_cpu"
+        pkg = compile_bytecode_to_package(
+            args.bytecode,
+            args.out_dir,
+            backend=be,
+            target_profile=args.target_profile,
+            target_json=args.target_json,
+            fuse=args.fuse,
+            fuse_dequant_matmul=args.fuse_dequant_matmul,
+            flash_attention=args.flash_attention,
+            flash_br=args.flash_br,
+            flash_bc=args.flash_bc,
+            schedule_min_peak=args.schedule_min_peak,
+            static_plan=args.static_plan,
+            dma_staging=args.dma_staging,
+            outline_ukernel=args.outline_ukernel,
+            vlen_bits=args.vlen,
+            opt_level=args.opt_level,
+            num_cores=args.num_cores,
+        )
+        print(json.dumps(pkg, indent=2))
+        return
 
     manifest = compile_model_to_bundle(
         args.model,
@@ -379,6 +547,28 @@ def main() -> None:
         analyze_bindings=_parse_specialize(args.analyze_bind),
         target_name=args.target,
     )
+    if args.backend != "none":
+        bc_path = Path(args.out_dir).resolve() / manifest["bytecode_file"]
+        pkg = compile_bytecode_to_package(
+            bc_path,
+            args.out_dir,
+            backend=args.backend,
+            target_profile=args.target_profile,
+            target_json=args.target_json,
+            fuse=args.fuse,
+            fuse_dequant_matmul=args.fuse_dequant_matmul,
+            flash_attention=args.flash_attention,
+            flash_br=args.flash_br,
+            flash_bc=args.flash_bc,
+            schedule_min_peak=args.schedule_min_peak,
+            static_plan=args.static_plan,
+            dma_staging=args.dma_staging,
+            outline_ukernel=args.outline_ukernel,
+            vlen_bits=args.vlen,
+            opt_level=args.opt_level,
+            num_cores=args.num_cores,
+        )
+        manifest["deployment_package"] = pkg
     print(json.dumps(manifest, indent=2))
 
 

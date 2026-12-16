@@ -76,6 +76,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pyd
 - **共享硬件配置库（`TargetProfile` JSON）**：[targets/README.md](targets/README.md)
 - **硬件参数化中端（契约 #1 `.aetherbc` → 契约 #2 `.mid.mlir`）**：[midend/README.md](midend/README.md)
 - **可插拔后端总览（RISC-V / x86_64 / NPU Sim）**：[backends/README.md](backends/README.md)（[riscv](backends/riscv/README.md) · [x86_cpu](backends/x86_cpu/README.md) · [npu_sim](backends/npu_sim/README.md)）
+- **零依赖商业 C 运行时库（`libaether_rt.a` + `aether-run`）**：[runtime/README.md](runtime/README.md)
 - **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch19` 全栈 `[已验证]`）
 - **工程师 30 分钟扩展速查手册**：[tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md](tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md)
 - **CI 持续集成工作流**：[.github/workflows/ci.yml](.github/workflows/ci.yml)

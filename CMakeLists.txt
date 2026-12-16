@@ -44,6 +44,7 @@ message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_NPU=${AETHER_ENABLE_BACKEN
 # 2. 编译 C++ MLIR 前端核心 (L0 AetherSH -> L1 Aether/Contract -> L2 AetherR -> L3 Transforms)
 # ==============================================================================
 add_subdirectory(compiler)
+add_subdirectory(runtime)
 
 # ==============================================================================
 # 3. 可选编译 nanobind Python 扩展 (L4 aether._core)
