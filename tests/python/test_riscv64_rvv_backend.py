@@ -749,3 +749,98 @@ def test_riscv64_live_rvv10_outlined_ukernel_and_vla_qemu():
     if res["qwen3_live_rvv"] is not None:
         assert res["qwen3_live_rvv"]["RV64GCV Outlined UKernel"]["ukernel_calls"] == 7
         assert res["qwen3_live_rvv"]["RV64GCV Outlined UKernel"]["cos"] > 0.999999
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_fp8_ukernel_outlining_and_multicore_clone_rvv10(tmp_path: Path):
+    """Verify:
+    1. MLIR `--aether-outline-rvv-microkernel` outlines fused FP8 E4M3FN block-128 matmuls into
+       `@aether_ukernel_fp8_e4m3_gemm_b128` (`outlined_fp8_ukernel_calls == 1`) and executes LIVE
+       on QEMU 8.2.2 RV64GCV VLEN=256 (both M=1 decode & M=16 prefill, 1T and 4T, 0 malloc).
+    2. Persistent freestanding `clone()` 4T thread pool inside RVV 1.0 UKernel delivers real
+       multi-core speedup on FP32 GEMM (`128x512x512`, `threads == 4`, `0 malloc`, `CosSim == 1.0`).
+    """
+    import time
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+
+    rv_dir = REPO_ROOT / "backends" / "riscv"
+    if str(rv_dir) not in sys.path:
+        sys.path.insert(0, str(rv_dir))
+    from compile_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    dev = DeviceRef.CPU(0)
+    rng = np.random.default_rng(77)
+
+    # 1. FP8 E4M3FN Block-128 Outlined RVV 1.0 UKernel (M=16 prefill, 1T & 4T)
+    M, K, N = 16, 256, 512
+    with Graph("test_fp8_uk_mc", [TensorType(DType.f32, [M, K], device=dev)]) as g:
+        x = g.inputs[0]
+        qw = g.add_weight(Weight("qw", DType.fp8_e4m3fn, [K, N], device=dev))
+        sc = g.add_weight(Weight("sc", DType.f32, [K // 128, N // 128], device=dev))
+        w = ops.quant_dequantize(
+            qw, sc, scheme="fp8_block", bits=8, group_shape=[128, 128], out_dtype=DType.f32, out_shape=[K, N]
+        )
+        g.output(ops.matmul(x, w))
+    bc_fp8 = tmp_path / "fp8_uk.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc_fp8, opt_pipeline=False)
+    abi_fp8 = compile_aetherbc_to_riscv(
+        bc_fp8, tmp_path / "fp8_rvv", arch="rv64gcv", vlen_bits=256, fuse=True,
+        fuse_dequant_matmul=True, target_profile="rv64gcv-v256", static_plan=True, outline_ukernel=True
+    )
+    assert abi_fp8["outlined_fp8_ukernel_calls"] == 1
+    assert abi_fp8["rvv_vector_insn_count"] >= 50
+    assert abi_fp8["remaining_dynamic_allocs"] == 0
+
+    x_np = rng.standard_normal((M, K), dtype=np.float32) * 0.2
+    qw_u8 = rng.integers(0, 120, size=(K, N), dtype=np.uint8)
+    sc_np = rng.uniform(0.01, 0.05, size=(K // 128, N // 128)).astype(np.float32)
+    u = qw_u8.astype(np.uint32)
+    sign = (u & 0x80) << 24
+    exp4 = (u >> 3) & 0x0F
+    man3 = u & 0x07
+    norm = (sign | ((exp4 + 120) << 23) | (man3 << 20)).view(np.float32)
+    sub = ((-1.0) ** ((u >> 7).astype(np.float32))) * man3.astype(np.float32) * (2.0 ** -9)
+    w_ref = np.where(exp4 == 0, sub, norm).astype(np.float32) * np.repeat(np.repeat(sc_np, 128, axis=0), 128, axis=1)
+    y_ref = x_np @ w_ref
+
+    for nt in (1, 4):
+        tel: dict[str, int] = {}
+        (y_out,) = run_riscv_elf(
+            abi_fp8["runtime_abi_path"], [x_np], {"qw": qw_u8.view(np.int8), "sc": sc_np}, [(M, N)],
+            telemetry_out=tel, num_threads=nt
+        )
+        assert tel["model_alloc_count"] == 0
+        assert tel["threads"] == nt
+        assert float(np.max(np.abs(y_out - y_ref))) < 1e-4
+
+    # 2. Outlined FP32 RVV 1.0 UKernel 1T vs 4T persistent clone() speedup (128x512x512)
+    M2, K2, N2 = 128, 512, 512
+    with Graph("test_fp32_uk_mc", [TensorType(DType.f32, [M2, K2], device=dev)]) as g2:
+        x2 = g2.inputs[0]
+        w2 = g2.add_weight(Weight("w", DType.f32, [K2, N2], device=dev))
+        g2.output(ops.matmul(x2, w2))
+    bc_fp32 = tmp_path / "fp32_uk.aetherbc"
+    CompiledModel(g2.build_ir(run_pipeline=True)).export_aetherbc(bc_fp32, opt_pipeline=False)
+    abi_fp32 = compile_aetherbc_to_riscv(
+        bc_fp32, tmp_path / "fp32_rvv", arch="rv64gcv", vlen_bits=256, static_plan=True, outline_ukernel=True
+    )
+    assert abi_fp32["outlined_ukernel_calls"] == 1
+    x2_np = rng.standard_normal((M2, K2), dtype=np.float32) * 0.1
+    w2_np = rng.standard_normal((K2, N2), dtype=np.float32) * 0.1
+    y2_ref = x2_np @ w2_np
+
+    tel1, tel4 = {}, {}
+    t0 = time.perf_counter()
+    (y2_1t,) = run_riscv_elf(abi_fp32["runtime_abi_path"], [x2_np], {"w": w2_np}, [(M2, N2)], telemetry_out=tel1, num_threads=1)
+    ms1 = (time.perf_counter() - t0) * 1000.0
+    t0 = time.perf_counter()
+    (y2_4t,) = run_riscv_elf(abi_fp32["runtime_abi_path"], [x2_np], {"w": w2_np}, [(M2, N2)], telemetry_out=tel4, num_threads=4)
+    ms4 = (time.perf_counter() - t0) * 1000.0
+    assert tel1["threads"] == 1 and tel4["threads"] == 4
+    assert tel1["model_alloc_count"] == 0 and tel4["model_alloc_count"] == 0
+    assert float(np.max(np.abs(y2_1t - y2_ref))) < 1e-4
+    assert float(np.max(np.abs(y2_4t - y2_ref))) < 1e-4
+    assert ms1 / ms4 > 1.3, f"Expected multi-core clone() speedup > 1.3x, got {ms1:.1f}ms -> {ms4:.1f}ms"

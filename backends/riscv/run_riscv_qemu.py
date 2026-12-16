@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -66,6 +67,7 @@ def _parse_mem_telemetry(stderr_bytes: bytes) -> dict[str, int]:
         "model_peak_bytes": int(m.group(6)),
         "model_alloc_count": int(m.group(7)),
         "model_free_count": int(m.group(8)),
+        "threads": int(mt.group(1)) if (mt := re.search(r"threads=(\d+)", text)) else 1,
     }
 
 
@@ -88,6 +90,7 @@ def run_riscv_elf(
     weights_plan_path: str | Path | None = None,
     qemu_bin: str | None = None,
     telemetry_out: dict[str, int] | None = None,
+    num_threads: int | None = None,
 ) -> list[np.ndarray]:
     """Execute a compiled static RISC-V 64-bit ELF inside `qemu-riscv64` via binary stdin/stdout."""
     abi = json.loads(Path(runtime_abi_path).read_text(encoding="utf-8"))
@@ -128,7 +131,11 @@ def run_riscv_elf(
         cmd.extend(["-cpu", f"rv64,v=true,vlen={abi.get('vlen_bits', 256)}"])
     cmd.append(abi["elf_path"])
 
-    proc = subprocess.run(cmd, input=b"".join(chunks), capture_output=True, check=True)
+    run_env = None
+    if num_threads is not None:
+        run_env = os.environ.copy()
+        run_env["AETHER_RV_THREADS"] = str(int(num_threads))
+    proc = subprocess.run(cmd, input=b"".join(chunks), capture_output=True, check=True, env=run_env)
     if telemetry_out is not None:
         telemetry_out.clear()
         telemetry_out.update(_parse_mem_telemetry(proc.stderr))

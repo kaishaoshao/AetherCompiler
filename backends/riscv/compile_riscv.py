@@ -20,7 +20,7 @@ import subprocess
 import sys
 
 RV_DIR = Path(__file__).resolve().parent
-REPO_ROOT = Path(__file__).resolve().parents[2].parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -213,6 +213,7 @@ def compile_midend_to_riscv(
     abi["midend_manifest_path"] = str(Path(midend_manifest_path).resolve())
     abi["mid_mlir_path"] = str(mid_mlir_path)
     abi["outlined_ukernel_calls"] = 0
+    abi["outlined_fp8_ukernel_calls"] = 0
 
     # Backend Stage B1: Optional RISC-V UKernel Outlining (`libAetherBackendRISCV.a`)
     lowering_input = mid_mlir_path
@@ -227,6 +228,8 @@ def compile_midend_to_riscv(
         uk_mlir_path.write_text(res_uk.stdout, encoding="utf-8")
         um = re.search(r"aether\.outlined_ukernel_calls\s*=\s*(\d+)", res_uk.stdout)
         abi["outlined_ukernel_calls"] = int(um.group(1)) if um else 0
+        fm = re.search(r"aether\.outlined_fp8_ukernel_calls\s*=\s*(\d+)", res_uk.stdout)
+        abi["outlined_fp8_ukernel_calls"] = int(fm.group(1)) if fm else 0
         lowering_input = uk_mlir_path
 
     # Backend Stage B2: MemRef/Linalg/SCF -> LLVM Dialect + C ABI

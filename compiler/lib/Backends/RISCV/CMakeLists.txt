@@ -9,6 +9,7 @@ add_mlir_library(AetherBackendRISCV
   MLIRFuncDialect
   MLIRLinalgDialect
   MLIRMemRefDialect
+  MLIRSCFDialect
   MLIRIR
   MLIRPass
   MLIRTransforms

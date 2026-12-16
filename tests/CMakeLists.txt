@@ -7,6 +7,7 @@ add_test(
 )
 
 find_program(FILECHECK_BIN NAMES FileCheck-19 FileCheck HINTS "/usr/lib/llvm-19/bin")
+find_program(MLIR_OPT_BIN NAMES mlir-opt-19 mlir-opt HINTS "/usr/lib/llvm-19/bin")
 if(FILECHECK_BIN)
   set(_positive_mlir_tests
     legalize_broadcast_add
@@ -116,10 +117,16 @@ if(FILECHECK_BIN)
   endif()
 
   if(AETHER_ENABLE_BACKEND_RISCV)
-  add_test(
-    NAME mlir_conv_aether_outline_rvv_microkernel
-    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_rvv_microkernel.mlir --aether-outline-rvv-microkernel | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_rvv_microkernel.mlir"
-  )
+    add_test(
+      NAME mlir_conv_aether_outline_rvv_microkernel
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_rvv_microkernel.mlir --aether-outline-rvv-microkernel | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_rvv_microkernel.mlir"
+    )
+    if(MLIR_OPT_BIN)
+      add_test(
+        NAME mlir_conv_aether_outline_fp8_rvv_microkernel
+        COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_fp8_rvv_microkernel.mlir --aether-to-linalg=fuse-dequant-matmul=true | ${MLIR_OPT_BIN} --one-shot-bufferize='bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map' | $<TARGET_FILE:aether-opt> --aether-outline-rvv-microkernel | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_fp8_rvv_microkernel.mlir"
+      )
+    endif()
   endif()
 
   add_test(

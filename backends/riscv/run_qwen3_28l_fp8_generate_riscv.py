@@ -34,6 +34,7 @@ if str(REPO_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from compile_riscv import _find_tool, compile_aetherbc_to_riscv
+from run_riscv_qemu import _find_qemu_riscv64
 
 
 NUM_LAYERS = 28
@@ -472,6 +473,11 @@ def run_qwen3_28l_fp8_riscv_generate(
     model_dir: str | Path = "/home/kaikai/learn/models/Qwen3-0.6B-FP8",
     prompt: str = "The capital of France is",
     max_new_tokens: int = 4,
+    *,
+    arch: str = "rv64gcv",
+    vlen_bits: int = 256,
+    outline_ukernel: bool = True,
+    num_threads: int = 1,
 ) -> dict:
     from tokenizers import Tokenizer
 
@@ -488,52 +494,50 @@ def run_qwen3_28l_fp8_riscv_generate(
 
         layer_abi = compile_aetherbc_to_riscv(
             layer_bc,
-            wd / "layer_gc",
-            arch="rv64gc",
+            wd / f"layer_{arch}",
+            arch=arch,
+            vlen_bits=vlen_bits,
             fuse=True,
             fuse_dequant_matmul=True,
             target_profile="rv64gcv-v256",
             static_plan=True,
-        )
-        layer_rvv = compile_aetherbc_to_riscv(
-            layer_bc,
-            wd / "layer_rvv",
-            arch="rv64gcv",
-            vlen_bits=256,
-            fuse=True,
-            fuse_dequant_matmul=True,
-            target_profile="rv64gcv-v256",
-            static_plan=True,
+            outline_ukernel=outline_ukernel,
         )
         norm_abi = compile_aetherbc_to_riscv(
-            norm_bc, wd / "norm_gc", arch="rv64gc", fuse=True, target_profile="rv64gcv-v256", static_plan=True
+            norm_bc,
+            wd / f"norm_{arch}",
+            arch=arch,
+            vlen_bits=vlen_bits,
+            fuse=True,
+            target_profile="rv64gcv-v256",
+            static_plan=True,
         )
 
         driver_c = wd / "qwen3_28l_fp8_driver.c"
         driver_c.write_text(_emit_fp8_driver_c(layer_abi, norm_abi), encoding="utf-8")
-        elf_path = wd / "qwen3_28l_fp8_generate.rv64gc.elf"
+        elf_path = wd / f"qwen3_28l_fp8_generate.{arch}.elf"
         clang_bin = _find_tool("clang-19")
         rt_c = RV_DIR / "runtime" / "riscv_freestanding_rt.c"
-        subprocess.run(
-            [
-                clang_bin,
-                "--target=riscv64-unknown-linux-gnu",
-                "-march=rv64gc",
-                "-mabi=lp64d",
-                "-O3",
-                "-ffreestanding",
-                "-nostdlib",
-                "-static",
-                "-fuse-ld=lld-19",
-                str(Path(layer_abi["elf_path"]).with_suffix(".o")),
-                str(Path(norm_abi["elf_path"]).with_suffix(".o")),
-                str(driver_c),
-                str(rt_c),
-                "-o",
-                str(elf_path),
-            ],
-            check=True,
-        )
+        uk_c = RV_DIR / "runtime" / "rvv_microkernel.c"
+        link_cmd = [
+            clang_bin,
+            "--target=riscv64-unknown-linux-gnu",
+            f"-march={arch}",
+            "-mabi=lp64d",
+            "-O3",
+            "-ffreestanding",
+            "-nostdlib",
+            "-static",
+            "-fuse-ld=lld-19",
+            str(Path(layer_abi["elf_path"]).with_suffix(".o")),
+            str(Path(norm_abi["elf_path"]).with_suffix(".o")),
+            str(driver_c),
+            str(rt_c),
+            *([str(uk_c)] if outline_ukernel else []),
+            "-o",
+            str(elf_path),
+        ]
+        subprocess.run(link_cmd, check=True)
         elf_kb = elf_path.stat().st_size / 1024.0
 
         cos_tbl, sin_tbl = _precompute_rope_tables(64)
@@ -547,8 +551,16 @@ def run_qwen3_28l_fp8_riscv_generate(
             + sin_tbl.tobytes()
         )
 
+        qemu_cmd = [_find_qemu_riscv64()]
+        if arch == "rv64gcv":
+            qemu_cmd.extend(["-cpu", f"rv64,v=true,vlen={vlen_bits}"])
+        qemu_cmd.append(str(elf_path))
+
+        run_env = os.environ.copy()
+        run_env["AETHER_RV_THREADS"] = str(int(num_threads))
+
         t_rv0 = time.perf_counter()
-        proc = subprocess.run(["qemu-riscv64", str(elf_path)], input=stdin_payload, capture_output=True, check=True)
+        proc = subprocess.run(qemu_cmd, input=stdin_payload, capture_output=True, check=True, env=run_env)
         rv_s = time.perf_counter() - t_rv0
 
     gen_bytes = max_new_tokens * 4
@@ -566,24 +578,30 @@ def run_qwen3_28l_fp8_riscv_generate(
     pt_text = tok.decode(prompt_ids + pt_gen_ids)
 
     print(
-        f"[Route 3B: Full 28-Layer Real Qwen3-0.6B-FP8 (E4M3FN Zero-Mat) on Standalone RISC-V 64-bit ELF]\n"
-        f"  Weight Pack      : {pack_bytes/1e6:.1f} MB total (all 28 FP8 layers={NUM_LAYERS*LAYER_STRIDE_BYTES/1e6:.1f} MB vs 880 MB BF16, -50%!, ZERO 60MB unpack buf!)\n"
+        f"[Full 28-Layer Real Qwen3-0.6B-FP8 (E4M3FN Zero-Mat) LIVE on QEMU 8.2.2 {arch.upper()} VLEN={vlen_bits if arch=='rv64gcv' else 0} ({num_threads}T)]\n"
+        f"  Weight Pack      : {pack_bytes/1e6:.1f} MB total (all 28 FP8 layers={NUM_LAYERS*LAYER_STRIDE_BYTES/1e6:.1f} MB vs 880 MB BF16, -50%!)\n"
         f"  ELF & Telemetry  : {elf_kb:.1f} KB ELF, layer .bss ws={layer_abi['workspace_bytes']/1024:.1f} KB, dyn_allocs={layer_abi['remaining_dynamic_allocs']}, model_allocs={model_allocs}\n"
-        f"  RVV 1.0 Codegen  : {layer_rvv['rvv_vector_insn_count']} RVV vector instructions in fused FP8 PagedLayer\n"
+        f"  UKernel & RVV 1.0: outlined_fp8_calls={layer_abi['outlined_fp8_ukernel_calls']}/layer ({layer_abi['outlined_fp8_ukernel_calls']*NUM_LAYERS}/token), RVV insns={layer_abi['rvv_vector_insn_count']}\n"
         f"  RISC-V FP8 Output: {rv_text!r} (gen_ids={rv_gen_ids}, qemu={rv_s:.2f}s)\n"
         f"  PyTorch FP8 Gold : {pt_text!r} (gen_ids={pt_gen_ids})\n"
         f"  Logits Parity    : CosSim={cos_sim:.6f}, MaxAbsDiff={max_diff:.2e} (151,936 vocab) | ExactTokenMatch={rv_gen_ids == pt_gen_ids}"
     )
 
     assert model_allocs == 0 and layer_abi["remaining_dynamic_allocs"] == 0
+    if outline_ukernel:
+        assert layer_abi["outlined_fp8_ukernel_calls"] == 7
     assert rv_gen_ids == pt_gen_ids, f"FP8 Token mismatch: {rv_gen_ids} vs {pt_gen_ids}"
     assert cos_sim > 0.999999
     return {
+        "arch": arch,
+        "vlen_bits": vlen_bits if arch == "rv64gcv" else 0,
+        "num_threads": num_threads,
         "pack_mb": pack_bytes / 1e6,
         "layers_mb": NUM_LAYERS * LAYER_STRIDE_BYTES / 1e6,
         "elf_kb": elf_kb,
         "layer_ws_kb": layer_abi["workspace_bytes"] / 1024.0,
-        "rvv_insns": layer_rvv["rvv_vector_insn_count"],
+        "outlined_fp8_calls": layer_abi["outlined_fp8_ukernel_calls"],
+        "rvv_insns": layer_abi["rvv_vector_insn_count"],
         "model_allocs": model_allocs,
         "rv_gen_ids": rv_gen_ids,
         "pt_gen_ids": pt_gen_ids,

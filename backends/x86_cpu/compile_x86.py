@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 X86_DIR = Path(__file__).resolve().parent
-REPO_ROOT = Path(__file__).resolve().parents[2].parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -91,7 +91,7 @@ def compile_midend_to_so(
         str(so_path),
     ]
     if (Path(llvm_lib_dir) / "libmlir_c_runner_utils.so").exists():
-        clang_cmd.extend([f"-L{llvm_lib_dir}", f"-Wl,-rpath,{llvm_lib_dir}", "-lmlir_c_runner_utils"])
+        clang_cmd.extend([f"-L{llvm_lib_dir}", f"-Wl,-rpath,{llvm_lib_dir}", "-Wl,--as-needed", "-lmlir_c_runner_utils"])
     subprocess.run(clang_cmd, check=True)
 
     abi = dict(manifest["abi"])

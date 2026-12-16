@@ -809,6 +809,11 @@ struct LowerFusedDequantMatmulOp : public OpConversionPattern<aether::MatmulOp> 
     Value wRow = rewriter.create<memref::AllocaOp>(loc, wRowTy);
 
     auto kbLoop = rewriter.create<scf::ForOp>(loc, c0, kDim, cGk);
+    if (isFP8Weight && !isUE8M0Scale && scTy.getElementType().isF32() && scTy.getRank() == 2) {
+      kbLoop->setAttr("aether.fused_dequant_gemm", rewriter.getStringAttr("fp8_e4m3_block"));
+      kbLoop->setAttr("aether.fused_dequant_gk", rewriter.getI64IntegerAttr(gk));
+      kbLoop->setAttr("aether.fused_dequant_gn", rewriter.getI64IntegerAttr(gn));
+    }
     {
       OpBuilder::InsertionGuard gKb(rewriter);
       rewriter.setInsertionPointToStart(kbLoop.getBody());

@@ -57,7 +57,7 @@ void rv_close(int fd) {
 }
 
 void rv_exit(int code) {
-  rv_syscall3(93 /* SYS_exit */, (long)code, 0, 0);
+  rv_syscall3(94 /* SYS_exit_group */, (long)code, 0, 0);
   __builtin_unreachable();
 }
 
@@ -207,6 +207,8 @@ static void rv_write_u64(int fd, uint64_t v) {
   rv_write_exact(fd, buf, (size_t)i);
 }
 
+static int g_aether_rv_threads = 1;
+
 static void rv_emit_mem_telemetry(void) {
   rv_write_str(2, "AETHER_RV_MEM peak_bytes=");
   rv_write_u64(2, (uint64_t)g_peak_bytes);
@@ -224,6 +226,8 @@ static void rv_emit_mem_telemetry(void) {
   rv_write_u64(2, (uint64_t)g_model_alloc_count);
   rv_write_str(2, " model_free_count=");
   rv_write_u64(2, (uint64_t)g_model_free_count);
+  rv_write_str(2, " threads=");
+  rv_write_u64(2, (uint64_t)g_aether_rv_threads);
   rv_write_str(2, "\n");
 }
 
@@ -349,11 +353,52 @@ float logf(float x) {
 
 float fabsf(float x) { return x < 0.0f ? -x : x; }
 
+// Freestanding env parser for `AETHER_RV_THREADS=<1..4>` (zero glibc!)
+
+int aether_rv_get_num_threads(void) {
+  return g_aether_rv_threads;
+}
+
+static int rv_startswith(const char *s, const char *pfx) {
+  while (*pfx) {
+    if (*s++ != *pfx++) return 0;
+  }
+  return 1;
+}
+
+static void rv_parse_env_threads(long *init_sp) {
+  if (!init_sp) return;
+  long argc = init_sp[0];
+  if (argc < 0 || argc > 1024) return;
+  const char **envp = (const char **)(init_sp + 2 + argc);
+  for (int i = 0; i < 2048 && envp[i] != (const char *)0; ++i) {
+    if (rv_startswith(envp[i], "AETHER_RV_THREADS=")) {
+      const char *v = envp[i] + 18;
+      int n = 0;
+      while (*v >= '0' && *v <= '9') {
+        n = n * 10 + (*v - '0');
+        ++v;
+      }
+      if (n >= 1 && n <= 4) g_aether_rv_threads = n;
+      else if (n > 4) g_aether_rv_threads = 4;
+      break;
+    }
+  }
+}
+
 // Entry point calls harness-generated `aether_rv_main()`
 extern int aether_rv_main(void);
 
-void _start(void) {
+void aether_rv_start_c(long *init_sp) {
+  rv_parse_env_threads(init_sp);
   int rc = aether_rv_main();
   rv_emit_mem_telemetry();
   rv_exit(rc);
+}
+
+__attribute__((naked)) void _start(void) {
+  __asm__ volatile(
+      "mv a0, sp\n"
+      "tail aether_rv_start_c\n"
+  );
 }

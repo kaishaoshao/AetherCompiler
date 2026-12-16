@@ -46,7 +46,7 @@
 
 ---
 
-## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch26 + 附录）
+## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch27 + 附录）
 
 | 章节 | 内容与核心产物 | 状态 |
 | :---: | :--- | :---: |
@@ -66,4 +66,5 @@
 | **Ch24** | [手写 RVV 1.0 微核、裸机多核 `clone()` 并行、28 层 `Qwen3-0.6B-FP8` 自回归与多核 NPU Cluster + NoC 仿真](ch24-rvv-microkernel-fp8-28l-and-npu-cluster-noc/README.md) | `[已验证]` |
 | **Ch25** | [MLIR 自动外提手写 RVV 1.0 微核 Pass（`--aether-outline-rvv-microkernel`）与 QEMU 8.2.2 RVV 1.0 真指令实跑](ch25-mlir-rvv-ukernel-outlining-and-qemu-rvv10/README.md) | `[已验证]` |
 | **Ch26** | [商业编译器标准三层物理隔离：前端 / 硬件参数化中端（契约 #2） / 可插拔后端（RISC-V · x86 · NPU）](ch26-three-layer-midend-backend-separation/README.md) | `[已验证]` |
+| **Ch27** | [FP8 融合 RVV 1.0 微核自动外提、常驻 `clone()` 4 核线程池与 2026 前沿大模型实测](ch27-fp8-rvv-ukernel-multicore-pool-and-frontier-remote/README.md) | `[已验证]` |
 | **附录 A** | [工程师 30 分钟扩展速查手册（新模型 / 新算子 / 新 Pass / 新 NPU 后端 SOP）](APPENDIX_A_NEW_MODEL_PLAYBOOK.md) | `[已验证]` |

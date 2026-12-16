@@ -22,4 +22,11 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/le
 # 3. 全 28 层真实 Qwen3-0.6B / Qwen3-0.6B-FP8 裸机自回归生成
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
   /home/kaikai/work/venv-ta/bin/python -B backends/riscv/run_qwen3_28l_generate_riscv.py
+# 4. 裸机常驻 clone() 多核 (1T/2T/4T) RVV 1.0 FP32 & FP8 微核扩展基准
+.venv/bin/python -B backends/riscv/benchmark_ukernel_multicore_rvv.py
+
+# 5. 完整 28 层真实 Qwen3-0.6B-FP8 LIVE RVV 1.0 UKernel + 4 核自回归生成
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
+  /home/kaikai/work/venv-ta/bin/python -B backends/riscv/run_qwen3_28l_fp8_generate_riscv.py
 ```
+
