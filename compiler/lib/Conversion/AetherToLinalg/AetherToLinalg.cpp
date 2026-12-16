@@ -1179,6 +1179,40 @@ struct LowerUnaryMathOp : public ConversionPattern {
   }
 };
 
+struct LowerSoftplusCustomOp : public OpConversionPattern<aether::CustomOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::CustomOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (op.getSymbol() != "softplus" || adaptor.getOperands().size() != 1 || op.getNumResults() != 1)
+      return failure();
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult(0).getType()));
+    int64_t rank = outTy.getRank();
+    Value inp = adaptor.getOperands()[0];
+    Value init = createEmptyLike(rewriter, op.getLoc(), outTy, inp);
+    auto idMap = rewriter.getMultiDimIdentityMap(rank);
+    SmallVector<AffineMap> maps(2, idMap);
+    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+    auto generic = rewriter.create<linalg::GenericOp>(
+        op.getLoc(), outTy, ValueRange{inp}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location loc, ValueRange args) {
+          // 数值稳定无溢出 softplus(x) = max(x, 0) + log(1 + exp(-|x|))
+          Value x = args[0];
+          Type et = x.getType();
+          Value zero = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 0.0));
+          Value one = nb.create<arith::ConstantOp>(loc, nb.getFloatAttr(et, 1.0));
+          Value maxX0 = nb.create<arith::MaximumFOp>(loc, x, zero);
+          Value negAbs = nb.create<arith::NegFOp>(loc, nb.create<math::AbsFOp>(loc, x));
+          Value ex = nb.create<math::ExpOp>(loc, negAbs);
+          Value lg = nb.create<math::LogOp>(loc, nb.create<arith::AddFOp>(loc, one, ex));
+          Value sp = nb.create<arith::AddFOp>(loc, maxX0, lg);
+          nb.create<linalg::YieldOp>(loc, sp);
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
 struct LowerEmbeddingOp : public OpConversionPattern<aether::EmbeddingOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1971,7 +2005,7 @@ struct ConvertAetherToLinalgPass
                  LowerBroadcastToOp, LowerSliceOp, LowerRMSNormOp,
                  LowerMatmulOp, LowerGroupedMatmulOp,
                  LowerQuantDequantizeOp, LowerTransposeOp,
-                 LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
+                 LowerSoftplusCustomOp, LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
                  LowerReshapeOp, LowerConcatOp>(converter, ctx);
     for (StringRef uOp : {"aether.neg", "aether.exp", "aether.sqrt", "aether.tanh", "aether.sigmoid", "aether.gelu"})
       patterns.add<LowerUnaryMathOp>(converter, ctx, uOp);

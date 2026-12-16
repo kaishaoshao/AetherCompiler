@@ -19,6 +19,43 @@ static inline long rv_syscall3(long num, long a0, long a1, long a2) {
   return r0;
 }
 
+static inline long rv_syscall6(long num, long a0, long a1, long a2, long a3, long a4, long a5) {
+  register long r0 __asm__("a0") = a0;
+  register long r1 __asm__("a1") = a1;
+  register long r2 __asm__("a2") = a2;
+  register long r3 __asm__("a3") = a3;
+  register long r4 __asm__("a4") = a4;
+  register long r5 __asm__("a5") = a5;
+  register long r7 __asm__("a7") = num;
+  __asm__ volatile("ecall"
+                   : "+r"(r0)
+                   : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5), "r"(r7)
+                   : "memory");
+  return r0;
+}
+
+void rv_exit(int code);
+
+int rv_open_ro(const char *path) {
+  long fd = rv_syscall6(56 /* SYS_openat */, -100 /* AT_FDCWD */, (long)path, 0 /* O_RDONLY */, 0, 0, 0);
+  if (fd < 0) rv_exit(103);
+  return (int)fd;
+}
+
+void *rv_mmap_ro(int fd, size_t len) {
+  long addr = rv_syscall6(222 /* SYS_mmap */, 0, (long)len, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, (long)fd, 0);
+  if (addr < 0 && addr > -4096) rv_exit(104);
+  return (void *)addr;
+}
+
+void rv_munmap(void *ptr, size_t len) {
+  rv_syscall6(215 /* SYS_munmap */, (long)ptr, (long)len, 0, 0, 0, 0);
+}
+
+void rv_close(int fd) {
+  rv_syscall3(57 /* SYS_close */, (long)fd, 0, 0);
+}
+
 void rv_exit(int code) {
   rv_syscall3(93 /* SYS_exit */, (long)code, 0, 0);
   __builtin_unreachable();
@@ -45,7 +82,7 @@ void rv_write_exact(int fd, const void *buf, size_t n) {
 }
 
 // --- Static 32 MB Free-List Arena Allocator (64-byte aligned for RVV + live peak telemetry!) ---
-#define AETHER_RV_HEAP_BYTES (128u * 1024u * 1024u)
+#define AETHER_RV_HEAP_BYTES (384u * 1024u * 1024u)
 #define AETHER_BLK_MAGIC 0xAE74E8015A5A5A5AULL
 
 typedef struct AetherBlkHdr {
@@ -291,6 +328,23 @@ float tanhf(float x) {
   if (x < -10.0f) return -1.0f;
   float e2x = expf(2.0f * x);
   return (e2x - 1.0f) / (e2x + 1.0f);
+}
+
+float logf(float x) {
+  if (x <= 0.0f) return -88.0f;
+  union { float f; uint32_t u; } v;
+  v.f = x;
+  int32_t e = (int32_t)((v.u >> 23) & 0xFFu) - 127;
+  v.u = (v.u & 0x007FFFFFu) | 0x3F800000u; // mantissa in [1, 2)
+  float m = v.f;
+  if (m > 1.41421356f) {
+    m *= 0.5f;
+    e += 1;
+  }
+  float y = (m - 1.0f) / (m + 1.0f);
+  float y2 = y * y;
+  float ln_m = 2.0f * y * (1.0f + y2 * (0.33333334f + y2 * (0.20000000f + y2 * (0.14285715f + y2 * (0.11111111f + y2 * 0.09090909f)))));
+  return (float)e * 0.6931471805599453f + ln_m;
 }
 
 float fabsf(float x) { return x < 0.0f ? -x : x; }

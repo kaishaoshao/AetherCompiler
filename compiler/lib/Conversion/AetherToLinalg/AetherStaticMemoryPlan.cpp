@@ -250,9 +250,10 @@ struct AetherStaticMemoryPlanPass
 
     SmallVector<PlannedBuffer> buffers;
     int64_t symBoundedCount = 0;
-    for (Operation &op : entry) {
-      auto allocOp = dyn_cast<memref::AllocOp>(&op);
-      if (!allocOp) continue;
+    SmallVector<memref::AllocOp> candidateAllocs;
+    funcOp.walk([&](memref::AllocOp a) { candidateAllocs.push_back(a); });
+    for (memref::AllocOp allocOp : candidateAllocs) {
+      bool isNested = (allocOp->getBlock() != &entry);
       MemRefType ty = allocOp.getType();
       if (!ty.getLayout().isIdentity() || ty.getMemorySpace())
         continue;
@@ -285,9 +286,10 @@ struct AetherStaticMemoryPlanPass
       SmallVector<Value> worklist{allocOp.getResult()};
       llvm::SmallPtrSet<Value, 16> visited{allocOp.getResult()};
       SmallVector<memref::DeallocOp> topDeallocs;
-      int64_t birth = opOrder[allocOp];
+      int64_t birth = getTopLevelIdx(allocOp);
       int64_t death = birth;
       bool escapes = false;
+      Block *allocBlk = allocOp->getBlock();
 
       while (!worklist.empty()) {
         Value v = worklist.pop_back_val();
@@ -296,11 +298,16 @@ struct AetherStaticMemoryPlanPass
             escapes = true;
             break;
           }
+          if (isNested && (isa<scf::YieldOp, scf::ConditionOp>(user) ||
+                           !allocBlk->getParent()->isAncestor(user->getParentRegion()))) {
+            escapes = true;
+            break;
+          }
           int64_t uIdx = getTopLevelIdx(user);
           death = std::max(death, uIdx);
 
           if (auto dealloc = dyn_cast<memref::DeallocOp>(user)) {
-            if (dealloc.getMemref() == allocOp.getResult() && dealloc->getBlock() == &entry)
+            if (dealloc.getMemref() == allocOp.getResult() && dealloc->getBlock() == allocBlk)
               topDeallocs.push_back(dealloc);
             else if (dealloc.getMemref() == allocOp.getResult())
               escapes = true;

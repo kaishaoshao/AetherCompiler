@@ -58,3 +58,19 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/le
 ```
 
 详见 [第 22 章教程](../tutorials/ch22-npu-cmdstream-and-cycle-accurate-sim/README.md)。
+
+
+## 全 28 层真实 LLM 自回归生成 + 稀疏 MoE / O(1) SSM 双后端实测
+
+- **全 28 层真实 `Qwen3-0.6B` + Paged KV-Cache 自回归文本生成**（单个 `24.6 KB` 零 `malloc` 裸机 RISC-V ELF，全 151,936 词表 Logits `CosSim = 1.000000`，与 PyTorch 28 层 Golden 100% 逐 token 对齐）：
+  ```bash
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
+    /home/kaikai/work/venv-ta/bin/python -B midend-riscv/run_qwen3_28l_generate_riscv.py
+  ```
+- **真实 32 专家稀疏 MoE（`Granite-3.1-1B-A400M`, 201 MB 3D 权重）与 O(1) SSM（`Mamba-130M`, `aether.while` + `softplus`）RISC-V + 3 档 NPU DSE 双后端验证**：
+  ```bash
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
+    /home/kaikai/work/venv-ta/bin/python -B midend-riscv/benchmark_moe_and_ssm_riscv_npu.py
+  ```
+
+详见 [第 23 章教程](../tutorials/ch23-qwen3-28l-riscv-generation-and-moe-ssm/README.md)。

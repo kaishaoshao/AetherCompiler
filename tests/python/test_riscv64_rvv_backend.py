@@ -564,3 +564,121 @@ def test_riscv64_multi_model_real_weights_if_downloaded():
     assert res["qwen25"]["cos"] > 0.999999 and res["qwen25"]["rvv_insns"] >= 100
     assert res["vit_tiny"]["cos"] > 0.999999 and res["vit_tiny"]["dma_hiding_pct"] > 0
     assert res["whisper_tiny"]["cos"] > 0.999999 and res["whisper_tiny"]["dma_hiding_pct"] > 0
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_softplus_and_nested_while_ssm_qemu(tmp_path: Path):
+    """Lightweight pure-NumPy CI test verifying aether.custom('softplus'), freestanding logf,
+    aether.while O(1) SSM recurrence, and nested static memory planning on qemu-riscv64."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import BufferType, Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    from run_riscv_qemu import run_riscv_elf
+
+    dev = DeviceRef.CPU(0)
+    seq_len, d_in, d_st = 4, 16, 4
+    with Graph(
+        "mini_mamba_ssm_ci",
+        [
+            TensorType(DType.f32, [seq_len, d_in], device=dev),
+            TensorType(DType.f32, [d_in, d_st], device=dev),
+            BufferType(DType.f32, [seq_len, d_in], device=dev),
+            TensorType(DType.i32, [], device=dev),
+            TensorType(DType.i32, [], device=dev),
+            TensorType(DType.i32, [], device=dev),
+        ],
+    ) as g:
+        u_in, h0, y_buf, t0, rem0, one = g.inputs
+        a_neg = g.add_weight(Weight("A_neg", DType.f32, [d_in, d_st], device=dev))
+        c_w = g.add_weight(Weight("C_w", DType.f32, [d_st, 1], device=dev))
+        dt_s = ops.custom("softplus", [u_in], [u_in.type])[0]
+
+        def _step(h_cur, t_cur, rem_cur):
+            t_idx = ops.cast(ops.reshape(t_cur, [1]), DType.i64)
+            u_r = ops.embedding(t_idx, u_in)
+            dt_r = ops.embedding(t_idx, dt_s)
+            dt2 = ops.broadcast_to(ops.reshape(dt_r, [d_in, 1]), [d_in, d_st])
+            h_next = ops.add(ops.mul(h_cur, ops.exp(ops.mul(dt2, a_neg))), ops.broadcast_to(ops.reshape(u_r, [d_in, 1]), [d_in, d_st]))
+            y_r = ops.reshape(ops.matmul(h_next, c_w), [1, d_in])
+            ops.buffer_slice_store(y_buf, y_r, t_cur, axis=0)
+            return h_next, ops.add(t_cur, one), ops.sub(rem_cur, one)
+
+        final_h, _, _ = ops.while_loop(
+            [h0, t0, rem0],
+            cond_fn=lambda hc, tc, rc: ops.cast(rc, DType.bool),
+            body_fn=_step,
+        )
+        g.output(final_h)
+
+    bc = tmp_path / "mini_mamba.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc, opt_pipeline=True)
+    abi_gc = compile_aetherbc_to_riscv(bc, tmp_path / "gc", arch="rv64gc", fuse=True, target_profile="rv64gcv-v256", static_plan=True)
+    abi_gcv = compile_aetherbc_to_riscv(bc, tmp_path / "gcv", arch="rv64gcv", vlen_bits=256, fuse=True, target_profile="rv64gcv-v256", static_plan=True)
+
+    rng = np.random.default_rng(55)
+    u_np = (rng.standard_normal((seq_len, d_in)) * 0.6).astype(np.float32)
+    a_np = -np.abs(rng.standard_normal((d_in, d_st))).astype(np.float32) - 0.5
+    c_np = (rng.standard_normal((d_st, 1)) * 0.4).astype(np.float32)
+
+    dt_gold = np.log1p(np.exp(-np.abs(u_np))) + np.maximum(u_np, 0.0)
+    h_gold = np.zeros((d_in, d_st), dtype=np.float32)
+    y_gold = np.zeros((seq_len, d_in), dtype=np.float32)
+    for t in range(seq_len):
+        h_gold = h_gold * np.exp(dt_gold[t : t + 1].T * a_np) + u_np[t : t + 1].T
+        y_gold[t] = (h_gold @ c_np).reshape(-1)
+
+    y_buf_np = np.zeros((seq_len, d_in), dtype=np.float32)
+    (h_rv,) = run_riscv_elf(
+        abi_gc["runtime_abi_path"],
+        [u_np, np.zeros((d_in, d_st), dtype=np.float32), y_buf_np, np.array(0, np.int32), np.array(seq_len, np.int32), np.array(1, np.int32)],
+        {"A_neg": a_np, "C_w": c_np},
+        [(d_in, d_st)],
+    )
+    assert float(np.max(np.abs(h_rv - h_gold))) < 1e-4
+    assert float(np.max(np.abs(y_buf_np - y_gold))) < 1e-4
+    assert abi_gcv["rvv_vector_insn_count"] >= 10
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_real_granite_moe_and_mamba_ssm_if_downloaded():
+    """Verify real Granite-3.1-1B-A400M (32E Sparse MoE) + Mamba-130M (O(1) SSM) on RISC-V + 3-Chip NPU DSE."""
+    if not (Path("/home/kaikai/learn/models/granite-3.1-1b-a400m-instruct").exists() and Path("/home/kaikai/learn/models/mamba-130m-hf").exists()):
+        pytest.skip("Granite-3.1-1B-A400M or Mamba-130M weights not downloaded locally")
+    try:
+        import safetensors  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError:
+        pytest.skip("torch/safetensors not installed in lightweight venv")
+
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import benchmark_moe_and_ssm_riscv_npu as bms
+
+    res = bms.main()
+    assert res["granite_moe"]["cos"] > 0.999999 and res["granite_moe"]["model_allocs"] == 0
+    assert res["mamba_ssm"]["cos_y"] > 0.999999 and res["mamba_ssm"]["cos_h"] > 0.999999
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_real_qwen3_28l_generate_if_downloaded():
+    """Verify full 28-layer real Qwen3-0.6B autoregressive generation in ONE zero-malloc RISC-V 64-bit ELF."""
+    if not Path("/home/kaikai/learn/models/Qwen3-0.6B/model.safetensors").exists():
+        pytest.skip("Qwen3-0.6B weights not downloaded locally")
+    try:
+        import safetensors  # noqa: F401
+        import tokenizers  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError:
+        pytest.skip("torch/safetensors/tokenizers not installed in lightweight venv")
+
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import run_qwen3_28l_generate_riscv as q28
+
+    res = q28.run_qwen3_28l_riscv_generate(max_new_tokens=3)
+    assert res["model_allocs"] == 0
+    assert res["rv_gen_ids"] == res["pt_gen_ids"]
+    assert res["cos_sim"] > 0.999999
