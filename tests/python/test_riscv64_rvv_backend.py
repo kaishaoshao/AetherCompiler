@@ -682,3 +682,40 @@ def test_riscv64_real_qwen3_28l_generate_if_downloaded():
     assert res["model_allocs"] == 0
     assert res["rv_gen_ids"] == res["pt_gen_ids"]
     assert res["cos_sim"] > 0.999999
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_handwritten_rvv_microkernel_and_multicore_clone_qemu():
+    """Verify handwritten RVV 1.0 microkernel ISA audit + live 1T/2T/4T clone() multi-core GEMM on qemu-riscv64."""
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import benchmark_rvv_microkernel_and_multicore as rmc
+
+    res = rmc.main()
+    assert res["rvv_audit"]["gemm_vfmacc"] >= 4
+    assert res["rvv_audit"]["fp8_vle8"] >= 1 and res["rvv_audit"]["fp8_vmerge"] >= 1
+    assert res["multicore"]["speedup_regblock"] > 1.15
+    assert res["multicore"]["speedup_4t_vs_1t"] > 1.5
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_real_qwen3_28l_fp8_generate_if_downloaded():
+    """Verify full 28-layer real Qwen3-0.6B-FP8 zero-materialization generation in ONE zero-malloc RISC-V ELF."""
+    if not Path("/home/kaikai/learn/models/Qwen3-0.6B-FP8/model.safetensors").exists():
+        pytest.skip("Qwen3-0.6B-FP8 weights not downloaded locally")
+    try:
+        import safetensors  # noqa: F401
+        import tokenizers  # noqa: F401
+        import torch  # noqa: F401
+    except ImportError:
+        pytest.skip("torch/safetensors/tokenizers not installed in lightweight venv")
+
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import run_qwen3_28l_fp8_generate_riscv as q28fp8
+
+    res = q28fp8.run_qwen3_28l_fp8_riscv_generate(max_new_tokens=2)
+    assert res["model_allocs"] == 0
+    assert res["rv_gen_ids"] == res["pt_gen_ids"]
+    assert res["cos_sim"] > 0.999999
+    assert res["layers_mb"] < 460.0

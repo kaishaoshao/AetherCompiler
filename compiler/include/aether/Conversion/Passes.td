@@ -145,7 +145,15 @@ def AetherEmitNPUCmdStream : Pass<"aether-emit-npu-cmdstream", "mlir::func::Func
     Option<"enablePingPong", "enable-pingpong", "bool", /*default=*/"true",
            "Enable 2-slot Ping-Pong SRAM double buffering (async DMA prefetch overlapped with CUBE compute)">,
     Option<"maxUnrolledTiles", "max-unrolled-tiles", "int64_t", /*default=*/"4096",
-           "Maximum per-contraction tiles unrolled verbatim before folding with repeat_count">
+           "Maximum per-contraction tiles unrolled verbatim before folding with repeat_count">,
+    Option<"numCores", "num-cores", "int64_t", /*default=*/"1",
+           "Number of NPU cores in the cluster (1=single-core, 2/4/8=multi-core TP/EP sharded cluster)">,
+    Option<"nocBandwidthGBs", "noc-bw-gbs", "double", /*default=*/"256.0",
+           "On-chip NoC bisection link bandwidth in GB/s for collective communication">,
+    Option<"nocLatencyCycles", "noc-latency-cycles", "int64_t", /*default=*/"40",
+           "Per-hop on-chip NoC collective startup latency in cycles">,
+    Option<"nocTopology", "noc-topology", "std::string", /*default=*/"\"ring\"",
+           "NoC collective topology: ring or tree">
   ];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",

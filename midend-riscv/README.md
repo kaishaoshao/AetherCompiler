@@ -74,3 +74,22 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/le
   ```
 
 详见 [第 23 章教程](../tutorials/ch23-qwen3-28l-riscv-generation-and-moe-ssm/README.md)。
+
+
+## 手写 RVV 1.0 微核、多核 `clone()` 并行、28 层 FP8 生成与多核 NPU Cluster + NoC
+
+- **手写 RVV 1.0 微核审计 + 裸机 `clone()` 1T/2T/4T 多核实跑**（`4.93x` 相对朴素 1T 提速）：
+  ```bash
+  .venv/bin/python -B midend-riscv/benchmark_rvv_microkernel_and_multicore.py
+  ```
+- **完整 28 层真实 `Qwen3-0.6B-FP8` 零物化零 `malloc` 自回归生成**（`19.5 KB ELF`, `440.8 MB` 28 层 FP8 权重, `CosSim = 1.000000`）：
+  ```bash
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
+    /home/kaikai/work/venv-ta/bin/python -B midend-riscv/run_qwen3_28l_fp8_generate_riscv.py
+  ```
+- **多核 NPU Cluster（1C/2C/4C/8C）+ 片上 NoC 集合通信（Ring vs Tree `AllReduce`/`AllGather`/`AllToAll`）**：
+  ```bash
+  .venv/bin/python -B midend-riscv/benchmark_npu_cluster_noc.py
+  ```
+
+详见 [第 24 章教程](../tutorials/ch24-rvv-microkernel-fp8-28l-and-npu-cluster-noc/README.md)。

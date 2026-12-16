@@ -215,8 +215,10 @@ struct AetherEmitNPUCmdStreamPass
     int64_t nextEventId = 1;
 
     int64_t dmaLoadCmds = 0, dmaStoreCmds = 0, dmaCopyCmds = 0;
-    int64_t cubeGemmCmds = 0, vpuCmds = 0, barrierCmds = 0;
-    int64_t totalDmaBytes = 0, totalCubeFlops = 0, totalVpuOps = 0;
+    int64_t cubeGemmCmds = 0, vpuCmds = 0, barrierCmds = 0, nocCmds = 0;
+    int64_t totalDmaBytes = 0, totalCubeFlops = 0, totalVpuOps = 0, totalNocBytes = 0;
+    int64_t clusterCores = std::max<int64_t>(1, numCores);
+    int64_t shardedGemmCount = 0;
 
     // 跨阶段同步：跟踪当前阶段未收敛的事件，在阶段切换时发射 SYNC_BARRIER
     SmallVector<int64_t> pendingStageEvents;
@@ -311,6 +313,20 @@ struct AetherEmitNPUCmdStreamPass
         int64_t mTiles = std::max<int64_t>(1, (mFull + tm - 1) / tm);
         int64_t nTiles = std::max<int64_t>(1, (nFull + tn - 1) / tn);
         int64_t kTiles = std::max<int64_t>(1, (kFull + tk - 1) / tk);
+        // 多核集群 TP/EP 切分：沿 N/Batch 维均分到 clusterCores 个 NPU 核
+        if (clusterCores > 1) {
+          if (nTiles >= clusterCores) {
+            nFull = std::max<int64_t>(1, (nFull + clusterCores - 1) / clusterCores);
+            tn = std::min(tn, nFull);
+            nTiles = std::max<int64_t>(1, (nFull + tn - 1) / tn);
+          } else if (batchTrips >= clusterCores) {
+            batchTrips = std::max<int64_t>(1, (batchTrips + clusterCores - 1) / clusterCores);
+          } else {
+            kFull = std::max<int64_t>(1, (kFull + clusterCores - 1) / clusterCores);
+            tk = std::min(tk, kFull);
+            kTiles = std::max<int64_t>(1, (kFull + tk - 1) / tk);
+          }
+        }
         int64_t totalTiles = batchTrips * mTiles * nTiles * kTiles;
 
         // 阶段前屏障，确保上游 VPU/GEMM 写完输入张量
@@ -434,10 +450,71 @@ struct AetherEmitNPUCmdStreamPass
             }
           }
         }
+        shardedGemmCount++;
+        // 对单卡冻结图进行多核 TP 集群扩展探索时，每完成一组 Column+Row 并行投影后发射片上 NoC AllReduce
+        if (clusterCores > 1 && (shardedGemmCount % 2 == 0)) {
+          int64_t arWait = emitBarrier("pre_tp_allreduce");
+          int64_t arSig = nextEventId++;
+          int64_t arBytes = mFull * nFull * eb;
+          llvm::json::Array waits;
+          if (arWait > 0) waits.push_back(arWait);
+          llvm::json::Object cmd;
+          cmd["id"] = nextCmdId++;
+          cmd["opcode"] = "NOC_ALLREDUCE";
+          cmd["engine"] = "NOC";
+          cmd["op_index"] = opIndex++;
+          cmd["lanes"] = clusterCores;
+          cmd["topology"] = nocTopology.getValue();
+          cmd["reduce_op"] = "sum";
+          cmd["bytes"] = arBytes;
+          cmd["repeat_count"] = 1;
+          cmd["wait_events"] = std::move(waits);
+          cmd["signal_event"] = arSig;
+          cmds.push_back(std::move(cmd));
+          nocCmds++;
+          totalNocBytes += arBytes;
+          pendingStageEvents.push_back(arSig);
+        }
         return;
       }
 
-      // 2) 非收缩向量/规约算子 -> VPU_OP
+      // 2) 显式前端多卡集合通信锚点 -> NOC_ALLREDUCE / NOC_ALLGATHER / NOC_ALLTOALL
+      if (auto gen = dyn_cast<linalg::GenericOp>(op)) {
+        if (auto collKind = gen->getAttrOfType<StringAttr>("aether.collective_kind")) {
+          int64_t lanes = clusterCores;
+          if (auto la = gen->getAttrOfType<IntegerAttr>("aether.collective_lanes"))
+            lanes = std::max<int64_t>(lanes, la.getInt());
+          int64_t cBytes = 0;
+          if (auto ba = gen->getAttrOfType<IntegerAttr>("aether.collective_bytes"))
+            cBytes = ba.getInt();
+          std::string opcode = "NOC_ALLREDUCE";
+          if (collKind.getValue() == "all_gather") opcode = "NOC_ALLGATHER";
+          else if (collKind.getValue() == "all_to_all") opcode = "NOC_ALLTOALL";
+
+          int64_t waitEv = emitBarrier("pre_noc_collective");
+          int64_t sigEv = nextEventId++;
+          llvm::json::Array waits;
+          if (waitEv > 0) waits.push_back(waitEv);
+          llvm::json::Object cmd;
+          cmd["id"] = nextCmdId++;
+          cmd["opcode"] = opcode;
+          cmd["engine"] = "NOC";
+          cmd["op_index"] = opIndex++;
+          cmd["lanes"] = std::max<int64_t>(2, lanes);
+          cmd["topology"] = nocTopology.getValue();
+          cmd["bytes"] = cBytes;
+          cmd["repeat_count"] = 1;
+          cmd["wait_events"] = std::move(waits);
+          cmd["signal_event"] = sigEv;
+          cmds.push_back(std::move(cmd));
+          nocCmds++;
+          totalNocBytes += cBytes;
+          pendingStageEvents.push_back(sigEv);
+          return;
+        }
+      }
+
+      // 2b) 非收缩向量/规约算子 -> VPU_OP
       if (auto gen = dyn_cast<linalg::GenericOp>(op)) {
         if (gen.getNumDpsInits() == 0 || !isa<MemRefType>(gen.getDpsInits()[0].getType()))
           return;
@@ -450,7 +527,8 @@ struct AetherEmitNPUCmdStreamPass
           trips *= li.trips;
 
         int64_t bodyOps = countGenericBodyOps(gen);
-        int64_t opsCount = elems * bodyOps * trips;
+        int64_t shardElems = std::max<int64_t>(1, (elems + clusterCores - 1) / clusterCores);
+        int64_t opsCount = shardElems * bodyOps * trips;
         int64_t readBytes = 0;
         for (Value inp : gen.getDpsInputs()) {
           if (auto mt = dyn_cast<MemRefType>(inp.getType()))
@@ -522,7 +600,7 @@ struct AetherEmitNPUCmdStreamPass
     emitBarrier("epilogue_sync");
 
     int64_t totalDmaCmds = dmaLoadCmds + dmaStoreCmds + dmaCopyCmds;
-    int64_t totalCmdsLogical = totalDmaCmds + cubeGemmCmds + vpuCmds + barrierCmds;
+    int64_t totalCmdsLogical = totalDmaCmds + cubeGemmCmds + vpuCmds + nocCmds + barrierCmds;
 
     // 1) 在 func.func 上写入标准 NPU 命令流遥测属性（供 MLIR FileCheck / 下游工具读取）
     OpBuilder b(funcOp.getContext());
@@ -532,6 +610,9 @@ struct AetherEmitNPUCmdStreamPass
     funcOp->setAttr("aether.npu_dma_cmds", b.getI64IntegerAttr(totalDmaCmds));
     funcOp->setAttr("aether.npu_cube_cmds", b.getI64IntegerAttr(cubeGemmCmds));
     funcOp->setAttr("aether.npu_vpu_cmds", b.getI64IntegerAttr(vpuCmds));
+    funcOp->setAttr("aether.npu_noc_cmds", b.getI64IntegerAttr(nocCmds));
+    funcOp->setAttr("aether.npu_cluster_cores", b.getI64IntegerAttr(clusterCores));
+    funcOp->setAttr("aether.npu_total_noc_bytes", b.getI64IntegerAttr(totalNocBytes));
     funcOp->setAttr("aether.npu_barrier_cmds", b.getI64IntegerAttr(barrierCmds));
     funcOp->setAttr("aether.npu_total_dma_bytes", b.getI64IntegerAttr(totalDmaBytes));
     funcOp->setAttr("aether.npu_total_cube_flops", b.getI64IntegerAttr(totalCubeFlops));
@@ -558,6 +639,10 @@ struct AetherEmitNPUCmdStreamPass
       targetObj["ddr_write_bw_gbs"] = prof.mainMem.writeBandwidthGBs > 0 ? prof.mainMem.writeBandwidthGBs : 64.0;
       targetObj["ddr_latency_cycles"] = std::max<int64_t>(1, prof.mainMem.latencyCycles);
       targetObj["supports_async_dma"] = prof.compute.supportsAsyncDMA;
+      targetObj["cluster_cores"] = clusterCores;
+      targetObj["noc_bw_gbs"] = nocBandwidthGBs.getValue();
+      targetObj["noc_latency_cycles"] = std::max<int64_t>(1, nocLatencyCycles.getValue());
+      targetObj["noc_topology"] = nocTopology.getValue();
 
       llvm::json::Object memObj;
       memObj["sram_workspace_bytes"] = sramWsBytes;
@@ -574,6 +659,8 @@ struct AetherEmitNPUCmdStreamPass
       sumObj["dma_copy_cmds"] = dmaCopyCmds;
       sumObj["cube_gemm_cmds"] = cubeGemmCmds;
       sumObj["vpu_cmds"] = vpuCmds;
+      sumObj["noc_cmds"] = nocCmds;
+      sumObj["total_noc_bytes"] = totalNocBytes;
       sumObj["barrier_cmds"] = barrierCmds;
       sumObj["total_dma_bytes"] = totalDmaBytes;
       sumObj["total_cube_flops"] = totalCubeFlops;

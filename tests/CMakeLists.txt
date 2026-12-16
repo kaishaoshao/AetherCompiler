@@ -109,6 +109,11 @@ if(FILECHECK_BIN)
   )
 
   add_test(
+    NAME mlir_conv_aether_collective_and_npu_cluster_noc
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_collective_and_npu_cluster_noc.mlir --aether-to-linalg --aether-emit-npu-cmdstream='target=generic-npu-sram256k num-cores=4 noc-bw-gbs=256 noc-topology=ring' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_collective_and_npu_cluster_noc.mlir"
+  )
+
+  add_test(
     NAME mlir_conv_aether_to_linalg_full_llm
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_to_linalg_full_llm.mlir"
   )

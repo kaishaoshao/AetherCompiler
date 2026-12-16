@@ -58,6 +58,10 @@ def compile_aetherbc_to_npu_cmdstream(
     enable_microkernel: bool = False,
     enable_tier_spill: bool = True,
     max_unrolled_tiles: int = 4096,
+    num_cores: int = 1,
+    noc_bw_gbs: float = 256.0,
+    noc_latency_cycles: int = 40,
+    noc_topology: str = "ring",
 ) -> dict:
     """Compile frozen `.aetherbc` directly to a hardware-agnostic NPU Command Stream JSON."""
     bc_path = Path(bc_path)
@@ -109,7 +113,7 @@ def compile_aetherbc_to_npu_cmdstream(
         str(buf_path),
         f"--aether-dma-staging={tgt_opt} materialize-copies=false",
         f"--aether-static-memory-plan={tgt_opt} enable-tier-spill={spill_str}",
-        f"--aether-emit-npu-cmdstream={tgt_opt} enable-pingpong={pp_str} max-unrolled-tiles={int(max_unrolled_tiles)} output-json={cmd_json_path}",
+        f"--aether-emit-npu-cmdstream={tgt_opt} enable-pingpong={pp_str} max-unrolled-tiles={int(max_unrolled_tiles)} num-cores={int(num_cores)} noc-bw-gbs={float(noc_bw_gbs)} noc-latency-cycles={int(noc_latency_cycles)} noc-topology={noc_topology} output-json={cmd_json_path}",
         "-o",
         str(npu_mlir_path),
     ]
@@ -196,6 +200,21 @@ def _cmd_duration_cycles(cmd: dict, target: dict, clock_ghz: float, ddr_ws_bytes
         mem_cyc = math.ceil((rbytes + wbytes) / max(4.0, eff_bw))
         return max(1, sram_lat + max(comp_cyc, mem_cyc))
 
+    if opcode in ("NOC_ALLREDUCE", "NOC_ALLGATHER", "NOC_ALLTOALL"):
+        p = max(2, int(cmd.get("lanes", target.get("cluster_cores", 2))))
+        nbytes = int(cmd.get("bytes", 0))
+        topo = cmd.get("topology", target.get("noc_topology", "ring"))
+        noc_bw = max(8.0, float(target.get("noc_bw_gbs", 256.0))) / clock_ghz
+        alpha = max(1, int(target.get("noc_latency_cycles", 40)))
+        if opcode == "NOC_ALLREDUCE":
+            if topo == "tree":
+                steps = max(1, int(math.ceil(math.log2(p))))
+                return max(1, 2 * steps * alpha + math.ceil(2.0 * steps * nbytes / noc_bw))
+            # Optimal Ring AllReduce (Reduce-Scatter + AllGather)
+            return max(1, 2 * (p - 1) * alpha + math.ceil((2.0 * (p - 1) / p) * nbytes / noc_bw))
+        # Ring AllGather / AllToAll
+        return max(1, (p - 1) * alpha + math.ceil(((p - 1) / p) * nbytes / noc_bw))
+
     if opcode == "SYNC_BARRIER":
         return 1
 
@@ -225,10 +244,10 @@ def simulate_npu_cmdstream(
     ddr_ws_bytes = int(mem_plan.get("ddr_workspace_bytes", 0))
     commands = data.get("commands", [])
 
-    engine_free: dict[str, int] = {"DMA": 0, "CUBE": 0, "VPU": 0, "CTRL": 0}
+    engine_free: dict[str, int] = {"DMA": 0, "CUBE": 0, "VPU": 0, "NOC": 0, "CTRL": 0}
     event_done: dict[int, int] = {0: 0}
 
-    intervals: dict[str, list[tuple[int, int]]] = {"DMA": [], "CUBE": [], "VPU": [], "CTRL": []}
+    intervals: dict[str, list[tuple[int, int]]] = {"DMA": [], "CUBE": [], "VPU": [], "NOC": [], "CTRL": []}
     records: list[dict] = []
 
     for cmd in commands:
@@ -277,6 +296,7 @@ def simulate_npu_cmdstream(
     dma_busy = sum(e - s for s, e in _merge_intervals(intervals["DMA"]))
     cube_busy = sum(e - s for s, e in _merge_intervals(intervals["CUBE"]))
     vpu_busy = sum(e - s for s, e in _merge_intervals(intervals["VPU"]))
+    noc_busy = sum(e - s for s, e in _merge_intervals(intervals["NOC"]))
     compute_merged = _merge_intervals(intervals["CUBE"] + intervals["VPU"])
     overlap_cycles = _interval_overlap_cycles(intervals["DMA"], compute_merged)
 
@@ -289,6 +309,7 @@ def simulate_npu_cmdstream(
     dma_util = 100.0 * dma_busy / total_cycles
     cube_util = 100.0 * cube_busy / total_cycles
     vpu_util = 100.0 * vpu_busy / total_cycles
+    noc_util = 100.0 * noc_busy / total_cycles
     dma_hidden_pct = 100.0 * overlap_cycles / max(1, dma_busy) if dma_busy > 0 else 0.0
 
     if dma_busy >= cube_busy and dma_busy >= vpu_busy:
@@ -311,10 +332,14 @@ def simulate_npu_cmdstream(
         "dma_busy_cycles": dma_busy,
         "cube_busy_cycles": cube_busy,
         "vpu_busy_cycles": vpu_busy,
+        "noc_busy_cycles": noc_busy,
         "overlap_cycles": overlap_cycles,
         "dma_util_pct": dma_util,
         "cube_util_pct": cube_util,
         "vpu_util_pct": vpu_util,
+        "noc_util_pct": noc_util,
+        "cluster_cores": int(target.get("cluster_cores", 1)),
+        "noc_topology": target.get("noc_topology", "ring"),
         "dma_hidden_pct": dma_hidden_pct,
         "achieved_tflops": achieved_tflops,
         "effective_bw_gbs": effective_bw_gbs,
@@ -339,7 +364,7 @@ def export_chrome_trace(
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    tid_map = {"DMA": 1, "CUBE": 2, "VPU": 3, "CTRL": 4}
+    tid_map = {"DMA": 1, "CUBE": 2, "VPU": 3, "CTRL": 4, "NOC": 5}
     cname_map = {
         "DMA_LOAD_2D": "thread_state_iowait",
         "DMA_STORE_2D": "rail_load",
@@ -347,6 +372,9 @@ def export_chrome_trace(
         "GEMM_TILE": "good",
         "VPU_OP": "rail_animation",
         "SYNC_BARRIER": "terrible",
+        "NOC_ALLREDUCE": "bad",
+        "NOC_ALLGATHER": "olive",
+        "NOC_ALLTOALL": "yellow",
     }
 
     events: list[dict] = [
@@ -355,6 +383,7 @@ def export_chrome_trace(
         {"name": "thread_name", "ph": "M", "pid": 1, "tid": 2, "args": {"name": f"02_CUBE_ENGINE ({cmdstream['target'].get('cube_engine_id', 'CUBE')})"}},
         {"name": "thread_name", "ph": "M", "pid": 1, "tid": 3, "args": {"name": f"03_VPU_ENGINE ({cmdstream['target'].get('vpu_engine_id', 'VPU')})"}},
         {"name": "thread_name", "ph": "M", "pid": 1, "tid": 4, "args": {"name": "04_CTRL_SYNC (Barriers)"}},
+        {"name": "thread_name", "ph": "M", "pid": 1, "tid": 5, "args": {"name": "05_NOC_COLLECTIVE (On-Chip Ring/Tree NoC)"}},
     ]
 
     us_per_cycle = 1.0 / (clock_ghz * 1000.0)  # 1 cycle @ 1 GHz = 0.001 us (1 ns)
@@ -400,7 +429,7 @@ def format_ascii_timeline(sim_result: dict, width: int = 64) -> str:
     total = max(1, int(sim_result["total_cycles"]))
     recs = sim_result.get("records", [])
     rows = []
-    for eng, ch in (("DMA", "="), ("CUBE", "#"), ("VPU", "+")):
+    for eng, ch in (("DMA", "="), ("CUBE", "#"), ("VPU", "+"), ("NOC", "*")):
         buf = ["."] * width
         for r in recs:
             if r["engine"] != eng:

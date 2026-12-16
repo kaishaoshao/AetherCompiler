@@ -105,3 +105,28 @@ def test_npu_3chip_dse_scaling_and_bottleneck_shift(tmp_path: Path):
     # ViT-Tiny and Whisper-Tiny fit 100% in DC-2MB SRAM with zero DDR workspace spill
     assert res["dse"]["ViT-Tiny (seq=197)"]["DC-2MB"]["ddr_kb"] == 0.0
     assert res["dse"]["Whisper-Tiny (seq=64)"]["DC-2MB"]["ddr_kb"] == 0.0
+
+
+@pytest.mark.skipif(not _has_mlir_tools(), reason="aether-opt or mlir-opt unavailable")
+def test_npu_cluster_noc_collectives_and_8core_scaling(tmp_path: Path):
+    """Verify explicit AllReduce/AllToAll -> NOC engine, 05_NOC_COLLECTIVE Chrome Trace, and 1C->8C scaling."""
+    if str(RV_DIR) not in sys.path:
+        sys.path.insert(0, str(RV_DIR))
+    from benchmark_npu_cluster_noc import run_npu_cluster_noc_suite
+
+    res = run_npu_cluster_noc_suite(trace_dir=tmp_path / "cluster_traces")
+    coll = res["explicit_collectives"]
+    assert coll["tp2"]["noc_busy_cycles"] > 0
+    assert coll["ep4"]["noc_busy_cycles"] > 0
+
+    trace = json.loads(Path(coll["tp_trace"]).read_text(encoding="utf-8"))
+    meta_names = {e["args"]["name"] for e in trace["traceEvents"] if e.get("ph") == "M" and e.get("name") == "thread_name"}
+    assert any("NOC_COLLECTIVE" in n for n in meta_names)
+    assert any(e.get("cat") == "NOC" for e in trace["traceEvents"])
+
+    sc = res["cluster_scaling"]
+    assert sc["DC-2MB"]["8c_ring"]["speedup"] >= 3.0
+    assert sc["Mid-256K"]["8c_ring"]["speedup"] >= 2.0
+    # Latency vs Bandwidth crossover: Tree beats Ring on 512 GB/s DC NoC, Ring beats Tree on 128 GB/s Mid NoC!
+    assert sc["DC-2MB"]["8c_tree"]["noc_busy_cycles"] < sc["DC-2MB"]["8c_ring"]["noc_busy_cycles"]
+    assert sc["Mid-256K"]["8c_ring"]["noc_busy_cycles"] < sc["Mid-256K"]["8c_tree"]["noc_busy_cycles"]

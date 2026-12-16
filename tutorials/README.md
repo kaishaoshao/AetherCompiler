@@ -46,7 +46,7 @@
 
 ---
 
-## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch23 + 附录）
+## 卷四 · 前沿异构、商业契约硬化与中后端对接模板（Ch11–Ch24 + 附录）
 
 | 章节 | 内容与核心产物 | 状态 |
 | :---: | :--- | :---: |
@@ -63,4 +63,5 @@
 | **Ch21** | [零物化 FP8 融合、`(M, K, N)` 微核、L0 动态符号零 Malloc 与 NPU DMA 双缓冲（5 真实模型实测）](ch21-fused-dequant-microkernel-and-dma-staging/README.md) | `[已验证]` |
 | **Ch22** | [面向未来自研 NPU 的命令流 Codegen 骨架、周期精确多引擎仿真与 Chrome Tracing 协同设计（3 档芯片 DSE）](ch22-npu-cmdstream-and-cycle-accurate-sim/README.md) | `[已验证]` |
 | **Ch23** | [真实 28 层 `Qwen3-0.6B` 零 Malloc RISC-V 自回归生成 + 32 专家 `Granite` MoE 与 O(1) `Mamba-130M` SSM 双后端实测](ch23-qwen3-28l-riscv-generation-and-moe-ssm/README.md) | `[已验证]` |
+| **Ch24** | [手写 RVV 1.0 微核、裸机多核 `clone()` 并行、28 层 `Qwen3-0.6B-FP8` 自回归与多核 NPU Cluster + NoC 仿真](ch24-rvv-microkernel-fp8-28l-and-npu-cluster-noc/README.md) | `[已验证]` |
 | **附录 A** | [工程师 30 分钟扩展速查手册（新模型 / 新算子 / 新 Pass / 新 NPU 后端 SOP）](APPENDIX_A_NEW_MODEL_PLAYBOOK.md) | `[已验证]` |

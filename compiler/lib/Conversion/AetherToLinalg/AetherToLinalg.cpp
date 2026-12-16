@@ -1179,6 +1179,146 @@ struct LowerUnaryMathOp : public ConversionPattern {
   }
 };
 
+struct LowerAllReduceOp : public OpConversionPattern<aether::AllReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::AllReduceOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto inputs = adaptor.getOperands();
+    if (inputs.empty()) return failure();
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult(0).getType()));
+    int64_t rank = outTy.getRank();
+    Location loc = op.getLoc();
+    Value init = createEmptyLike(rewriter, loc, outTy, inputs[0]);
+    auto idMap = rewriter.getMultiDimIdentityMap(rank);
+    SmallVector<AffineMap> maps(inputs.size() + 1, idMap);
+    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+    StringRef redOp = op.getReduceOp();
+    auto gen = rewriter.create<linalg::GenericOp>(
+        loc, outTy, inputs, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value acc = args[0];
+          for (size_t i = 1; i < inputs.size(); ++i) {
+            if (redOp == "max")
+              acc = nb.create<arith::MaximumFOp>(nloc, acc, args[i]);
+            else
+              acc = nb.create<arith::AddFOp>(nloc, acc, args[i]);
+          }
+          nb.create<linalg::YieldOp>(nloc, acc);
+        });
+    int64_t numel = 1;
+    for (int64_t d : outTy.getShape()) numel *= (d == ShapedType::kDynamic ? 16 : std::max<int64_t>(1, d));
+    int64_t eb = std::max<int64_t>(1, (outTy.getElementType().getIntOrFloatBitWidth() + 7) / 8);
+    gen->setAttr("aether.collective_kind", rewriter.getStringAttr("all_reduce"));
+    gen->setAttr("aether.collective_reduce_op", rewriter.getStringAttr(redOp));
+    gen->setAttr("aether.collective_lanes", rewriter.getI64IntegerAttr(static_cast<int64_t>(inputs.size())));
+    gen->setAttr("aether.collective_bytes", rewriter.getI64IntegerAttr(numel * eb));
+    SmallVector<Value> repl(op.getNumResults(), gen.getResult(0));
+    rewriter.replaceOp(op, repl);
+    return success();
+  }
+};
+
+struct LowerAllGatherOp : public OpConversionPattern<aether::AllGatherOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::AllGatherOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto inputs = adaptor.getOperands();
+    if (inputs.empty()) return failure();
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult(0).getType()));
+    auto in0Ty = cast<RankedTensorType>(inputs[0].getType());
+    int64_t rank = outTy.getRank();
+    int64_t axis = op.getAxis();
+    if (axis < 0) axis += rank;
+    Location loc = op.getLoc();
+
+    SmallVector<Value> dynDims;
+    for (int64_t d = 0; d < rank; ++d) {
+      if (outTy.isDynamicDim(d))
+        dynDims.push_back(rewriter.create<tensor::DimOp>(loc, inputs[0], d));
+    }
+    Value init = rewriter.create<tensor::EmptyOp>(loc, outTy, dynDims);
+    Value chunkSize = in0Ty.isDynamicDim(axis)
+                          ? Value(rewriter.create<tensor::DimOp>(loc, inputs[0], axis))
+                          : Value(rewriter.create<arith::ConstantIndexOp>(loc, in0Ty.getDimSize(axis)));
+    auto idMap = rewriter.getMultiDimIdentityMap(rank);
+    SmallVector<AffineMap> maps{idMap};
+    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+    auto gen = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ValueRange{}, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          SmallVector<Value> idxs;
+          for (int64_t d = 0; d < rank; ++d)
+            idxs.push_back(nb.create<linalg::IndexOp>(nloc, d));
+          Value lane = nb.create<arith::DivUIOp>(nloc, idxs[axis], chunkSize);
+          Value localAx = nb.create<arith::RemUIOp>(nloc, idxs[axis], chunkSize);
+          idxs[axis] = localAx;
+          Value val = nb.create<tensor::ExtractOp>(nloc, inputs[0], idxs);
+          for (size_t l = 1; l < inputs.size(); ++l) {
+            Value cL = nb.create<arith::ConstantIndexOp>(nloc, static_cast<int64_t>(l));
+            Value isL = nb.create<arith::CmpIOp>(nloc, arith::CmpIPredicate::eq, lane, cL);
+            Value vL = nb.create<tensor::ExtractOp>(nloc, inputs[l], idxs);
+            val = nb.create<arith::SelectOp>(nloc, isL, vL, val);
+          }
+          nb.create<linalg::YieldOp>(nloc, val);
+        });
+    int64_t numel = 1;
+    for (int64_t d : outTy.getShape()) numel *= (d == ShapedType::kDynamic ? 16 : std::max<int64_t>(1, d));
+    int64_t eb = std::max<int64_t>(1, (outTy.getElementType().getIntOrFloatBitWidth() + 7) / 8);
+    gen->setAttr("aether.collective_kind", rewriter.getStringAttr("all_gather"));
+    gen->setAttr("aether.collective_lanes", rewriter.getI64IntegerAttr(static_cast<int64_t>(inputs.size())));
+    gen->setAttr("aether.collective_bytes", rewriter.getI64IntegerAttr(numel * eb));
+    SmallVector<Value> repl(op.getNumResults(), gen.getResult(0));
+    rewriter.replaceOp(op, repl);
+    return success();
+  }
+};
+
+struct LowerAllToAllOp : public OpConversionPattern<aether::AllToAllOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::AllToAllOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto inputs = adaptor.getOperands();
+    if (inputs.empty()) return failure();
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult(0).getType()));
+    int64_t rank = outTy.getRank();
+    Location loc = op.getLoc();
+    Value init = createEmptyLike(rewriter, loc, outTy, inputs[0]);
+    auto idMap = rewriter.getMultiDimIdentityMap(rank);
+    SmallVector<AffineMap> maps(inputs.size() + 1, idMap);
+    SmallVector<utils::IteratorType> iters(rank, utils::IteratorType::parallel);
+    int64_t numLanes = static_cast<int64_t>(inputs.size());
+    int64_t dim0 = outTy.isDynamicDim(0) ? numLanes : std::max<int64_t>(numLanes, outTy.getDimSize(0));
+    int64_t chunk = std::max<int64_t>(1, dim0 / numLanes);
+    Value cChunk = rewriter.create<arith::ConstantIndexOp>(loc, chunk);
+    // True multi-lane chunk routing across all N lanes (never folded away by canonicalize!)
+    auto gen = rewriter.create<linalg::GenericOp>(
+        loc, outTy, inputs, ValueRange{init}, maps, iters,
+        [&](OpBuilder &nb, Location nloc, ValueRange args) {
+          Value i0 = nb.create<linalg::IndexOp>(nloc, 0);
+          Value srcLane = nb.create<arith::DivUIOp>(nloc, i0, cChunk);
+          Value val = args[0];
+          for (size_t l = 1; l < inputs.size(); ++l) {
+            Value cL = nb.create<arith::ConstantIndexOp>(nloc, static_cast<int64_t>(l));
+            Value isL = nb.create<arith::CmpIOp>(nloc, arith::CmpIPredicate::eq, srcLane, cL);
+            val = nb.create<arith::SelectOp>(nloc, isL, args[l], val);
+          }
+          nb.create<linalg::YieldOp>(nloc, val);
+        });
+    int64_t numel = 1;
+    for (int64_t d : outTy.getShape()) numel *= (d == ShapedType::kDynamic ? 16 : std::max<int64_t>(1, d));
+    int64_t eb = std::max<int64_t>(1, (outTy.getElementType().getIntOrFloatBitWidth() + 7) / 8);
+    gen->setAttr("aether.collective_kind", rewriter.getStringAttr("all_to_all"));
+    gen->setAttr("aether.collective_lanes", rewriter.getI64IntegerAttr(numLanes));
+    gen->setAttr("aether.collective_bytes", rewriter.getI64IntegerAttr(numel * eb));
+    SmallVector<Value> repl(op.getNumResults(), gen.getResult(0));
+    rewriter.replaceOp(op, repl);
+    return success();
+  }
+};
+
 struct LowerSoftplusCustomOp : public OpConversionPattern<aether::CustomOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -2005,7 +2145,7 @@ struct ConvertAetherToLinalgPass
                  LowerBroadcastToOp, LowerSliceOp, LowerRMSNormOp,
                  LowerMatmulOp, LowerGroupedMatmulOp,
                  LowerQuantDequantizeOp, LowerTransposeOp,
-                 LowerSoftplusCustomOp, LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
+                 LowerAllReduceOp, LowerAllGatherOp, LowerAllToAllOp, LowerSoftplusCustomOp, LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
                  LowerReshapeOp, LowerConcatOp>(converter, ctx);
     for (StringRef uOp : {"aether.neg", "aether.exp", "aether.sqrt", "aether.tanh", "aether.sigmoid", "aether.gelu"})
       patterns.add<LowerUnaryMathOp>(converter, ctx, uOp);
