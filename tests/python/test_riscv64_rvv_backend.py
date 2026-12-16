@@ -719,3 +719,33 @@ def test_riscv64_real_qwen3_28l_fp8_generate_if_downloaded():
     assert res["rv_gen_ids"] == res["pt_gen_ids"]
     assert res["cos_sim"] > 0.999999
     assert res["layers_mb"] < 460.0
+
+
+@pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
+def test_riscv64_live_rvv10_outlined_ukernel_and_vla_qemu():
+    """Verify MLIR --aether-outline-rvv-microkernel LIVE execution on QEMU 8.2.2 RVV 1.0:
+    1. SwiGLU MLP across Scalar, Scalar UKernel, RVV Auto-Vec, RVV Outlined UKernel + VLA VLEN=128/256/512.
+    2. Live RVV 1.0 execution of handwritten FP8 E4M3FN microkernel (normal + subnormal).
+    3. Real 60MB Qwen3-0.6B Layer-0 LIVE on QEMU 8.2.2 RVV 1.0 (when local weights + torch/safetensors exist).
+    """
+    if str(REPO_ROOT / "midend-riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    import benchmark_live_rvv_ukernel as blru
+    import subprocess
+    from run_riscv_qemu import _find_qemu_riscv64
+
+    ver = subprocess.check_output([_find_qemu_riscv64(), "--version"], text=True)
+    # Require QEMU >= 7.2 for live RVV 1.0 -cpu rv64,v=true
+    import re as _re
+    m = _re.search(r"version\s+(\d+)\.(\d+)", ver)
+    if not m or (int(m.group(1)), int(m.group(2))) < (7, 2):
+        pytest.skip(f"RVV 1.0 live execution requires QEMU >= 7.2 (found: {ver.splitlines()[0]})")
+
+    res = blru.main()
+    assert res["swiglu"]["rv64gcv_ukernel"]["ukernel_calls"] == 3
+    assert res["swiglu"]["rv64gcv_ukernel"]["cos"] > 0.999999
+    assert all(d < 1e-4 for d in res["swiglu"]["vla_diffs"].values())
+    assert res["fp8_rvv"]["cos"] > 0.999999
+    if res["qwen3_live_rvv"] is not None:
+        assert res["qwen3_live_rvv"]["RV64GCV Outlined UKernel"]["ukernel_calls"] == 7
+        assert res["qwen3_live_rvv"]["RV64GCV Outlined UKernel"]["cos"] > 0.999999

@@ -93,3 +93,14 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/le
   ```
 
 详见 [第 24 章教程](../tutorials/ch24-rvv-microkernel-fp8-28l-and-npu-cluster-noc/README.md)。
+## Route 2：MLIR 自动外提手写 RVV 1.0 微核（`--outline-ukernel`）与 QEMU 8.2.2 RVV 1.0 真指令实跑
+
+- **自动外提 Pass（`--aether-outline-rvv-microkernel`）**：在 `compile_bc_to_riscv.py` 中传入 `--outline-ukernel`（或 `outline_ukernel=True`），自动将全图行主序 FP32 `linalg.matmul` 与 L1 分块 `(M, K, N)` 收缩 `linalg.generic` 原地替换为 `func.call @aether_ukernel_gemm_f32`（`llvm.emit_c_interface`），链接 `runtime/rvv_microkernel.c` 中的手写 RVV 1.0 `Mr=4 × Nr=2*VL` 步长累加微核（`RV64GC` 下自动降级为 `Mr=4 × Nr=4` 标量微核）。
+- **QEMU 8.2.2 RVV 1.0 自动执行**：`run_riscv_qemu.py` 自动优先使用 `~/.local/bin/qemu-riscv64`（8.2.2 静态版），对 `rv64gcv` 自动附加 `-cpu rv64,v=true,vlen=<N>`，支持同一份 `zvl128b` ELF 跨 `VLEN=128 / 256 / 512` 零重编译 VLA 实跑。
+- **一键运行 SwiGLU + VLA + FP8 RVV 1.0 + 真实 60 MB `Qwen3-0.6B` Layer-0 四路真指令基准**：
+  ```bash
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
+    /home/kaikai/work/venv-ta/bin/python -B midend-riscv/benchmark_live_rvv_ukernel.py
+  ```
+
+详见 [第 25 章教程](../tutorials/ch25-mlir-rvv-ukernel-outlining-and-qemu-rvv10/README.md)。

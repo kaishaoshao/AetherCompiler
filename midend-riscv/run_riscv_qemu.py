@@ -69,6 +69,16 @@ def _parse_mem_telemetry(stderr_bytes: bytes) -> dict[str, int]:
     }
 
 
+def _find_qemu_riscv64() -> str:
+    local_q = Path.home() / ".local" / "bin" / "qemu-riscv64"
+    if local_q.is_file():
+        return str(local_q)
+    found = shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")
+    if found:
+        return found
+    raise FileNotFoundError("qemu-riscv64 not found in PATH or ~/.local/bin")
+
+
 def run_riscv_elf(
     runtime_abi_path: str | Path,
     user_inputs: Sequence[np.ndarray],
@@ -81,7 +91,7 @@ def run_riscv_elf(
 ) -> list[np.ndarray]:
     """Execute a compiled static RISC-V 64-bit ELF inside `qemu-riscv64` via binary stdin/stdout."""
     abi = json.loads(Path(runtime_abi_path).read_text(encoding="utf-8"))
-    qemu = qemu_bin or shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")
+    qemu = qemu_bin or _find_qemu_riscv64()
     if not qemu:
         raise FileNotFoundError("qemu-riscv64 not found in PATH")
 

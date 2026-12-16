@@ -243,6 +243,7 @@ def compile_aetherbc_to_riscv(
     sym_upper_bounds: str | None = None,
     dma_staging: bool = False,
     dma_materialize_copies: bool = False,
+    outline_ukernel: bool = False,
     aether_opt: str | None = None,
 ) -> dict:
     """Compile frozen `.aetherbc` into a static RISC-V 64-bit ELF (`rv64gc` or `rv64gcv`)."""
@@ -300,6 +301,7 @@ def compile_aetherbc_to_riscv(
         "workspace_num_buffers": 0,
         "workspace_fits_sram": None,
         "remaining_dynamic_allocs": None,
+        "outlined_ukernel_calls": 0,
     }
     if static_plan:
         buf_mlir_path = out_root / f"{stem}.bufferized.mlir"
@@ -335,6 +337,8 @@ def compile_aetherbc_to_riscv(
                 dma_opts.append(f"target={target_profile}")
             dma_opts.append(f"materialize-copies={'true' if dma_materialize_copies else 'false'}")
             plan_cmd.append(f"--aether-dma-staging={' '.join(dma_opts)}")
+        if outline_ukernel:
+            plan_cmd.append("--aether-outline-rvv-microkernel")
         res_plan = subprocess.run(
             plan_cmd,
             capture_output=True,
@@ -364,6 +368,7 @@ def compile_aetherbc_to_riscv(
         mf = re.search(r"aether\.workspace_fits_sram\s*=\s*(true|false)", res_plan.stdout)
         ws_meta["workspace_fits_sram"] = (mf.group(1) == "true") if mf else None
         ws_meta["remaining_dynamic_allocs"] = len(re.findall(r"\bmemref\.alloc\b", res_plan.stdout))
+        ws_meta["outlined_ukernel_calls"] = _extract_i64("outlined_ukernel_calls", 0)
         abi.update(ws_meta)
 
         mlir_stage2b = [
@@ -398,6 +403,19 @@ def compile_aetherbc_to_riscv(
                 "--buffer-deallocation-pipeline",
                 "--convert-bufferization-to-memref",
             ])
+        if outline_ukernel:
+            buf_only_path = out_root / f"{stem}.buf_uk.mlir"
+            subprocess.run(mlir_stage2 + ["-o", str(buf_only_path)], check=True)
+            res_uk = subprocess.run(
+                [aether_opt_bin, str(buf_only_path), "--aether-outline-rvv-microkernel"],
+                check=True, capture_output=True, text=True,
+            )
+            uk_mlir_path = out_root / f"{stem}.uk.mlir"
+            uk_mlir_path.write_text(res_uk.stdout, encoding="utf-8")
+            um = re.search(r"aether\.outlined_ukernel_calls\s*=\s*(\d+)", res_uk.stdout)
+            if um:
+                abi["outlined_ukernel_calls"] = int(um.group(1))
+            mlir_stage2 = [mlir_opt_bin, str(uk_mlir_path)]
         mlir_stage2.extend([
             "--convert-linalg-to-loops",
             "--expand-strided-metadata",
@@ -457,6 +475,7 @@ def compile_aetherbc_to_riscv(
             str(obj_path),
             str(harness_c),
             str(RT_C),
+            *([str(RV_DIR / "runtime" / "rvv_microkernel.c")] if outline_ukernel else []),
             "-o",
             str(elf_path),
         ],
@@ -465,7 +484,7 @@ def compile_aetherbc_to_riscv(
 
     # Inspect disassembly for RVV 1.0 vector instruction telemetry
     dis = subprocess.check_output(
-        [objdump_bin, "-d", "--mattr=+v" if arch == "rv64gcv" else "--mattr=+m,+a,+f,+d,+c", str(obj_path)],
+        [objdump_bin, "-d", "--mattr=+v" if arch == "rv64gcv" else "--mattr=+m,+a,+f,+d,+c", str(elf_path if outline_ukernel else obj_path)],
         text=True,
     )
     rvv_ops = [

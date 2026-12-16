@@ -135,3 +135,140 @@ void aether_rvv_fp8_e4m3_gemv_block128(const float *__restrict__ x,
   }
 }
 #endif // __riscv_vector
+
+
+//===----------------------------------------------------------------------===//
+// MLIR UKernel Outlining Bridge (`--aether-outline-rvv-microkernel`)
+//
+// 兼容任意行主序 stride（含顶层连续 memref 与 L1 分块 `memref.subview`），
+// 执行标准 MLIR `linalg.matmul` 语义 `C += A * B`：
+//   - 当目标为 `-march=rv64gcv` 时自动调度手写 RVV 1.0 `Mr=4 x Nr=2*VL` 微核；
+//   - 当目标为 `-march=rv64gc` 时自动回退至 `Mr=4 x Nr=4` 标量寄存器分块微核。
+//===----------------------------------------------------------------------===//
+
+typedef struct {
+  float *allocated;
+  float *aligned;
+  int64_t offset;
+  int64_t sizes[2];
+  int64_t strides[2];
+} AetherMemRef2DF32;
+
+#if defined(__riscv_vector)
+void aether_rvv_gemm_f32_mr4_strided_acc(const float *__restrict__ A, int64_t lda,
+                                         const float *__restrict__ B, int64_t ldb,
+                                         float *__restrict__ C, int64_t ldc,
+                                         int64_t M, int64_t N, int64_t K) {
+  int64_t m = 0;
+  for (; m + 4 <= M; m += 4) {
+    for (int64_t n = 0; n < N; ) {
+      size_t vl = __riscv_vsetvl_e32m2((size_t)(N - n));
+      vfloat32m2_t c0 = __riscv_vle32_v_f32m2(C + (m + 0) * ldc + n, vl);
+      vfloat32m2_t c1 = __riscv_vle32_v_f32m2(C + (m + 1) * ldc + n, vl);
+      vfloat32m2_t c2 = __riscv_vle32_v_f32m2(C + (m + 2) * ldc + n, vl);
+      vfloat32m2_t c3 = __riscv_vle32_v_f32m2(C + (m + 3) * ldc + n, vl);
+
+      const float *a0 = A + (m + 0) * lda;
+      const float *a1 = A + (m + 1) * lda;
+      const float *a2 = A + (m + 2) * lda;
+      const float *a3 = A + (m + 3) * lda;
+      const float *bp = B + n;
+
+      for (int64_t k = 0; k < K; ++k) {
+        vfloat32m2_t vb = __riscv_vle32_v_f32m2(bp, vl);
+        c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], vb, vl);
+        c1 = __riscv_vfmacc_vf_f32m2(c1, a1[k], vb, vl);
+        c2 = __riscv_vfmacc_vf_f32m2(c2, a2[k], vb, vl);
+        c3 = __riscv_vfmacc_vf_f32m2(c3, a3[k], vb, vl);
+        bp += ldb;
+      }
+
+      __riscv_vse32_v_f32m2(C + (m + 0) * ldc + n, c0, vl);
+      __riscv_vse32_v_f32m2(C + (m + 1) * ldc + n, c1, vl);
+      __riscv_vse32_v_f32m2(C + (m + 2) * ldc + n, c2, vl);
+      __riscv_vse32_v_f32m2(C + (m + 3) * ldc + n, c3, vl);
+      n += (int64_t)vl;
+    }
+  }
+  for (; m < M; ++m) {
+    for (int64_t n = 0; n < N; ) {
+      size_t vl = __riscv_vsetvl_e32m2((size_t)(N - n));
+      vfloat32m2_t c0 = __riscv_vle32_v_f32m2(C + m * ldc + n, vl);
+      const float *a0 = A + m * lda;
+      const float *bp = B + n;
+      for (int64_t k = 0; k < K; ++k) {
+        vfloat32m2_t vb = __riscv_vle32_v_f32m2(bp, vl);
+        c0 = __riscv_vfmacc_vf_f32m2(c0, a0[k], vb, vl);
+        bp += ldb;
+      }
+      __riscv_vse32_v_f32m2(C + m * ldc + n, c0, vl);
+      n += (int64_t)vl;
+    }
+  }
+}
+#else
+static void aether_rv64gc_gemm_f32_mr4x4_strided_acc(const float *__restrict__ A, int64_t lda,
+                                                     const float *__restrict__ B, int64_t ldb,
+                                                     float *__restrict__ C, int64_t ldc,
+                                                     int64_t M, int64_t N, int64_t K) {
+  int64_t m = 0;
+  for (; m + 4 <= M; m += 4) {
+    const float *a0 = A + (m + 0) * lda;
+    const float *a1 = A + (m + 1) * lda;
+    const float *a2 = A + (m + 2) * lda;
+    const float *a3 = A + (m + 3) * lda;
+    int64_t n = 0;
+    for (; n + 4 <= N; n += 4) {
+      float c00 = C[(m+0)*ldc+n+0], c01 = C[(m+0)*ldc+n+1], c02 = C[(m+0)*ldc+n+2], c03 = C[(m+0)*ldc+n+3];
+      float c10 = C[(m+1)*ldc+n+0], c11 = C[(m+1)*ldc+n+1], c12 = C[(m+1)*ldc+n+2], c13 = C[(m+1)*ldc+n+3];
+      float c20 = C[(m+2)*ldc+n+0], c21 = C[(m+2)*ldc+n+1], c22 = C[(m+2)*ldc+n+2], c23 = C[(m+2)*ldc+n+3];
+      float c30 = C[(m+3)*ldc+n+0], c31 = C[(m+3)*ldc+n+1], c32 = C[(m+3)*ldc+n+2], c33 = C[(m+3)*ldc+n+3];
+      const float *bp = B + n;
+      for (int64_t k = 0; k < K; ++k) {
+        float b0 = bp[0], b1 = bp[1], b2 = bp[2], b3 = bp[3];
+        float x0 = a0[k], x1 = a1[k], x2 = a2[k], x3 = a3[k];
+        c00 += x0*b0; c01 += x0*b1; c02 += x0*b2; c03 += x0*b3;
+        c10 += x1*b0; c11 += x1*b1; c12 += x1*b2; c13 += x1*b3;
+        c20 += x2*b0; c21 += x2*b1; c22 += x2*b2; c23 += x2*b3;
+        c30 += x3*b0; c31 += x3*b1; c32 += x3*b2; c33 += x3*b3;
+        bp += ldb;
+      }
+      C[(m+0)*ldc+n+0] = c00; C[(m+0)*ldc+n+1] = c01; C[(m+0)*ldc+n+2] = c02; C[(m+0)*ldc+n+3] = c03;
+      C[(m+1)*ldc+n+0] = c10; C[(m+1)*ldc+n+1] = c11; C[(m+1)*ldc+n+2] = c12; C[(m+1)*ldc+n+3] = c13;
+      C[(m+2)*ldc+n+0] = c20; C[(m+2)*ldc+n+1] = c21; C[(m+2)*ldc+n+2] = c22; C[(m+2)*ldc+n+3] = c23;
+      C[(m+3)*ldc+n+0] = c30; C[(m+3)*ldc+n+1] = c31; C[(m+3)*ldc+n+2] = c32; C[(m+3)*ldc+n+3] = c33;
+    }
+    for (; n < N; ++n) {
+      for (int64_t dm = 0; dm < 4; ++dm) {
+        float acc = C[(m + dm) * ldc + n];
+        const float *ap = A + (m + dm) * lda;
+        for (int64_t k = 0; k < K; ++k) acc += ap[k] * B[k * ldb + n];
+        C[(m + dm) * ldc + n] = acc;
+      }
+    }
+  }
+  for (; m < M; ++m) {
+    const float *ap = A + m * lda;
+    for (int64_t n = 0; n < N; ++n) {
+      float acc = C[m * ldc + n];
+      for (int64_t k = 0; k < K; ++k) acc += ap[k] * B[k * ldb + n];
+      C[m * ldc + n] = acc;
+    }
+  }
+}
+#endif
+
+void _mlir_ciface_aether_ukernel_gemm_f32(const AetherMemRef2DF32 *A,
+                                          const AetherMemRef2DF32 *B,
+                                          const AetherMemRef2DF32 *C) {
+  const float *a_ptr = A->aligned + A->offset;
+  const float *b_ptr = B->aligned + B->offset;
+  float *c_ptr = C->aligned + C->offset;
+  int64_t M = A->sizes[0], K = A->sizes[1], N = B->sizes[1];
+  int64_t lda = A->strides[0], ldb = B->strides[0], ldc = C->strides[0];
+#if defined(__riscv_vector)
+  aether_rvv_gemm_f32_mr4_strided_acc(a_ptr, lda, b_ptr, ldb, c_ptr, ldc, M, N, K);
+#else
+  aether_rv64gc_gemm_f32_mr4x4_strided_acc(a_ptr, lda, b_ptr, ldb, c_ptr, ldc, M, N, K);
+#endif
+}
