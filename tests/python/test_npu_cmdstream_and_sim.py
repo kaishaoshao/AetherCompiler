@@ -10,7 +10,8 @@ import sys
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RV_DIR = REPO_ROOT / "midend-riscv"
+NPU_DIR = REPO_ROOT / "backends" / "npu_sim"
+TARGETS_DIR = REPO_ROOT / "targets"
 
 
 def _has_mlir_tools() -> bool:
@@ -27,8 +28,8 @@ def test_npu_cmdstream_pingpong_speedup_and_chrome_trace_schema(tmp_path: Path):
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
 
-    if str(RV_DIR) not in sys.path:
-        sys.path.insert(0, str(RV_DIR))
+    if str(NPU_DIR) not in sys.path:
+        sys.path.insert(0, str(NPU_DIR))
     from npu_sim import compile_aetherbc_to_npu_cmdstream, format_ascii_timeline, simulate_npu_cmdstream
 
     dev = DeviceRef.CPU(0)
@@ -44,7 +45,7 @@ def test_npu_cmdstream_pingpong_speedup_and_chrome_trace_schema(tmp_path: Path):
     bc_path = tmp_path / "swiglu.aetherbc"
     CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc_path, opt_pipeline=True)
 
-    mid_json = RV_DIR / "targets" / "custom_npu_256k.json"
+    mid_json = TARGETS_DIR / "custom_npu_256k.json"
     cs_serial = compile_aetherbc_to_npu_cmdstream(bc_path, tmp_path / "serial", target_json=mid_json, enable_pingpong=False)
     cs_pp = compile_aetherbc_to_npu_cmdstream(bc_path, tmp_path / "pingpong", target_json=mid_json, enable_pingpong=True)
 
@@ -83,8 +84,8 @@ def test_npu_cmdstream_pingpong_speedup_and_chrome_trace_schema(tmp_path: Path):
 @pytest.mark.skipif(not _has_mlir_tools(), reason="aether-opt or mlir-opt unavailable")
 def test_npu_3chip_dse_scaling_and_bottleneck_shift(tmp_path: Path):
     """Run full 4-model x 3-chip DSE (Edge-128K vs Mid-256K vs DC-2MB) on frozen .aetherbc."""
-    if str(RV_DIR) not in sys.path:
-        sys.path.insert(0, str(RV_DIR))
+    if str(NPU_DIR) not in sys.path:
+        sys.path.insert(0, str(NPU_DIR))
     from benchmark_npu_dse import run_npu_dse_suite
 
     res = run_npu_dse_suite(trace_dir=tmp_path / "traces")
@@ -110,8 +111,8 @@ def test_npu_3chip_dse_scaling_and_bottleneck_shift(tmp_path: Path):
 @pytest.mark.skipif(not _has_mlir_tools(), reason="aether-opt or mlir-opt unavailable")
 def test_npu_cluster_noc_collectives_and_8core_scaling(tmp_path: Path):
     """Verify explicit AllReduce/AllToAll -> NOC engine, 05_NOC_COLLECTIVE Chrome Trace, and 1C->8C scaling."""
-    if str(RV_DIR) not in sys.path:
-        sys.path.insert(0, str(RV_DIR))
+    if str(NPU_DIR) not in sys.path:
+        sys.path.insert(0, str(NPU_DIR))
     from benchmark_npu_cluster_noc import run_npu_cluster_noc_suite
 
     res = run_npu_cluster_noc_suite(trace_dir=tmp_path / "cluster_traces")

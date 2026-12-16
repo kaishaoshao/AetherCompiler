@@ -33,6 +33,14 @@ include_directories(${PROJECT_BINARY_DIR}/compiler/include)
 add_definitions(${LLVM_DEFINITIONS})
 
 # ==============================================================================
+# 1.5 可插拔后端编译开关（中端 libAetherMidend 零依赖任何具体后端）
+# ==============================================================================
+option(AETHER_ENABLE_BACKEND_RISCV "Enable RISC-V / RVV 1.0 backend MLIR passes" ON)
+option(AETHER_ENABLE_BACKEND_NPU "Enable NPU Command Stream backend MLIR passes" ON)
+message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_RISCV=${AETHER_ENABLE_BACKEND_RISCV}")
+message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_NPU=${AETHER_ENABLE_BACKEND_NPU}")
+
+# ==============================================================================
 # 2. 编译 C++ MLIR 前端核心 (L0 AetherSH -> L1 Aether/Contract -> L2 AetherR -> L3 Transforms)
 # ==============================================================================
 add_subdirectory(compiler)

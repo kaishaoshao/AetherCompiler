@@ -28,7 +28,7 @@ jobs:
           .venv/bin/pip install --upgrade pip
           .venv/bin/pip install "scikit-build-core>=0.9" "nanobind>=2.0" numpy pytest
 
-      - name: Configure and build C++ MLIR-19 targets (Dialects, Passes, Conversion, _core)
+      - name: Configure and build C++ MLIR-19 targets (Dialects, Transforms, Midend, Backends, _core)
         run: |
           cmake -G Ninja -S . -B build \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -38,7 +38,7 @@ jobs:
             -DPython_EXECUTABLE="$(pwd)/.venv/bin/python3"
           cmake --build build -j"$(nproc)"
 
-      - name: Run CTest (29/29 FileCheck + C++ .aetherbc round-trip + AetherToLinalg)
+      - name: Run CTest (39/39 FileCheck + C++ .aetherbc round-trip + Midend & Pluggable Backends)
         run: ctest --test-dir build --output-on-failure
 
       - name: Editable install via scikit-build-core and verify aether-compile CLI
@@ -75,7 +75,7 @@ jobs:
           cmake -G Ninja -S . -B build-asan             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_C_COMPILER=clang-19             -DCMAKE_CXX_COMPILER=clang++-19             -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir             -DAETHER_BUILD_PYTHON=OFF             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan -j"$(nproc)"
 
-      - name: Run 29/29 CTest under ASan + UBSan (zero UAF/leak/UB)
+      - name: Run 39/39 CTest under ASan + UBSan (zero UAF/leak/UB)
         env:
           ASAN_OPTIONS: "allow_user_poisoning=0:detect_leaks=0:halt_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"

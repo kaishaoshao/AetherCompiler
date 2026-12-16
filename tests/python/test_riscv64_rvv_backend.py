@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEMO_SCRIPT = REPO_ROOT / "midend-riscv" / "demo_riscv_e2e.py"
+DEMO_SCRIPT = REPO_ROOT / "backends" / "riscv" / "demo_riscv_e2e.py"
 
 
 def _has_riscv_tools() -> bool:
@@ -62,9 +62,9 @@ def test_riscv64_tiled_matmul_parity_and_rvv_codegen(tmp_path: Path):
     from aether.dtype import DType, DeviceRef
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
-    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
+    from compile_riscv import compile_aetherbc_to_riscv
     from run_riscv_qemu import run_riscv_elf
 
     dev = DeviceRef.CPU(0)
@@ -121,9 +121,9 @@ def test_riscv64_structured_cond_and_while_qemu_e2e(tmp_path: Path):
     from aether.graph import Graph, TensorType, ops
     from aether.interpreter import AetherInterpreter, RefTensor
     from aether.nn import CompiledModel
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
-    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
+    from compile_riscv import compile_aetherbc_to_riscv
     from run_riscv_qemu import run_riscv_elf
 
     dev = DeviceRef.CPU(0)
@@ -238,9 +238,9 @@ def test_riscv64_min_peak_scheduler_and_dual_tier_npu_json_qemu(tmp_path: Path):
     from aether.dtype import DType, DeviceRef
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
-    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
+    from compile_riscv import compile_aetherbc_to_riscv
     from run_riscv_qemu import run_riscv_elf
 
     dev = DeviceRef.CPU(0)
@@ -318,8 +318,8 @@ def test_riscv64_real_qwen3_0_6b_layer0_if_downloaded():
     except ImportError:
         pytest.skip("torch/safetensors not installed in lightweight venv")
 
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import run_qwen3_0_6b_layer_riscv as q3
 
     res = q3.run_qwen3_layer0_riscv_e2e(
@@ -375,9 +375,9 @@ def test_riscv64_route_a_fused_deq_fp8_and_mkn_microkernel_qemu(tmp_path: Path):
     from aether.dtype import DType, DeviceRef
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
-    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
+    from compile_riscv import compile_aetherbc_to_riscv
     from run_riscv_qemu import run_riscv_elf
 
     m, k, n = 8, 256, 256
@@ -457,9 +457,9 @@ def test_riscv64_route_b_symbolic_dynamic_zero_malloc_and_dma_staging_qemu(tmp_p
     from aether.dtype import DType, DeviceRef
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
-    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
+    from compile_riscv import compile_aetherbc_to_riscv
     from run_riscv_qemu import run_riscv_elf
 
     dev = DeviceRef.CPU(0)
@@ -505,7 +505,7 @@ def test_riscv64_route_b_symbolic_dynamic_zero_malloc_and_dma_staging_qemu(tmp_p
     bc_dma = tmp_path / "route_b_dma.aetherbc"
     CompiledModel(g_dma.build_ir(run_pipeline=True)).export_aetherbc(bc_dma, opt_pipeline=True)
 
-    npu_json = REPO_ROOT / "midend-riscv" / "targets" / "custom_npu_256k.json"
+    npu_json = REPO_ROOT / "targets" / "custom_npu_256k.json"
     abi_dma = compile_aetherbc_to_riscv(
         bc_dma,
         tmp_path / "npu_dma",
@@ -554,8 +554,8 @@ def test_riscv64_multi_model_real_weights_if_downloaded():
     except ImportError:
         pytest.skip("torch/safetensors not installed in lightweight venv")
 
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import benchmark_multi_model_riscv as bmm
 
     res = bmm.main()
@@ -573,9 +573,9 @@ def test_riscv64_softplus_and_nested_while_ssm_qemu(tmp_path: Path):
     from aether.dtype import DType, DeviceRef
     from aether.graph import BufferType, Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
-    from compile_bc_to_riscv import compile_aetherbc_to_riscv
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
+    from compile_riscv import compile_aetherbc_to_riscv
     from run_riscv_qemu import run_riscv_elf
 
     dev = DeviceRef.CPU(0)
@@ -653,8 +653,8 @@ def test_riscv64_real_granite_moe_and_mamba_ssm_if_downloaded():
     except ImportError:
         pytest.skip("torch/safetensors not installed in lightweight venv")
 
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import benchmark_moe_and_ssm_riscv_npu as bms
 
     res = bms.main()
@@ -674,8 +674,8 @@ def test_riscv64_real_qwen3_28l_generate_if_downloaded():
     except ImportError:
         pytest.skip("torch/safetensors/tokenizers not installed in lightweight venv")
 
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import run_qwen3_28l_generate_riscv as q28
 
     res = q28.run_qwen3_28l_riscv_generate(max_new_tokens=3)
@@ -687,8 +687,8 @@ def test_riscv64_real_qwen3_28l_generate_if_downloaded():
 @pytest.mark.skipif(not _has_riscv_tools(), reason="LLVM-19 RISC-V tools or qemu-riscv64 unavailable")
 def test_riscv64_handwritten_rvv_microkernel_and_multicore_clone_qemu():
     """Verify handwritten RVV 1.0 microkernel ISA audit + live 1T/2T/4T clone() multi-core GEMM on qemu-riscv64."""
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import benchmark_rvv_microkernel_and_multicore as rmc
 
     res = rmc.main()
@@ -710,8 +710,8 @@ def test_riscv64_real_qwen3_28l_fp8_generate_if_downloaded():
     except ImportError:
         pytest.skip("torch/safetensors/tokenizers not installed in lightweight venv")
 
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import run_qwen3_28l_fp8_generate_riscv as q28fp8
 
     res = q28fp8.run_qwen3_28l_fp8_riscv_generate(max_new_tokens=2)
@@ -728,8 +728,8 @@ def test_riscv64_live_rvv10_outlined_ukernel_and_vla_qemu():
     2. Live RVV 1.0 execution of handwritten FP8 E4M3FN microkernel (normal + subnormal).
     3. Real 60MB Qwen3-0.6B Layer-0 LIVE on QEMU 8.2.2 RVV 1.0 (when local weights + torch/safetensors exist).
     """
-    if str(REPO_ROOT / "midend-riscv") not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT / "midend-riscv"))
+    if str(REPO_ROOT / "backends" / "riscv") not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / "backends" / "riscv"))
     import benchmark_live_rvv_ukernel as blru
     import subprocess
     from run_riscv_qemu import _find_qemu_riscv64

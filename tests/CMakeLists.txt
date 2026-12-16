@@ -99,24 +99,28 @@ if(FILECHECK_BIN)
   )
 
   add_test(
-    NAME mlir_conv_aether_emit_npu_cmdstream
-    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_emit_npu_cmdstream.mlir --aether-static-memory-plan='target=generic-npu-sram256k enable-tier-spill=true' --aether-emit-npu-cmdstream='target=generic-npu-sram256k enable-pingpong=true' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_emit_npu_cmdstream.mlir"
-  )
-
-  add_test(
     NAME mlir_conv_aether_softplus_and_nested_static_plan
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_softplus_and_nested_static_plan.mlir --aether-to-linalg --aether-static-memory-plan='target=generic-npu-sram256k' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_softplus_and_nested_static_plan.mlir"
   )
 
-  add_test(
-    NAME mlir_conv_aether_collective_and_npu_cluster_noc
-    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_collective_and_npu_cluster_noc.mlir --aether-to-linalg --aether-emit-npu-cmdstream='target=generic-npu-sram256k num-cores=4 noc-bw-gbs=256 noc-topology=ring' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_collective_and_npu_cluster_noc.mlir"
-  )
+  if(AETHER_ENABLE_BACKEND_NPU)
+    add_test(
+      NAME mlir_conv_aether_emit_npu_cmdstream
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_emit_npu_cmdstream.mlir --aether-static-memory-plan='target=generic-npu-sram256k enable-tier-spill=true' --aether-emit-npu-cmdstream='target=generic-npu-sram256k enable-pingpong=true' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_emit_npu_cmdstream.mlir"
+    )
 
+    add_test(
+      NAME mlir_conv_aether_collective_and_npu_cluster_noc
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_collective_and_npu_cluster_noc.mlir --aether-to-linalg --aether-emit-npu-cmdstream='target=generic-npu-sram256k num-cores=4 noc-bw-gbs=256 noc-topology=ring' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_collective_and_npu_cluster_noc.mlir"
+    )
+  endif()
+
+  if(AETHER_ENABLE_BACKEND_RISCV)
   add_test(
     NAME mlir_conv_aether_outline_rvv_microkernel
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_rvv_microkernel.mlir --aether-outline-rvv-microkernel | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_rvv_microkernel.mlir"
   )
+  endif()
 
   add_test(
     NAME mlir_conv_aether_to_linalg_full_llm

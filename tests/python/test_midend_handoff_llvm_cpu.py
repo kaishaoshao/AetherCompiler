@@ -1,5 +1,5 @@
 """End-to-end decoupled midend handoff verification:
-Frontend `.aetherbc` + `weights_plan.json` -> standalone `midend-demo/` -> LLVM x86_64 `.so`
+Frontend `.aetherbc` + `weights_plan.json` -> standalone `backends/x86_cpu/` -> LLVM x86_64 `.so`
 -> pure `ctypes + numpy` runtime numerical parity vs Frontend `AetherInterpreter`!
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ import shutil
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEMO_SCRIPT = REPO_ROOT / "midend-demo" / "demo_e2e_handoff.py"
+DEMO_SCRIPT = REPO_ROOT / "backends" / "x86_cpu" / "demo_e2e_handoff.py"
 
 
 def _has_llvm19_backend_tools() -> bool:

@@ -1,0 +1,40 @@
+{
+  "target_id": "x86-64-avx2-l1-32k",
+  "prefer_static_workspace": false,
+  "compute": {
+    "id": "x86_avx2",
+    "kind": "vector",
+    "count": 1,
+    "vector_bits": 256,
+    "mac_m": 6,
+    "mac_n": 16,
+    "mac_k": 1,
+    "supports_async_dma": false,
+    "local_tier": "l1_dcache",
+    "supported_ops": [
+      "*"
+    ]
+  },
+  "memory_tiers": [
+    {
+      "name": "l1_dcache",
+      "space_id": 1,
+      "capacity_bytes": 32768,
+      "alignment_bytes": 64,
+      "read_bandwidth_gbs": 128.0,
+      "write_bandwidth_gbs": 128.0,
+      "latency_cycles": 4,
+      "is_scratchpad": false
+    },
+    {
+      "name": "ddr_main",
+      "space_id": 0,
+      "capacity_bytes": 0,
+      "alignment_bytes": 64,
+      "read_bandwidth_gbs": 50.0,
+      "write_bandwidth_gbs": 50.0,
+      "latency_cycles": 100,
+      "is_scratchpad": false
+    }
+  ]
+}

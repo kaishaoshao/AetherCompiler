@@ -1,0 +1,40 @@
+{
+  "target_id": "riscv-rv64gc-l1-32k",
+  "prefer_static_workspace": true,
+  "compute": {
+    "id": "rv64gc_scalar",
+    "kind": "scalar",
+    "count": 1,
+    "vector_bits": 64,
+    "mac_m": 4,
+    "mac_n": 4,
+    "mac_k": 1,
+    "supports_async_dma": false,
+    "local_tier": "l1_dcache",
+    "supported_ops": [
+      "*"
+    ]
+  },
+  "memory_tiers": [
+    {
+      "name": "l1_dcache",
+      "space_id": 1,
+      "capacity_bytes": 32768,
+      "alignment_bytes": 64,
+      "read_bandwidth_gbs": 32.0,
+      "write_bandwidth_gbs": 32.0,
+      "latency_cycles": 4,
+      "is_scratchpad": false
+    },
+    {
+      "name": "ddr_main",
+      "space_id": 0,
+      "capacity_bytes": 0,
+      "alignment_bytes": 64,
+      "read_bandwidth_gbs": 16.0,
+      "write_bandwidth_gbs": 16.0,
+      "latency_cycles": 120,
+      "is_scratchpad": false
+    }
+  ]
+}

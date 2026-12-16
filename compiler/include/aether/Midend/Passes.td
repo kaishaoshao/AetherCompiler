@@ -1,0 +1,126 @@
+#ifndef AETHER_MIDEND_PASSES_TD
+#define AETHER_MIDEND_PASSES_TD
+
+include "mlir/Pass/PassBase.td"
+
+def ConvertAetherToLinalg : Pass<"aether-to-linalg", "mlir::ModuleOp"> {
+  let summary = "Reference midend lowering: Layer 1 `aether` contract -> MLIR standard `func + tensor + memref + linalg + scf`";
+  let description = [{
+    Strictly isolated reference lowering template consuming the Layer 1 `aether`
+    dialect / `.aetherbc` contract and lowering into standard MLIR dialects.
+  }];
+  let options = [
+    Option<"fuseDequantMatmul", "fuse-dequant-matmul", "bool", /*default=*/"false",
+           "Fuse quant.dequantize + matmul into zero-materialization online-dequant GEMM">
+  ];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::bufferization::BufferizationDialect",
+    "::mlir::func::FuncDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::math::MathDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::tensor::TensorDialect"
+  ];
+}
+
+def AetherLinalgFuse : Pass<"aether-linalg-fuse", "mlir::func::FuncOp"> {
+  let summary = "Fuse single-use elementwise linalg.generic producer-consumer chains to eliminate intermediate buffers";
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::tensor::TensorDialect"
+  ];
+}
+
+def AetherScheduleMinPeak : Pass<"aether-schedule-min-peak", "mlir::func::FuncOp"> {
+  let summary = "Sethi-Ullman minimum-peak-memory DAG operator scheduler on tensor-level Linalg IR";
+  let description = [{
+    Reorders independent pure tensor operations inside a `func.func` entry block
+    (while strictly preserving SSA def-use edges and memory-effect barriers) using
+    a Sethi-Ullman subtree-peak + minimum net-memory-delta list scheduling policy.
+    Reduces simultaneous live intermediate tensors across parallel branches (e.g.,
+    Q/K/V or multi-branch MLP subtrees) before bufferization & static memory planning.
+  }];
+  let dependentDialects = [
+    "::mlir::func::FuncDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::tensor::TensorDialect"
+  ];
+}
+
+def AetherLinalgTile : Pass<"aether-linalg-tile", "mlir::func::FuncOp"> {
+  let summary = "Hardware-agnostic Linalg Matmul/BatchMatmul tiling driven by TargetProfile, JSON spec, or explicit tile sizes";
+  let options = [
+    Option<"target", "target", "std::string", /*default=*/"\"\"",
+           "TargetProfile preset name (rv64gc | rv64gcv-v256 | generic-npu-sram256k | generic-npu-sram2m)">,
+    Option<"targetJson", "target-json", "std::string", /*default=*/"\"\"",
+           "Path to external JSON TargetProfile specification">,
+    ListOption<"tileSizes", "tile-sizes", "int64_t",
+               "Explicit override L1/SRAM tile sizes (M, N, K) for linalg.matmul / linalg.batch_matmul">,
+    Option<"enableMicrokernel", "enable-microkernel", "bool", /*default=*/"false",
+           "Apply Level-2 register-file microkernel tiling (Mr, Nr, Kr=1) for contiguous broadcast-FMA & RVV vectorization">,
+    ListOption<"microTileSizes", "micro-tile-sizes", "int64_t",
+               "Explicit override Level-2 register microkernel tile sizes (Mr, Nr, Kr)">
+  ];
+  let dependentDialects = [
+    "::mlir::affine::AffineDialect",
+    "::mlir::arith::ArithDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::scf::SCFDialect",
+    "::mlir::tensor::TensorDialect"
+  ];
+}
+
+def AetherStaticMemoryPlan : Pass<"aether-static-memory-plan", "mlir::func::FuncOp"> {
+  let summary = "Hardware-agnostic static workspace planner (liveness + greedy coloring + optional dual-tier SRAM/DDR spill)";
+  let options = [
+    Option<"target", "target", "std::string", /*default=*/"\"\"",
+           "TargetProfile preset name used to resolve alignment and SRAM capacity">,
+    Option<"targetJson", "target-json", "std::string", /*default=*/"\"\"",
+           "Path to external JSON TargetProfile specification">,
+    Option<"alignment", "alignment", "int64_t", /*default=*/"0",
+           "Byte alignment for static workspace buffers (0 = use TargetProfile default or 64B)">,
+    Option<"sramCapacity", "sram-capacity", "int64_t", /*default=*/"-1",
+           "Optional SRAM capacity budget in bytes (-1 = use TargetProfile fastMem capacity, 0 = unbounded)">,
+    Option<"enableTierSpill", "enable-tier-spill", "bool", /*default=*/"false",
+           "When workspace exceeds sramCapacity, split buffers into %sram_workspace + %ddr_workspace">,
+    Option<"strategy", "strategy", "std::string", /*default=*/"\"greedy_size\"",
+           "Offset assignment strategy: greedy_size (interval reuse, default) or bump (no reuse baseline)">,
+    Option<"symUpperBounds", "sym-upper-bounds", "std::string", /*default=*/"\"\"",
+           "Optional comma-separated symbolic dim upper bounds (e.g. seq_len=64,batch=4) overriding L0 aether.assume">
+  ];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::memref::MemRefDialect"
+  ];
+}
+
+
+def AetherDMAStaging : Pass<"aether-dma-staging", "mlir::func::FuncOp"> {
+  let summary = "Hardware-agnostic on-chip DMA tile staging & Ping-Pong double-buffer cost analysis";
+  let description = [{
+    Inspects tiled `linalg.matmul` / `linalg.batch_matmul` inside `scf.for` loops,
+    computes exact per-tile and total DMA traffic, arithmetic intensity, and
+    Ping-Pong double-buffer DMA hiding ratio against `TargetProfile`, and
+    optionally materializes contiguous on-chip local staging copies
+    (`memref.alloc` + `memref.copy`) as the canonical anchor for NPU async DMA.
+  }];
+  let options = [
+    Option<"target", "target", "std::string", /*default=*/"\"\"",
+           "TargetProfile preset name">,
+    Option<"targetJson", "target-json", "std::string", /*default=*/"\"\"",
+           "Path to external JSON TargetProfile specification">,
+    Option<"materializeCopies", "materialize-copies", "bool", /*default=*/"true",
+           "Insert explicit contiguous local tile staging memref.alloc + memref.copy around tiled matmuls">
+  ];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect"
+  ];
+}
+
+#endif // AETHER_MIDEND_PASSES_TD

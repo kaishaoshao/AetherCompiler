@@ -1,0 +1,6 @@
+if(AETHER_ENABLE_BACKEND_RISCV)
+  add_subdirectory(RISCV)
+endif()
+if(AETHER_ENABLE_BACKEND_NPU)
+  add_subdirectory(NPU)
+endif()

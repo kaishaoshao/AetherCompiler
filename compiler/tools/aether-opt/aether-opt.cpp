@@ -1,8 +1,14 @@
-#include "aether/Conversion/Passes.h"
 #include "aether/Dialect/Aether/AetherDialect.h"
 #include "aether/Dialect/AetherR/AetherRDialect.h"
 #include "aether/Dialect/AetherSH/AetherSHDialect.h"
+#include "aether/Midend/Passes.h"
 #include "aether/Transforms/Passes.h"
+#ifdef AETHER_ENABLE_BACKEND_RISCV
+#include "aether/Backends/RISCV/Passes.h"
+#endif
+#ifdef AETHER_ENABLE_BACKEND_NPU
+#include "aether/Backends/NPU/Passes.h"
+#endif
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -22,7 +28,13 @@ int main(int argc, char **argv) {
   mlir::registerCanonicalizerPass();
   mlir::registerCSEPass();
   aether::registerFrontendPasses();
-  aether::conversion::registerConversionPasses();
+  aether::midend::registerMidendPasses();
+#ifdef AETHER_ENABLE_BACKEND_RISCV
+  aether::backends::riscv::registerRISCVBackendPasses();
+#endif
+#ifdef AETHER_ENABLE_BACKEND_NPU
+  aether::backends::npu::registerNPUBackendPasses();
+#endif
 
   mlir::DialectRegistry registry;
   registry.insert<aether::sh::AetherSHDialect,
@@ -40,5 +52,5 @@ int main(int argc, char **argv) {
   mlir::linalg::registerTilingInterfaceExternalModels(registry);
 
   return mlir::asMainReturnCode(
-      mlir::MlirOptMain(argc, argv, "Aether Frontend & Reference Lowering MLIR Optimizer\n", registry));
+      mlir::MlirOptMain(argc, argv, "Aether Compiler (Frontend + Midend + Pluggable Backends) MLIR Optimizer\n", registry));
 }
