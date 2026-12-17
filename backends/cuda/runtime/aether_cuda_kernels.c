@@ -2071,3 +2071,185 @@ void aether_ptx_ragged_paged_attention_bf16(
     }
   }
 }
+
+
+// ============================================================================
+// Route H Kernel 27: MLIR `aether.paged_kv_write` Direct GPU Kernel
+//   Layout matches Midend `LowerPagedKVWriteOp` exactly:
+//     K, V:       [num_tokens, n_kv, head_dim]
+//     K_c, V_c:   [num_blocks, block_size, n_kv, head_dim]
+//     slot_map:   [num_tokens] (i32; <0 skipped!)
+//   Grid:  (num_tokens, n_kv, 1)
+//   Block: (min(head_dim, 256), 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_paged_kv_write_f32(
+    const float *K, i64 k_st, i64 k_sh,
+    const float *V, i64 v_st, i64 v_sh,
+    float *K_cache, i64 kc_sb, i64 kc_so, i64 kc_sh,
+    float *V_cache, i64 vc_sb, i64 vc_so, i64 vc_sh,
+    const int *slot_mapping,
+    int num_tokens, int n_kv, int block_size, int head_dim) {
+  int t = __nvvm_read_ptx_sreg_ctaid_x();
+  int h = __nvvm_read_ptx_sreg_ctaid_y();
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int ntid = __nvvm_read_ptx_sreg_ntid_x();
+  if (t >= num_tokens || h >= n_kv) return;
+
+  int slot = slot_mapping[t];
+  if (slot < 0) return;
+  int blk = slot / block_size;
+  int off = slot - blk * block_size;
+
+  i64 src_k = (i64)t * k_st + (i64)h * k_sh;
+  i64 src_v = (i64)t * v_st + (i64)h * v_sh;
+  i64 dst_k = (i64)blk * kc_sb + (i64)off * kc_so + (i64)h * kc_sh;
+  i64 dst_v = (i64)blk * vc_sb + (i64)off * vc_so + (i64)h * vc_sh;
+
+  for (int d = tid; d < head_dim; d += ntid) {
+    K_cache[dst_k + d] = K[src_k + d];
+    V_cache[dst_v + d] = V[src_v + d];
+  }
+}
+
+// ============================================================================
+// Route H Kernel 28: MLIR `aether.paged_attention` 8-Warp FlashDecoding GPU Kernel
+//   Layout matches Midend `LowerPagedAttentionOp` exactly:
+//     Q, Out:     [num_tokens, n_heads, head_dim]
+//     K_c, V_c:   [num_blocks, block_size, n_kv, head_dim]
+//     block_tbl:  [num_seqs, max_blocks] (i32)
+//     ctx_lens:   [num_seqs] (i32)
+//     cu_seqlens: [num_seqs + 1] (i32)
+//   Grid:  (num_tokens, n_heads, 1)
+//   Block: (32, 8, 1) -- 8-Warp FlashDecoding Split-KV + Online-Softmax Merge!
+// ============================================================================
+__attribute__((address_space(3))) static float g_fdMlirM[8];
+__attribute__((address_space(3))) static float g_fdMlirL[8];
+__attribute__((address_space(3))) static float g_fdMlirO[8][256];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_paged_attention_f32(
+    const float *Q, i64 q_st, i64 q_sh,
+    const float *K_cache, i64 kc_sb, i64 kc_so, i64 kc_sh,
+    const float *V_cache, i64 vc_sb, i64 vc_so, i64 vc_sh,
+    const int *block_tables, i64 bt_sr,
+    const int *context_lens,
+    const int *cu_seqlens_q,
+    float *Out, i64 o_st, i64 o_sh,
+    int num_tokens, int num_seqs, int n_heads, int n_kv,
+    int block_size, int head_dim, float scale, int is_causal) {
+  int tok = __nvvm_read_ptx_sreg_ctaid_x();
+  int qh = __nvvm_read_ptx_sreg_ctaid_y();
+  int lane = __nvvm_read_ptx_sreg_tid_x();
+  int wy = __nvvm_read_ptx_sreg_tid_y();
+  if (tok >= num_tokens || qh >= n_heads) return;
+
+  // Locate owning sequence `s` such that cu_seqlens_q[s] <= tok < cu_seqlens_q[s+1]
+  int seq_id = 0;
+  int q_start = 0, q_len = 1;
+  for (int s = 0; s < num_seqs; ++s) {
+    int st = cu_seqlens_q[s];
+    int en = cu_seqlens_q[s + 1];
+    if (tok >= st && tok < en) {
+      seq_id = s;
+      q_start = st;
+      q_len = en - st;
+      break;
+    }
+  }
+  int qi = tok - q_start;
+  int ctx_len = context_lens[seq_id];
+  int max_k = ctx_len;
+  if (is_causal) {
+    int bound = (ctx_len - q_len) + qi + 1;
+    if (bound < max_k) max_k = bound;
+  }
+  int kvh = qh / (n_heads / n_kv);
+
+  const float *q_ptr = Q + (i64)tok * q_st + (i64)qh * q_sh;
+  float *o_ptr = Out + (i64)tok * o_st + (i64)qh * o_sh;
+
+  float q_reg[8], o_reg[8];
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int d = lane + k * 32;
+    q_reg[k] = (d < head_dim) ? q_ptr[d] : 0.0f;
+    o_reg[k] = 0.0f;
+  }
+
+  float m_i = -1.0e30f;
+  float l_i = 0.0f;
+  const int *bt = block_tables + (i64)seq_id * bt_sr;
+
+  for (int pos = wy; pos < max_k; pos += 8) {
+    int lb = pos / block_size;
+    int off = pos - lb * block_size;
+    int pb = bt[lb];
+    if (pb < 0) continue;
+
+    const float *k_tok = K_cache + (i64)pb * kc_sb + (i64)off * kc_so + (i64)kvh * kc_sh;
+    const float *v_tok = V_cache + (i64)pb * vc_sb + (i64)off * vc_so + (i64)kvh * vc_sh;
+
+    float part = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) part += q_reg[k] * k_tok[d];
+    }
+    float score = ptx_warp_reduce_sum(part) * scale;
+
+    float m_new = (score > m_i) ? score : m_i;
+    float alpha = ptx_exp_f32(m_i - m_new);
+    float p = ptx_exp_f32(score - m_new);
+    l_i = l_i * alpha + p;
+    m_i = m_new;
+
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) o_reg[k] = o_reg[k] * alpha + p * v_tok[d];
+    }
+  }
+
+  if (lane == 0) {
+    g_fdMlirM[wy] = m_i;
+    g_fdMlirL[wy] = l_i;
+  }
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int d = lane + k * 32;
+    if (d < head_dim) g_fdMlirO[wy][d] = o_reg[k];
+  }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  if (wy == 0) {
+    float m_global = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_fdMlirL[w] > 0.0f && g_fdMlirM[w] > m_global) m_global = g_fdMlirM[w];
+    }
+    float w_sc[8];
+    float l_global = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_fdMlirL[w] > 0.0f) {
+        float sc = ptx_exp_f32(g_fdMlirM[w] - m_global);
+        w_sc[w] = sc;
+        l_global += g_fdMlirL[w] * sc;
+      } else {
+        w_sc[w] = 0.0f;
+      }
+    }
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) acc += g_fdMlirO[w][d] * w_sc[w];
+        o_ptr[d] = acc * inv_l;
+      }
+    }
+  }
+}

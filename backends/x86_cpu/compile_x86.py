@@ -29,6 +29,33 @@ from midend.run_midend import (  # noqa: E402
 )
 
 
+
+def _emit_packed_entry_thunk(manifest: dict, out_path: Path) -> Path:
+    """Generate a tiny C99 packed-argument thunk `aether_entry_packed(void **a)` so
+    `libaether_rt.a` can invoke compiled `.aetherbc` graphs of ANY arity (1..384+ args,
+    e.g., an entire 28-layer Transformer compiled into ONE `.aetherbc`) with zero libffi!"""
+    abi = manifest["abi"]
+    mp = manifest.get("memory_plan", {})
+    c_sym = abi["c_symbol"]
+    n_args = (
+        len(abi.get("user_inputs", []))
+        + len(abi.get("weight_args", []))
+        + len(abi.get("outputs", []))
+        + (1 if mp.get("sram_workspace_bytes", mp.get("workspace_bytes", 0)) > 0 else 0)
+        + (1 if mp.get("ddr_workspace_bytes", 0) > 0 else 0)
+    )
+    params = ", ".join("void *" for _ in range(n_args))
+    calls = ", ".join(f"a[{i}]" for i in range(n_args))
+    code = (
+        f"extern void {c_sym}({params});\n"
+        f"void aether_entry_packed(void **a) {{\n"
+        f"  {c_sym}({calls});\n"
+        f"}}\n"
+    )
+    out_path.write_text(code, encoding="utf-8")
+    return out_path
+
+
 def compile_midend_to_so(
     midend_manifest_path: str | Path,
     out_dir: str | Path,
@@ -77,6 +104,7 @@ def compile_midend_to_so(
     )
 
     # Backend Stage B3: LLVM IR -> Native x86_64 Shared Library (lib<stem>.so)
+    thunk_c = _emit_packed_entry_thunk(manifest, out_root / f"{stem}.entry_thunk.c")
     so_path = out_root / f"lib{stem}.so"
     x86_memref_rt = Path(__file__).resolve().parent / "runtime" / "x86_memref_rt.c"
     clang_cmd = [
@@ -86,6 +114,7 @@ def compile_midend_to_so(
         "-fPIC",
         "-shared",
         str(ll_path),
+        str(thunk_c),
         str(x86_memref_rt),
         "-lm",
         "-o",

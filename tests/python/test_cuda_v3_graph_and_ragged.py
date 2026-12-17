@@ -145,7 +145,7 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
         check=True,
     )
     ptx = ptx_out.read_text(encoding="utf-8")
-    assert ptx.count(".visible .entry ") == 26
+    assert ptx.count(".visible .entry ") == 28
     assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ptx
     assert "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" in ptx
     assert "cp.async.cg.shared.global" in ptx

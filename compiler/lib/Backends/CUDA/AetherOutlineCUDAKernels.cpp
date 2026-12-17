@@ -199,6 +199,7 @@ struct FusedFP8CUDAMatch {
   scf::ForOp k0Loop;
   Value lhs, qw, sc, outBuf;
   memref::AllocaOp deadWRow;
+  scf::ForOp zeroInitLoop;
 };
 
 static std::optional<FusedFP8CUDAMatch> matchFusedFP8Loop(scf::ForOp k0Loop) {
@@ -264,7 +265,23 @@ static std::optional<FusedFP8CUDAMatch> matchFusedFP8Loop(scf::ForOp k0Loop) {
   if (!lhsVal)
     return std::nullopt;
 
-  return FusedFP8CUDAMatch{k0Loop, lhsVal, qwVal, scVal, outVal, wRowAlloca};
+  scf::ForOp zInit = nullptr;
+  for (Operation *prev = k0Loop->getPrevNode(); prev; prev = prev->getPrevNode()) {
+    if (auto f = dyn_cast<scf::ForOp>(prev)) {
+      if (f->hasAttr("aether.fp8_zero_init")) {
+        bool writesOut = false;
+        f.walk([&](memref::StoreOp st) {
+          if (st.getMemRef() == outVal) writesOut = true;
+        });
+        if (writesOut) zInit = f;
+      }
+      break;
+    }
+    if (isa<memref::AllocaOp, arith::ConstantOp, memref::ViewOp, memref::CastOp>(prev))
+      continue;
+    break;
+  }
+  return FusedFP8CUDAMatch{k0Loop, lhsVal, qwVal, scVal, outVal, wRowAlloca, zInit};
 }
 
 struct FlashAttnCUDAMatch {
@@ -326,6 +343,121 @@ static std::optional<FlashAttnCUDAMatch> matchFlashAttnLoop(scf::ForOp loop) {
   return FlashAttnCUDAMatch{loop, inputs3[0], inputs3[1], inputs3[2], maskVal, outBuf, scale, hasMask, allocas};
 }
 
+
+struct PagedKVWriteCUDAMatch {
+  Operation *tokLoop;
+  Value keyVal, valVal, kCache, vCache, slotMapping;
+};
+
+static Value trace1DI32LoadMemref(Value v, int depth = 6) {
+  if (!v || depth <= 0) return Value();
+  Operation *def = v.getDefiningOp();
+  if (!def) return Value();
+  if (auto ld = dyn_cast<memref::LoadOp>(def)) {
+    auto mt = dyn_cast<MemRefType>(ld.getMemRef().getType());
+    if (mt && mt.getRank() == 1 && mt.getElementType().isInteger(32))
+      return ld.getMemRef();
+    return Value();
+  }
+  for (Value oper : def->getOperands()) {
+    if (Value m = trace1DI32LoadMemref(oper, depth - 1))
+      return m;
+  }
+  return Value();
+}
+
+static std::optional<PagedKVWriteCUDAMatch> matchPagedKVWriteOp(Operation *rootOp) {
+  auto tag = rootOp->getAttrOfType<StringAttr>("aether.semantic_op");
+  if (!tag || tag.getValue() != "paged_kv_write")
+    return std::nullopt;
+  SmallVector<Value> loads3D;
+  SmallVector<Value> stores4D;
+  Value slotMap;
+  if (auto ifOp = dyn_cast<scf::IfOp>(rootOp))
+    slotMap = trace1DI32LoadMemref(ifOp.getCondition());
+  rootOp->walk([&](Operation *op) {
+    if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+      auto mt = dyn_cast<MemRefType>(ld.getMemRef().getType());
+      if (!mt) return;
+      if (mt.getRank() == 1 && mt.getElementType().isInteger(32) && !slotMap)
+        slotMap = ld.getMemRef();
+      else if (mt.getRank() == 3 && mt.getElementType().isF32()) {
+        if (!llvm::is_contained(loads3D, ld.getMemRef()))
+          loads3D.push_back(ld.getMemRef());
+      }
+    } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+      auto mt = dyn_cast<MemRefType>(st.getMemRef().getType());
+      if (mt && mt.getRank() == 4 && mt.getElementType().isF32()) {
+        if (!llvm::is_contained(stores4D, st.getMemRef()))
+          stores4D.push_back(st.getMemRef());
+      }
+    }
+  });
+  if (loads3D.size() != 2 || stores4D.size() != 2 || !slotMap)
+    return std::nullopt;
+  return PagedKVWriteCUDAMatch{rootOp, loads3D[0], loads3D[1], stores4D[0], stores4D[1], slotMap};
+}
+
+struct PagedAttnCUDAMatch {
+  scf::ForOp seqLoop;
+  Value qVal, kCache, vCache, blockTables, contextLens, cuSeqlensQ, outBuf;
+  float scale;
+  bool causal;
+};
+
+static std::optional<PagedAttnCUDAMatch> matchPagedAttnLoop(scf::ForOp loop) {
+  auto tag = loop->getAttrOfType<StringAttr>("aether.semantic_op");
+  if (!tag || tag.getValue() != "paged_attention")
+    return std::nullopt;
+  auto scAttr = loop->getAttrOfType<FloatAttr>("aether.paged_scale");
+  auto csAttr = loop->getAttrOfType<BoolAttr>("aether.paged_causal");
+  float scale = scAttr ? static_cast<float>(scAttr.getValueAsDouble()) : 1.0f;
+  bool causal = csAttr ? csAttr.getValue() : true;
+
+  SmallVector<Value> loads1DI32;
+  Value blockTables, outBuf, qVal;
+  SmallVector<Value> loads4D;
+  SmallVector<Value> loads3D;
+  if (Value cu = trace1DI32LoadMemref(loop.getUpperBound()))
+    loads1DI32.push_back(cu);
+  loop.walk([&](Operation *op) {
+    if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+      auto mt = dyn_cast<MemRefType>(ld.getMemRef().getType());
+      if (!mt) return;
+      if (mt.getRank() == 1 && mt.getElementType().isInteger(32)) {
+        if (!llvm::is_contained(loads1DI32, ld.getMemRef()))
+          loads1DI32.push_back(ld.getMemRef());
+      } else if (mt.getRank() == 2 && mt.getElementType().isInteger(32) && !blockTables) {
+        blockTables = ld.getMemRef();
+      } else if (mt.getRank() == 4 && mt.getElementType().isF32()) {
+        if (!llvm::is_contained(loads4D, ld.getMemRef()))
+          loads4D.push_back(ld.getMemRef());
+      } else if (mt.getRank() == 3 && mt.getElementType().isF32()) {
+        if (!llvm::is_contained(loads3D, ld.getMemRef()))
+          loads3D.push_back(ld.getMemRef());
+      }
+    } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+      auto mt = dyn_cast<MemRefType>(st.getMemRef().getType());
+      if (mt && mt.getRank() == 3 && mt.getElementType().isF32() && !outBuf)
+        outBuf = st.getMemRef();
+    } else if (loads1DI32.size() < 2) {
+      for (Value oper : op->getOperands()) {
+        if (Value m = trace1DI32LoadMemref(oper, 4)) {
+          if (!llvm::is_contained(loads1DI32, m))
+            loads1DI32.push_back(m);
+        }
+      }
+    }
+  });
+  for (Value v : loads3D) {
+    if (v != outBuf) { qVal = v; break; }
+  }
+  if (!qVal || !outBuf || loads4D.size() != 2 || !blockTables || loads1DI32.size() != 2)
+    return std::nullopt;
+  return PagedAttnCUDAMatch{
+      loop, qVal, loads4D[0], loads4D[1], blockTables, loads1DI32[1], loads1DI32[0], outBuf, scale, causal};
+}
+
 /// Live Boundary Preservation (InferGen §7.1): erase temporary reduction writers of `buf`
 /// ONLY when no external reader outside `stopBefore` / `toErase` observes `buf`!
 static void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRRewriter &rw) {
@@ -367,6 +499,10 @@ struct AetherOutlineCUDAKernelsPass
     auto dynF32_2D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout2);
     auto dynI8_2D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, IntegerType::get(ctx, 8), dynLayout2);
     auto dynF32_3D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic, ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout3);
+    auto dynLayout4 = StridedLayoutAttr::get(ctx, ShapedType::kDynamic, {ShapedType::kDynamic, ShapedType::kDynamic, ShapedType::kDynamic, 1});
+    auto dynF32_4D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic, ShapedType::kDynamic, ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout4);
+    auto dynI32_1D = MemRefType::get({ShapedType::kDynamic}, IntegerType::get(ctx, 32), dynLayout1);
+    auto dynI32_2D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, IntegerType::get(ctx, 32), dynLayout2);
     auto f32Ty = Float32Type::get(ctx);
     auto i32Ty = IntegerType::get(ctx, 32);
 
@@ -382,15 +518,17 @@ struct AetherOutlineCUDAKernelsPass
       SmallVector<linalg::GenericOp> softmaxOps;
       SmallVector<EwiseWork> ewiseOps;
       SmallVector<FlashAttnCUDAMatch> flashOps;
+      SmallVector<PagedKVWriteCUDAMatch> pagedKvOps;
+      SmallVector<PagedAttnCUDAMatch> pagedAttnOps;
     };
     SmallVector<FuncWork, 4> workList;
-    bool anyFp32 = false, anyFp32Zero = false, anyFp8 = false;
+    bool anyFp32 = false, anyFp32Zero = false, anyFp8 = false, anyFp8Zero = false, anyPagedKv = false, anyPagedAttn = false;
     bool anyRms = false, anySilu = false, anySwiglu = false, anyAdd = false, anyMul = false, anySm = false, anyFlash = false;
 
     mod.walk([&](func::FuncOp funcOp) {
       if (funcOp.isExternal() || funcOp.getBody().empty())
         return;
-      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}};
+      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}, {}, {}};
       funcOp.walk([&](linalg::LinalgOp op) {
         // 1. FP32 GEMM
         bool isGemm = isa<linalg::MatmulOp>(op.getOperation());
@@ -447,18 +585,39 @@ struct AetherOutlineCUDAKernelsPass
         }
         if (auto fm = matchFlashAttnLoop(loop)) {
           w.flashOps.push_back(*fm);
+          return;
+        }
+        if (auto kv = matchPagedKVWriteOp(loop.getOperation())) {
+          w.pagedKvOps.push_back(*kv);
+          return;
+        }
+        if (auto pa = matchPagedAttnLoop(loop)) {
+          w.pagedAttnOps.push_back(*pa);
+          return;
+        }
+      });
+      funcOp.walk([&](scf::IfOp ifOp) {
+        if (auto kv = matchPagedKVWriteOp(ifOp.getOperation())) {
+          w.pagedKvOps.push_back(*kv);
+          return;
         }
       });
 
       if (!w.fp32Ops.empty() || !w.fp8Ops.empty() || !w.rmsOps.empty() ||
-          !w.softmaxOps.empty() || !w.ewiseOps.empty() || !w.flashOps.empty()) {
+          !w.softmaxOps.empty() || !w.ewiseOps.empty() || !w.flashOps.empty() ||
+          !w.pagedKvOps.empty() || !w.pagedAttnOps.empty()) {
         for (linalg::LinalgOp op : w.fp32Ops) {
           if (findDominantZeroInitBefore(op, op.getDpsInits()[0]) != nullptr)
             anyFp32Zero = true;
           else
             anyFp32 = true;
         }
-        anyFp8 |= !w.fp8Ops.empty();
+        for (auto &m : w.fp8Ops) {
+          if (m.zeroInitLoop) anyFp8Zero = true;
+          else anyFp8 = true;
+        }
+        anyPagedKv |= !w.pagedKvOps.empty();
+        anyPagedAttn |= !w.pagedAttnOps.empty();
         anyRms |= !w.rmsOps.empty();
         anySm |= !w.softmaxOps.empty();
         anyFlash |= !w.flashOps.empty();
@@ -494,7 +653,11 @@ struct AetherOutlineCUDAKernelsPass
 
     if (anyFp32) ensureDecl(s32, {dynF32_2D, dynF32_2D, dynF32_2D});
     if (anyFp32Zero) ensureDecl(s32z, {dynF32_2D, dynF32_2D, dynF32_2D});
+    std::string s8z = s8 + "_zero";
     if (anyFp8) ensureDecl(s8, {dynF32_2D, dynI8_2D, dynF32_2D, dynF32_2D});
+    if (anyFp8Zero) ensureDecl(s8z, {dynF32_2D, dynI8_2D, dynF32_2D, dynF32_2D});
+    if (anyPagedKv) ensureDecl("aether_cuda_paged_kv_write_f32", {dynF32_3D, dynF32_3D, dynF32_4D, dynF32_4D, dynI32_1D});
+    if (anyPagedAttn) ensureDecl("aether_cuda_paged_attention_f32", {dynF32_3D, dynF32_4D, dynF32_4D, dynI32_2D, dynI32_1D, dynI32_1D, dynF32_3D, f32Ty, i32Ty});
     if (anyRms) ensureDecl("aether_cuda_rmsnorm_f32", {dynF32_2D, dynF32_1D, dynF32_2D, f32Ty});
     if (anySilu) ensureDecl("aether_cuda_silu_f32", {dynF32_2D, dynF32_2D});
     if (anySwiglu) ensureDecl("aether_cuda_swiglu_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
@@ -594,8 +757,10 @@ struct AetherOutlineCUDAKernelsPass
         Value qC = castIf(rewriter, loc, m.qw, dynI8_2D);
         Value sC = castIf(rewriter, loc, m.sc, dynF32_2D);
         Value cC = castIf(rewriter, loc, m.outBuf, dynF32_2D);
-        rewriter.create<func::CallOp>(loc, s8, TypeRange{}, ValueRange{aC, qC, sC, cC});
+        rewriter.create<func::CallOp>(loc, m.zeroInitLoop ? s8z : s8, TypeRange{}, ValueRange{aC, qC, sC, cC});
         rewriter.eraseOp(m.k0Loop);
+        if (m.zeroInitLoop && m.zeroInitLoop->getBlock())
+          rewriter.eraseOp(m.zeroInitLoop);
         if (m.deadWRow && m.deadWRow->use_empty())
           rewriter.eraseOp(m.deadWRow);
         n8++;
@@ -691,6 +856,59 @@ struct AetherOutlineCUDAKernelsPass
             rewriter.eraseOp(al);
         }
         nFlash++;
+      }
+
+      int64_t nPagedKv = 0, nPagedAttn = 0;
+      for (auto &kv : w.pagedKvOps) {
+        Location loc = kv.tokLoop->getLoc();
+        rewriter.setInsertionPoint(kv.tokLoop);
+        Value kC = castIf(rewriter, loc, kv.keyVal, dynF32_3D);
+        Value vC = castIf(rewriter, loc, kv.valVal, dynF32_3D);
+        Value kcC = castIf(rewriter, loc, kv.kCache, dynF32_4D);
+        Value vcC = castIf(rewriter, loc, kv.vCache, dynF32_4D);
+        Value smC = castIf(rewriter, loc, kv.slotMapping, dynI32_1D);
+        rewriter.create<func::CallOp>(loc, "aether_cuda_paged_kv_write_f32",
+                                      TypeRange{}, ValueRange{kC, vC, kcC, vcC, smC});
+        rewriter.eraseOp(kv.tokLoop);
+        nPagedKv++;
+      }
+
+      for (auto &pa : w.pagedAttnOps) {
+        Location loc = pa.seqLoop.getLoc();
+        rewriter.setInsertionPoint(pa.seqLoop);
+        Value qC = castIf(rewriter, loc, pa.qVal, dynF32_3D);
+        Value kcC = castIf(rewriter, loc, pa.kCache, dynF32_4D);
+        Value vcC = castIf(rewriter, loc, pa.vCache, dynF32_4D);
+        Value btC = castIf(rewriter, loc, pa.blockTables, dynI32_2D);
+        Value clC = castIf(rewriter, loc, pa.contextLens, dynI32_1D);
+        Value cuC = castIf(rewriter, loc, pa.cuSeqlensQ, dynI32_1D);
+        Value oC = castIf(rewriter, loc, pa.outBuf, dynF32_3D);
+        Value scC = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(pa.scale));
+        Value csC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(pa.causal ? 1 : 0));
+        rewriter.create<func::CallOp>(loc, "aether_cuda_paged_attention_f32",
+                                      TypeRange{}, ValueRange{qC, kcC, vcC, btC, clC, cuC, oC, scC, csC});
+        rewriter.eraseOp(pa.seqLoop);
+        nPagedAttn++;
+      }
+
+      // Outline any remaining 3D row-major f32 `memref.copy` -> `@aether_cuda_copy_3d_f32`
+      SmallVector<memref::CopyOp, 4> copies3D;
+      w.funcOp.walk([&](memref::CopyOp cp) {
+        auto sTy = dyn_cast<MemRefType>(cp.getSource().getType());
+        auto dTy = dyn_cast<MemRefType>(cp.getTarget().getType());
+        if (isRowMajorRankN(sTy, 3, false) && isRowMajorRankN(dTy, 3, false))
+          copies3D.push_back(cp);
+      });
+      if (!copies3D.empty()) {
+        ensureDecl("aether_cuda_copy_3d_f32", {dynF32_3D, dynF32_3D});
+        for (memref::CopyOp cp : copies3D) {
+          Location loc = cp.getLoc();
+          rewriter.setInsertionPoint(cp);
+          Value sC = castIf(rewriter, loc, cp.getSource(), dynF32_3D);
+          Value dC = castIf(rewriter, loc, cp.getTarget(), dynF32_3D);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_copy_3d_f32", TypeRange{}, ValueRange{sC, dC});
+          rewriter.eraseOp(cp);
+        }
       }
 
       // Outline any remaining 2D row-major f32 `memref.copy` to GPU DtoD copy
@@ -844,7 +1062,20 @@ struct AetherOutlineCUDAKernelsPass
         }
       }
 
-      int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash + nFusedGateUp + nFusedAddRms;
+      // Sweep dead linalg.fill ops targeting internal scratch views/allocs
+      // left unused after CSE zero-fill copies were folded into *_zero GEMMs.
+      SmallVector<linalg::FillOp, 8> deadFills;
+      w.funcOp.walk([&](linalg::FillOp fillOp) {
+        if (fillOp.getNumDpsInits() != 1) return;
+        Value dst = stripCast(fillOp.getDpsInits()[0]);
+        Operation *def = dst.getDefiningOp();
+        if (!def || (!isa<memref::ViewOp>(def) && !isa<memref::AllocOp>(def)))
+          return;
+        if (dst.hasOneUse()) deadFills.push_back(fillOp);
+      });
+      for (linalg::FillOp f : deadFills) rewriter.eraseOp(f);
+
+      int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash + nPagedKv + nPagedAttn + nFusedGateUp + nFusedAddRms;
       w.funcOp->setAttr("aether.outlined_cuda_calls", rewriter.getI64IntegerAttr(total));
       w.funcOp->setAttr("aether.outlined_cuda_fused_gate_up_swiglu_calls",
                         rewriter.getI64IntegerAttr(nFusedGateUp));
@@ -856,6 +1087,8 @@ struct AetherOutlineCUDAKernelsPass
       w.funcOp->setAttr("aether.outlined_cuda_swiglu_calls", rewriter.getI64IntegerAttr(nSwi));
       w.funcOp->setAttr("aether.outlined_cuda_softmax_calls", rewriter.getI64IntegerAttr(nSm));
       w.funcOp->setAttr("aether.outlined_cuda_flash_attn_calls", rewriter.getI64IntegerAttr(nFlash));
+      w.funcOp->setAttr("aether.outlined_cuda_paged_kv_calls", rewriter.getI64IntegerAttr(nPagedKv));
+      w.funcOp->setAttr("aether.outlined_cuda_paged_attn_calls", rewriter.getI64IntegerAttr(nPagedAttn));
       int64_t remainingCpuCompute = 0;
       w.funcOp.walk([&](Operation *remOp) {
         if (isa<linalg::LinalgOp>(remOp) || isa<scf::ForOp>(remOp))

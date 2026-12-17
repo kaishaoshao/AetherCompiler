@@ -45,12 +45,41 @@ def _emit_embedded_ptx_header(ptx_text: str, header_path: Path) -> None:
     header_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+
+def _emit_packed_entry_thunk(manifest: dict, out_path: Path) -> Path:
+    """Generate a tiny C99 packed-argument thunk `aether_entry_packed(void **a)` so
+    `libaether_rt.a` can invoke compiled `.aetherbc` graphs of ANY arity (1..384+ args,
+    e.g., an entire 28-layer Transformer compiled into ONE `.aetherbc`) with zero libffi!"""
+    abi = manifest["abi"]
+    mp = manifest.get("memory_plan", {})
+    c_sym = abi["c_symbol"]
+    n_args = (
+        len(abi.get("user_inputs", []))
+        + len(abi.get("weight_args", []))
+        + len(abi.get("outputs", []))
+        + (1 if mp.get("sram_workspace_bytes", mp.get("workspace_bytes", 0)) > 0 else 0)
+        + (1 if mp.get("ddr_workspace_bytes", 0) > 0 else 0)
+    )
+    params = ", ".join("void *" for _ in range(n_args))
+    calls = ", ".join(f"a[{i}]" for i in range(n_args))
+    code = (
+        f"extern void {c_sym}({params});\n"
+        f"void aether_entry_packed(void **a) {{\n"
+        f"  {c_sym}({calls});\n"
+        f"}}\n"
+    )
+    out_path.write_text(code, encoding="utf-8")
+    return out_path
+
+
 def compile_midend_to_cuda(
     midend_manifest_path: str | Path,
     out_dir: str | Path,
     *,
     sm_arch: str = "sm_89",
     opt_level: str = "O3",
+    fuse_horizontal_mlp: bool = False,
+    fuse_add_rmsnorm: bool = False,
     aether_opt: str | None = None,
 ) -> dict:
     """Pure NVIDIA GPU Backend: Contract #2 (`.mid.mlir` + manifest) -> `lib<stem>_cuda.so` + `.ptx`."""
@@ -68,7 +97,7 @@ def compile_midend_to_cuda(
     # Stage B1: Outlining eligible FP32 & FP8 GEMMs -> CUDA GPU launch calls (`libAetherBackendCUDA.a`)
     cuda_mlir_path = out_root / f"{stem}.cuda.mlir"
     res_cuda = subprocess.run(
-        [aether_opt_bin, str(mid_mlir_path), "--aether-outline-cuda-kernels"],
+        [aether_opt_bin, str(mid_mlir_path), f"--aether-outline-cuda-kernels=fuse-horizontal-mlp={str(fuse_horizontal_mlp).lower()} fuse-add-rmsnorm={str(fuse_add_rmsnorm).lower()}"],
         capture_output=True, text=True, check=True,
     )
     cuda_mlir_path.write_text(res_cuda.stdout, encoding="utf-8")
@@ -123,6 +152,7 @@ def compile_midend_to_cuda(
     )
 
     # Stage B4: Link Host LLVM IR + Embedded PTX + Zero-Toolkit CUDA Driver RT (`dlopen("libcuda.so.1")`) -> `.so`
+    thunk_c = _emit_packed_entry_thunk(manifest, out_root / f"{stem}.entry_thunk.c")
     so_path = out_root / f"lib{stem}_cuda.so"
     subprocess.run(
         [
@@ -133,6 +163,7 @@ def compile_midend_to_cuda(
             "-shared",
             f"-I{out_root}",
             str(ll_path),
+            str(thunk_c),
             str(DRIVER_RT_C),
             "-ldl",
             "-lm",
@@ -165,7 +196,17 @@ def compile_midend_to_cuda(
     abi["outlined_cuda_swiglu_calls"] = int(m_swi.group(1)) if m_swi else 0
     abi["outlined_cuda_softmax_calls"] = int(m_sm.group(1)) if m_sm else 0
     abi["outlined_cuda_flash_attn_calls"] = int(m_fa.group(1)) if m_fa else 0
+    m_pkv = re.search(r"aether\.outlined_cuda_paged_kv_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_pa = re.search(r"aether\.outlined_cuda_paged_attn_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_fgu = re.search(r"aether\.outlined_cuda_fused_gate_up_swiglu_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_far = re.search(r"aether\.outlined_cuda_fused_add_rmsnorm_calls\s*=\s*(\d+)", res_cuda.stdout)
+    abi["outlined_cuda_paged_kv_calls"] = int(m_pkv.group(1)) if m_pkv else 0
+    abi["outlined_cuda_paged_attn_calls"] = int(m_pa.group(1)) if m_pa else 0
+    abi["outlined_cuda_fused_gate_up_swiglu_calls"] = int(m_fgu.group(1)) if m_fgu else 0
+    abi["outlined_cuda_fused_add_rmsnorm_calls"] = int(m_far.group(1)) if m_far else 0
     abi["cuda_full_graph"] = cuda_full_graph
+    m_rem = re.search(r"aether\.cuda_remaining_cpu_ops\s*=\s*(\d+)", res_cuda.stdout)
+    abi["cuda_remaining_cpu_ops"] = int(m_rem.group(1)) if m_rem else 0
 
     abi_path = out_root / f"{stem}.cuda.runtime_abi.json"
     abi_path.write_text(json.dumps(abi, indent=2), encoding="utf-8")
@@ -181,6 +222,8 @@ def compile_aetherbc_to_cuda(
     opt_level: str = "O3",
     fuse: bool = True,
     fuse_dequant_matmul: bool = False,
+    fuse_horizontal_mlp: bool = False,
+    fuse_add_rmsnorm: bool = False,
     flash_attention: bool = False,
     schedule_min_peak: bool = True,
     static_plan: bool = True,
@@ -204,6 +247,8 @@ def compile_aetherbc_to_cuda(
         out_dir,
         sm_arch=sm_arch,
         opt_level=opt_level,
+        fuse_horizontal_mlp=fuse_horizontal_mlp,
+        fuse_add_rmsnorm=fuse_add_rmsnorm,
         aether_opt=aether_opt,
     )
 

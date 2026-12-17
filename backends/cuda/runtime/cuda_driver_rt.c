@@ -60,10 +60,10 @@ typedef CUresult (*fn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, un
                                       unsigned int, CUstream, void **, void **);
 typedef CUresult (*fn_cuCtxSynchronize)(void);
 
-#define AETHER_WCACHE_SLOTS 1024
-#define AETHER_ACT_SLOTS 512
-#define AETHER_STEP_IO_MAX 16
-#define AETHER_HOSTMAP_MAX 512
+#define AETHER_WCACHE_SLOTS 2048
+#define AETHER_ACT_SLOTS 2048
+#define AETHER_STEP_IO_MAX 128
+#define AETHER_HOSTMAP_MAX 2048
 #define AETHER_GRAPH_SLOTS 64
 
 typedef struct {
@@ -71,6 +71,7 @@ typedef struct {
   int warmed_up;
   int ready;
   int out_written[AETHER_STEP_IO_MAX];
+  int in_mutated[AETHER_STEP_IO_MAX];
   CUgraphExec exec;
 } AetherGraphCacheEntry;
 
@@ -149,6 +150,8 @@ typedef struct {
   CUfunction fn_swiglu_concat_fused;
   CUfunction fn_rope_kv_append_bf16;
   CUfunction fn_ragged_paged_attn_bf16;
+  CUfunction fn_mlir_paged_kv_write;
+  CUfunction fn_mlir_paged_attn;
 
   fn_cuInit cuInit;
   fn_cuDeviceGet cuDeviceGet;
@@ -205,6 +208,12 @@ typedef struct {
   void *step_out_ptrs[AETHER_STEP_IO_MAX];
   size_t step_out_bytes[AETHER_STEP_IO_MAX];
   int step_out_written[AETHER_STEP_IO_MAX];
+  int step_in_mutated[AETHER_STEP_IO_MAX];
+  int keep_kv_resident;
+  int kv_input_uploaded[AETHER_STEP_IO_MAX];
+  const void *kv_input_tag[AETHER_STEP_IO_MAX];
+  CUdeviceptr d_fp8_act_scratch;
+  size_t d_fp8_act_scratch_cap;
   uint64_t step_sig;
 
   /* F1-C: 64-slot CUDA Graph Cache + Multi-Layer Chain Scope */
@@ -336,6 +345,10 @@ static void cuda_ensure_init(void) {
   g_cuda.fn_swiglu_concat_fused = must_get_fn("aether_ptx_swiglu_concat_fused");
   g_cuda.fn_rope_kv_append_bf16 = must_get_fn("aether_ptx_rope_and_kv_append_bf16");
   g_cuda.fn_ragged_paged_attn_bf16 = must_get_fn("aether_ptx_ragged_paged_attention_bf16");
+  g_cuda.fn_mlir_paged_kv_write = must_get_fn("aether_ptx_mlir_paged_kv_write_f32");
+  g_cuda.fn_mlir_paged_attn = must_get_fn("aether_ptx_mlir_paged_attention_f32");
+  const char *kv_env = getenv("AETHER_CUDA_KEEP_KV_RESIDENT");
+  g_cuda.keep_kv_resident = (kv_env && kv_env[0] == '1') ? 1 : 0;
 
   const char *mma_env = getenv("AETHER_CUDA_MMA");
   g_cuda.use_mma = (mma_env && mma_env[0] == '1') ? 1 : 0;
@@ -584,8 +597,12 @@ static void begin_scope_common(const void *const *in_ptrs, const size_t *in_byte
   for (int i = 0; i < num_in; ++i) {
     g_cuda.step_in_ptrs[i] = in_ptrs[i];
     g_cuda.step_in_bytes[i] = in_bytes[i];
+    g_cuda.step_in_mutated[i] = 0;
     CUdeviceptr d = cuda_ensure_raw(&g_cuda.d_step_in[i], &g_cuda.d_step_in_cap[i], in_bytes[i]);
-    if (in_bytes[i] > 0) {
+    /* Skip re-uploading in-place GPU-resident KV caches when KEEP_KV_RESIDENT=1! */
+    int skip_upload = (g_cuda.keep_kv_resident && g_cuda.kv_input_uploaded[i] &&
+                       g_cuda.kv_input_tag[i] == in_ptrs[i]);
+    if (in_bytes[i] > 0 && !skip_upload) {
       g_cuda.cuMemcpyHtoDAsync(d, in_ptrs[i], in_bytes[i], g_cuda.stream);
       g_cuda.stats.htod_ops++;
       g_cuda.stats.htod_bytes += in_bytes[i];
@@ -613,6 +630,16 @@ static int32_t try_replay_scope_common(void) {
                                  g_cuda.step_out_bytes[j], g_cuda.stream);
         g_cuda.stats.dtoh_ops++;
         g_cuda.stats.dtoh_bytes += g_cuda.step_out_bytes[j];
+      }
+    }
+    if (!g_cuda.keep_kv_resident) {
+      for (int i = 0; i < g_cuda.step_num_in; ++i) {
+        if (ge->in_mutated[i] && g_cuda.step_in_bytes[i] > 0) {
+          g_cuda.cuMemcpyDtoHAsync((void *)g_cuda.step_in_ptrs[i], g_cuda.d_step_in[i],
+                                   g_cuda.step_in_bytes[i], g_cuda.stream);
+          g_cuda.stats.dtoh_ops++;
+          g_cuda.stats.dtoh_bytes += g_cuda.step_in_bytes[i];
+        }
       }
     }
     if ((rc = g_cuda.cuStreamSynchronize(g_cuda.stream)) != 0)
@@ -657,6 +684,8 @@ static void end_scope_common(void) {
         ge->ready = 1;
         for (int j = 0; j < g_cuda.step_num_out; ++j)
           ge->out_written[j] = g_cuda.step_out_written[j];
+        for (int i = 0; i < g_cuda.step_num_in; ++i)
+          ge->in_mutated[i] = g_cuda.step_in_mutated[i];
         g_cuda.stats.graph_captures++;
         if ((rc = g_cuda.cuGraphLaunch(ge->exec, g_cuda.stream)) != 0)
           cuda_die("cuGraphLaunch(first)", rc);
@@ -674,6 +703,16 @@ static void end_scope_common(void) {
                                g_cuda.step_out_bytes[j], g_cuda.stream);
       g_cuda.stats.dtoh_ops++;
       g_cuda.stats.dtoh_bytes += g_cuda.step_out_bytes[j];
+    }
+  }
+  if (!g_cuda.keep_kv_resident) {
+    for (int i = 0; i < g_cuda.step_num_in; ++i) {
+      if (g_cuda.step_in_mutated[i] && g_cuda.step_in_bytes[i] > 0) {
+        g_cuda.cuMemcpyDtoHAsync((void *)g_cuda.step_in_ptrs[i], g_cuda.d_step_in[i],
+                                 g_cuda.step_in_bytes[i], g_cuda.stream);
+        g_cuda.stats.dtoh_ops++;
+        g_cuda.stats.dtoh_bytes += g_cuda.step_in_bytes[i];
+      }
     }
   }
   if ((rc = g_cuda.cuStreamSynchronize(g_cuda.stream)) != 0)
@@ -748,6 +787,9 @@ typedef struct { float *alloc; float *aligned; int64_t offset; int64_t sizes[1];
 typedef struct { float *alloc; float *aligned; int64_t offset; int64_t sizes[2]; int64_t strides[2]; } MR2DF32;
 typedef struct { int8_t *alloc; int8_t *aligned; int64_t offset; int64_t sizes[2]; int64_t strides[2]; } MR2DI8;
 typedef struct { float *alloc; float *aligned; int64_t offset; int64_t sizes[3]; int64_t strides[3]; } MR3DF32;
+typedef struct { int32_t *alloc; int32_t *aligned; int64_t offset; int64_t sizes[1]; int64_t strides[1]; } MR1DI32;
+typedef struct { int32_t *alloc; int32_t *aligned; int64_t offset; int64_t sizes[2]; int64_t strides[2]; } MR2DI32;
+typedef struct { float *alloc; float *aligned; int64_t offset; int64_t sizes[4]; int64_t strides[4]; } MR4DF32;
 
 static void pack_2d_f32(float *dst, const float *src, int64_t R, int64_t C, int64_t ld) {
   for (int64_t r = 0; r < R; ++r) memcpy(dst + r * C, src + r * ld, (size_t)C * sizeof(float));
@@ -849,8 +891,59 @@ void _mlir_ciface_aether_cuda_gemm_f32_zero(const MR2DF32 *A, const MR2DF32 *B, 
   launch_gemm_f32_impl(A, B, C, 1);
 }
 
-void _mlir_ciface_aether_cuda_fp8_e4m3_gemm_b128(const MR2DF32 *A, const MR2DI8 *QW,
-                                                 const MR2DF32 *Sc, const MR2DF32 *C) {
+
+/* Cache transposed [N, K] u8 & [Nb, Kb] f32 views for MLIR FP8 weights so compiled
+ * `.aetherbc` FP8 graphs automatically use our 918 GB/s uint4 GEMV & 172.5 TFLOPS FP8 MMA! */
+typedef struct {
+  const void *q_host;
+  const void *s_host;
+  int64_t K, N;
+  CUdeviceptr dW_nk;
+  CUdeviceptr dS_nk;
+} AetherFP8PackedEntry;
+static AetherFP8PackedEntry g_fp8_packed[256];
+static int g_fp8_packed_next = 0;
+
+static void get_or_pack_fp8_nk(const uint8_t *q_kn, const float *s_kbn, int64_t K, int64_t N,
+                               int64_t Kb, int64_t Nb, CUdeviceptr *out_w, CUdeviceptr *out_s) {
+  for (int i = 0; i < 256; ++i) {
+    if (g_fp8_packed[i].q_host == q_kn && g_fp8_packed[i].s_host == s_kbn &&
+        g_fp8_packed[i].K == K && g_fp8_packed[i].N == N && g_fp8_packed[i].dW_nk != 0) {
+      *out_w = g_fp8_packed[i].dW_nk;
+      *out_s = g_fp8_packed[i].dS_nk;
+      g_cuda.stats.wcache_hits++;
+      return;
+    }
+  }
+  g_cuda.stats.wcache_misses++;
+  if (g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
+  uint8_t *w_nk = (uint8_t *)malloc((size_t)(N * K));
+  float *s_nk = (float *)malloc((size_t)(Nb * Kb) * sizeof(float));
+  for (int64_t k = 0; k < K; ++k)
+    for (int64_t n = 0; n < N; ++n)
+      w_nk[n * K + k] = q_kn[k * N + n];
+  for (int64_t kb = 0; kb < Kb; ++kb)
+    for (int64_t nb = 0; nb < Nb; ++nb)
+      s_nk[nb * Kb + kb] = s_kbn[kb * Nb + nb];
+  int slot = g_fp8_packed_next;
+  g_fp8_packed_next = (g_fp8_packed_next + 1) % 256;
+  if (g_fp8_packed[slot].dW_nk) g_cuda.cuMemFree(g_fp8_packed[slot].dW_nk);
+  if (g_fp8_packed[slot].dS_nk) g_cuda.cuMemFree(g_fp8_packed[slot].dS_nk);
+  g_cuda.cuMemAlloc(&g_fp8_packed[slot].dW_nk, (size_t)(N * K));
+  g_cuda.cuMemAlloc(&g_fp8_packed[slot].dS_nk, (size_t)(Nb * Kb) * sizeof(float));
+  g_cuda.cuMemcpyHtoD(g_fp8_packed[slot].dW_nk, w_nk, (size_t)(N * K));
+  g_cuda.cuMemcpyHtoD(g_fp8_packed[slot].dS_nk, s_nk, (size_t)(Nb * Kb) * sizeof(float));
+  free(w_nk); free(s_nk);
+  g_fp8_packed[slot].q_host = q_kn;
+  g_fp8_packed[slot].s_host = s_kbn;
+  g_fp8_packed[slot].K = K;
+  g_fp8_packed[slot].N = N;
+  *out_w = g_fp8_packed[slot].dW_nk;
+  *out_s = g_fp8_packed[slot].dS_nk;
+}
+
+static void launch_fp8_b128_impl(const MR2DF32 *A, const MR2DI8 *QW,
+                                 const MR2DF32 *Sc, const MR2DF32 *C, int beta_zero) {
   cuda_ensure_init();
   const float *a_ptr = A->aligned + A->offset;
   const uint8_t *q_ptr = (const uint8_t *)(QW->aligned + QW->offset);
@@ -863,14 +956,56 @@ void _mlir_ciface_aether_cuda_fp8_e4m3_gemm_b128(const MR2DF32 *A, const MR2DI8 
   size_t szS = (size_t)(Kb * Nb) * sizeof(float);
   size_t szC = (size_t)(M * N) * sizeof(float);
   int64_t lda = A->strides[0], ldq = QW->strides[0], ldsc = Sc->strides[0], ldc = C->strides[0];
+
+  /* Fast hardware path: M <= 8 uint4 FP8 GEMV OR M > 8 FP8 Tensor Core MMA (`AETHER_CUDA_MMA=1`)! */
+  int use_fast_nk = (lda == K && ldq == N && ldsc == Nb && ldc == N && (K % 128 == 0) && (N % 128 == 0) &&
+                     (M <= 8 || g_cuda.use_mma));
+  if (use_fast_nk && g_cuda.step_active) {
+    CUdeviceptr dA = resident_resolve_input(a_ptr, szA, 0, 0);
+    CUdeviceptr dWnk = 0, dSnk = 0;
+    get_or_pack_fp8_nk(q_ptr, s_ptr, K, N, Kb, Nb, &dWnk, &dSnk);
+    CUdeviceptr dC = resident_resolve_output(c_ptr, szC, !beta_zero);
+    int64_t p_lda = K, p_ldw = K, p_lds = Kb, p_ldc = N;
+    int p_ue = 0;
+    if (M <= 8) {
+      void *p[13] = {&dA, &p_lda, &dWnk, &p_ldw, &dSnk, &p_lds, &p_ue, &dC, &p_ldc, &M, &N, &K, &beta_zero};
+      unsigned int gx = (unsigned int)((N + 3) / 4);
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemv_f32_fp8_b128, gx, 1, 1, 32, 4, 1, 0, g_cuda.stream, p, NULL);
+      if (rc != 0) cuda_die("cuLaunchKernel(mlir_fp8_gemv)", rc);
+    } else {
+      if (g_cuda.d_fp8_act_scratch_cap < (size_t)(M * K) && g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
+      CUdeviceptr dAq = cuda_ensure_raw(&g_cuda.d_fp8_act_scratch, &g_cuda.d_fp8_act_scratch_cap, (size_t)(M * K));
+      int64_t tot = M * K;
+      float inv_sc = 1.0f, sc_a = 1.0f;
+      void *pc[4] = {&dA, &dAq, &inv_sc, &tot};
+      g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
+      void *p[14] = {&dAq, &p_lda, &sc_a, &dWnk, &p_ldw, &dSnk, &p_lds, &p_ue, &dC, &p_ldc, &M, &N, &K, &beta_zero};
+      if (M <= 64) {
+        unsigned int gx = (unsigned int)((N + 63) / 64), gy = (unsigned int)((M + 63) / 64);
+        g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_e4m3_mma_m64, gx, gy, 1, 128, 1, 1, 0, g_cuda.stream, p, NULL);
+      } else {
+        unsigned int gx = (unsigned int)((N + 63) / 64), gy = (unsigned int)((M + 127) / 128);
+        g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_e4m3_mma, gx, gy, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
+      }
+    }
+    g_cuda.stats.launch_count++;
+    return;
+  }
+
   unsigned int gx = (unsigned int)((N + 63) / 64);
   unsigned int gy = (unsigned int)((M + 63) / 64);
-
   if (g_cuda.step_active) {
     CUdeviceptr dA = resident_resolve_input(a_ptr, szA, 0, 0);
     CUdeviceptr dQ = resident_resolve_input(q_ptr, szQ, 1, 1);
     CUdeviceptr dS = resident_resolve_input(s_ptr, szS, 1, 2);
-    CUdeviceptr dC = resident_resolve_output(c_ptr, szC, 1);
+    CUdeviceptr dC = resident_resolve_output(c_ptr, szC, !beta_zero);
+    if (beta_zero) {
+      /* Clear dC safely before legacy scalar kernel accumulates into C */
+      float *z = (float *)calloc(1, szC);
+      g_cuda.cuMemcpyHtoDAsync(dC, z, szC, g_cuda.stream);
+      if (!g_cuda.step_capturing) g_cuda.cuStreamSynchronize(g_cuda.stream);
+      free(z);
+    }
     void *params[11] = {&dA, &lda, &dQ, &ldq, &dS, &ldsc, &dC, &ldc, &M, &N, &K};
     CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_fp8_b128, gx, gy, 1, 16, 16, 1, 0, g_cuda.stream, params, NULL);
     if (rc != 0) cuda_die("cuLaunchKernel(fp8_b128_res)", rc);
@@ -883,9 +1018,11 @@ void _mlir_ciface_aether_cuda_fp8_e4m3_gemm_b128(const MR2DF32 *A, const MR2DI8 
   CUdeviceptr dS = cuda_get_cached_weight(s_ptr, szS, 2);
   CUdeviceptr dC = cuda_ensure_buf(3, szC);
   g_cuda.cuMemcpyHtoD(dA, a_ptr, szA);
+  if (beta_zero) {
+    memset(c_ptr, 0, szC);
+  }
   g_cuda.cuMemcpyHtoD(dC, c_ptr, szC);
   g_cuda.stats.htod_ops += 2; g_cuda.stats.htod_bytes += szA + szC;
-
   void *params[11] = {&dA, &lda, &dQ, &ldq, &dS, &ldsc, &dC, &ldc, &M, &N, &K};
   CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_fp8_b128, gx, gy, 1, 16, 16, 1, 0, NULL, params, NULL);
   if (rc != 0) cuda_die("cuLaunchKernel(fp8_b128)", rc);
@@ -894,6 +1031,16 @@ void _mlir_ciface_aether_cuda_fp8_e4m3_gemm_b128(const MR2DF32 *A, const MR2DI8 
   g_cuda.cuMemcpyDtoH(c_ptr, dC, szC);
   g_cuda.stats.dtoh_ops++; g_cuda.stats.dtoh_bytes += szC;
   g_cuda.stats.launch_count++;
+}
+
+void _mlir_ciface_aether_cuda_fp8_e4m3_gemm_b128(const MR2DF32 *A, const MR2DI8 *QW,
+                                                 const MR2DF32 *Sc, const MR2DF32 *C) {
+  launch_fp8_b128_impl(A, QW, Sc, C, 0);
+}
+
+void _mlir_ciface_aether_cuda_fp8_e4m3_gemm_b128_zero(const MR2DF32 *A, const MR2DI8 *QW,
+                                                      const MR2DF32 *Sc, const MR2DF32 *C) {
+  launch_fp8_b128_impl(A, QW, Sc, C, 1);
 }
 
 void _mlir_ciface_aether_cuda_rmsnorm_f32(const MR2DF32 *X, const MR1DF32 *W,
@@ -1195,6 +1342,153 @@ void _mlir_ciface_aether_cuda_softmax_f32(const MR2DF32 *X, const MR2DF32 *Y) {
   else { g_cuda.cuMemcpyDtoH(tmpY, dY, sz); unpack_2d_f32(y_ptr, tmpY, M, D, ldy); }
   g_cuda.stats.dtoh_ops++; g_cuda.stats.dtoh_bytes += sz;
   free(tmpX); free(tmpY);
+  g_cuda.stats.launch_count++;
+}
+
+
+void _mlir_ciface_aether_cuda_copy_3d_f32(const MR3DF32 *S, const MR3DF32 *D) {
+  cuda_ensure_init();
+  const float *s_ptr = S->aligned + S->offset;
+  float *d_ptr = D->aligned + D->offset;
+  size_t sz = (size_t)(S->sizes[0] * S->sizes[1] * S->sizes[2]) * sizeof(float);
+  if (g_cuda.step_active) {
+    CUdeviceptr dSrc = resident_resolve_input(s_ptr, sz, 0, 0);
+    CUdeviceptr dDst = resident_resolve_output(d_ptr, sz, 0);
+    if (dDst != dSrc) g_cuda.cuMemcpyDtoDAsync(dDst, dSrc, sz, g_cuda.stream);
+    return;
+  }
+  memcpy(d_ptr, s_ptr, sz);
+}
+
+static void mark_step_input_mutated(const void *host_ptr, size_t bytes) {
+  for (int i = 0; i < g_cuda.step_num_in; ++i) {
+    if (g_cuda.step_in_ptrs[i] == host_ptr && g_cuda.step_in_bytes[i] == bytes) {
+      g_cuda.step_in_mutated[i] = 1;
+      g_cuda.kv_input_uploaded[i] = 1;
+      g_cuda.kv_input_tag[i] = host_ptr;
+      return;
+    }
+  }
+}
+
+void _mlir_ciface_aether_cuda_paged_kv_write_f32(const MR3DF32 *K, const MR3DF32 *V,
+                                                 const MR4DF32 *K_cache, const MR4DF32 *V_cache,
+                                                 const MR1DI32 *slot_map) {
+  cuda_ensure_init();
+  int num_tok = (int)K->sizes[0], n_kv = (int)K->sizes[1], hd = (int)K->sizes[2];
+  int bs = (int)K_cache->sizes[1];
+  size_t szKV = (size_t)(K->sizes[0] * K->sizes[1] * K->sizes[2]) * sizeof(float);
+  size_t szC = (size_t)(K_cache->sizes[0] * K_cache->sizes[1] * K_cache->sizes[2] * K_cache->sizes[3]) * sizeof(float);
+  size_t szS = (size_t)slot_map->sizes[0] * sizeof(int32_t);
+  int64_t k_st = K->strides[0], k_sh = K->strides[1];
+  int64_t v_st = V->strides[0], v_sh = V->strides[1];
+  int64_t kc_sb = K_cache->strides[0], kc_so = K_cache->strides[1], kc_sh = K_cache->strides[2];
+  int64_t vc_sb = V_cache->strides[0], vc_so = V_cache->strides[1], vc_sh = V_cache->strides[2];
+  unsigned int bdim = (unsigned int)(hd < 256 ? hd : 256);
+
+  if (g_cuda.step_active) {
+    CUdeviceptr dK = resident_resolve_input(K->aligned + K->offset, szKV, 0, 0);
+    CUdeviceptr dV = resident_resolve_input(V->aligned + V->offset, szKV, 0, 1);
+    CUdeviceptr dKc = resident_resolve_input(K_cache->aligned + K_cache->offset, szC, 0, 2);
+    CUdeviceptr dVc = resident_resolve_input(V_cache->aligned + V_cache->offset, szC, 0, 3);
+    CUdeviceptr dSm = resident_resolve_input(slot_map->aligned + slot_map->offset, szS, 0, 4);
+    mark_step_input_mutated(K_cache->aligned + K_cache->offset, szC);
+    mark_step_input_mutated(V_cache->aligned + V_cache->offset, szC);
+    put_host_map(K_cache->aligned + K_cache->offset, szC, dKc);
+    put_host_map(V_cache->aligned + V_cache->offset, szC, dVc);
+    void *p[19] = {&dK, &k_st, &k_sh, &dV, &v_st, &v_sh,
+                   &dKc, &kc_sb, &kc_so, &kc_sh, &dVc, &vc_sb, &vc_so, &vc_sh,
+                   &dSm, &num_tok, &n_kv, &bs, &hd};
+    CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_mlir_paged_kv_write,
+                                        (unsigned int)num_tok, (unsigned int)n_kv, 1,
+                                        bdim, 1, 1, 0, g_cuda.stream, p, NULL);
+    if (rc != 0) cuda_die("cuLaunchKernel(mlir_paged_kv_write)", rc);
+    g_cuda.stats.launch_count++;
+    return;
+  }
+
+  CUdeviceptr dK = cuda_ensure_buf(0, szKV), dV = cuda_ensure_buf(1, szKV);
+  CUdeviceptr dKc = cuda_ensure_buf(2, szC), dVc = cuda_ensure_buf(3, szC);
+  CUdeviceptr dSm = cuda_ensure_buf(4, szS);
+  g_cuda.cuMemcpyHtoD(dK, K->aligned + K->offset, szKV);
+  g_cuda.cuMemcpyHtoD(dV, V->aligned + V->offset, szKV);
+  g_cuda.cuMemcpyHtoD(dKc, K_cache->aligned + K_cache->offset, szC);
+  g_cuda.cuMemcpyHtoD(dVc, V_cache->aligned + V_cache->offset, szC);
+  g_cuda.cuMemcpyHtoD(dSm, slot_map->aligned + slot_map->offset, szS);
+  void *p[19] = {&dK, &k_st, &k_sh, &dV, &v_st, &v_sh,
+                 &dKc, &kc_sb, &kc_so, &kc_sh, &dVc, &vc_sb, &vc_so, &vc_sh,
+                 &dSm, &num_tok, &n_kv, &bs, &hd};
+  CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_mlir_paged_kv_write,
+                                      (unsigned int)num_tok, (unsigned int)n_kv, 1,
+                                      bdim, 1, 1, 0, NULL, p, NULL);
+  if (rc != 0) cuda_die("cuLaunchKernel(mlir_paged_kv_write)", rc);
+  g_cuda.cuCtxSynchronize();
+  g_cuda.cuMemcpyDtoH(K_cache->aligned + K_cache->offset, dKc, szC);
+  g_cuda.cuMemcpyDtoH(V_cache->aligned + V_cache->offset, dVc, szC);
+  g_cuda.stats.launch_count++;
+}
+
+void _mlir_ciface_aether_cuda_paged_attention_f32(const MR3DF32 *Q, const MR4DF32 *K_cache,
+                                                  const MR4DF32 *V_cache, const MR2DI32 *bt,
+                                                  const MR1DI32 *ctx_lens, const MR1DI32 *cu_seq,
+                                                  const MR3DF32 *O, float scale, int32_t is_causal) {
+  cuda_ensure_init();
+  int num_tok = (int)Q->sizes[0], n_heads = (int)Q->sizes[1], hd = (int)Q->sizes[2];
+  int num_seqs = (int)ctx_lens->sizes[0];
+  int bs = (int)K_cache->sizes[1], n_kv = (int)K_cache->sizes[2];
+  size_t szQ = (size_t)(Q->sizes[0] * Q->sizes[1] * Q->sizes[2]) * sizeof(float);
+  size_t szC = (size_t)(K_cache->sizes[0] * K_cache->sizes[1] * K_cache->sizes[2] * K_cache->sizes[3]) * sizeof(float);
+  size_t szBT = (size_t)(bt->sizes[0] * bt->sizes[1]) * sizeof(int32_t);
+  size_t szCL = (size_t)ctx_lens->sizes[0] * sizeof(int32_t);
+  size_t szCU = (size_t)cu_seq->sizes[0] * sizeof(int32_t);
+  int64_t q_st = Q->strides[0], q_sh = Q->strides[1];
+  int64_t kc_sb = K_cache->strides[0], kc_so = K_cache->strides[1], kc_sh = K_cache->strides[2];
+  int64_t vc_sb = V_cache->strides[0], vc_so = V_cache->strides[1], vc_sh = V_cache->strides[2];
+  int64_t bt_sr = bt->strides[0];
+  int64_t o_st = O->strides[0], o_sh = O->strides[1];
+
+  if (g_cuda.step_active) {
+    CUdeviceptr dQ = resident_resolve_input(Q->aligned + Q->offset, szQ, 0, 0);
+    CUdeviceptr dKc = resident_resolve_input(K_cache->aligned + K_cache->offset, szC, 0, 1);
+    CUdeviceptr dVc = resident_resolve_input(V_cache->aligned + V_cache->offset, szC, 0, 2);
+    CUdeviceptr dBT = resident_resolve_input(bt->aligned + bt->offset, szBT, 0, 3);
+    CUdeviceptr dCL = resident_resolve_input(ctx_lens->aligned + ctx_lens->offset, szCL, 0, 4);
+    CUdeviceptr dCU = resident_resolve_input(cu_seq->aligned + cu_seq->offset, szCU, 0, 5);
+    CUdeviceptr dO = resident_resolve_output(O->aligned + O->offset, szQ, 0);
+    void *p[26] = {&dQ, &q_st, &q_sh, &dKc, &kc_sb, &kc_so, &kc_sh,
+                   &dVc, &vc_sb, &vc_so, &vc_sh, &dBT, &bt_sr, &dCL, &dCU,
+                   &dO, &o_st, &o_sh, &num_tok, &num_seqs, &n_heads, &n_kv,
+                   &bs, &hd, &scale, &is_causal};
+    CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_mlir_paged_attn,
+                                        (unsigned int)num_tok, (unsigned int)n_heads, 1,
+                                        32, 8, 1, 0, g_cuda.stream, p, NULL);
+    if (rc != 0) cuda_die("cuLaunchKernel(mlir_paged_attn)", rc);
+    g_cuda.stats.launch_count++;
+    return;
+  }
+
+  CUdeviceptr dQ = 0, dKc = 0, dVc = 0, dBT = 0, dCL = 0, dCU = 0, dO = 0;
+  g_cuda.cuMemAlloc(&dQ, szQ); g_cuda.cuMemAlloc(&dKc, szC); g_cuda.cuMemAlloc(&dVc, szC);
+  g_cuda.cuMemAlloc(&dBT, szBT); g_cuda.cuMemAlloc(&dCL, szCL); g_cuda.cuMemAlloc(&dCU, szCU);
+  g_cuda.cuMemAlloc(&dO, szQ);
+  g_cuda.cuMemcpyHtoD(dQ, Q->aligned + Q->offset, szQ);
+  g_cuda.cuMemcpyHtoD(dKc, K_cache->aligned + K_cache->offset, szC);
+  g_cuda.cuMemcpyHtoD(dVc, V_cache->aligned + V_cache->offset, szC);
+  g_cuda.cuMemcpyHtoD(dBT, bt->aligned + bt->offset, szBT);
+  g_cuda.cuMemcpyHtoD(dCL, ctx_lens->aligned + ctx_lens->offset, szCL);
+  g_cuda.cuMemcpyHtoD(dCU, cu_seq->aligned + cu_seq->offset, szCU);
+  void *p[26] = {&dQ, &q_st, &q_sh, &dKc, &kc_sb, &kc_so, &kc_sh,
+                 &dVc, &vc_sb, &vc_so, &vc_sh, &dBT, &bt_sr, &dCL, &dCU,
+                 &dO, &o_st, &o_sh, &num_tok, &num_seqs, &n_heads, &n_kv,
+                 &bs, &hd, &scale, &is_causal};
+  CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_mlir_paged_attn,
+                                      (unsigned int)num_tok, (unsigned int)n_heads, 1,
+                                      32, 8, 1, 0, NULL, p, NULL);
+  if (rc != 0) cuda_die("cuLaunchKernel(mlir_paged_attn)", rc);
+  g_cuda.cuCtxSynchronize();
+  g_cuda.cuMemcpyDtoH(O->aligned + O->offset, dO, szQ);
+  g_cuda.cuMemFree(dQ); g_cuda.cuMemFree(dKc); g_cuda.cuMemFree(dVc);
+  g_cuda.cuMemFree(dBT); g_cuda.cuMemFree(dCL); g_cuda.cuMemFree(dCU); g_cuda.cuMemFree(dO);
   g_cuda.stats.launch_count++;
 }
 

@@ -795,9 +795,12 @@ struct LowerFusedDequantMatmulOp : public OpConversionPattern<aether::MatmulOp> 
     Value zeroF = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0f));
     {
       auto initM = rewriter.create<scf::ForOp>(loc, c0, mDim, c1);
+      bool singleM = !outTy.isDynamicDim(0) && outTy.getDimSize(0) == 1;
+      if (!singleM) initM->setAttr("aether.fp8_zero_init", rewriter.getUnitAttr());
       OpBuilder::InsertionGuard gInit(rewriter);
       rewriter.setInsertionPointToStart(initM.getBody());
       auto initN = rewriter.create<scf::ForOp>(loc, c0, nDim, c1);
+      if (singleM) initN->setAttr("aether.fp8_zero_init", rewriter.getUnitAttr());
       rewriter.setInsertionPointToStart(initN.getBody());
       rewriter.create<memref::StoreOp>(loc, zeroF, outBuf,
                                        ValueRange{initM.getInductionVar(), initN.getInductionVar()});
@@ -2260,6 +2263,9 @@ struct LowerPagedKVWriteOp : public OpConversionPattern<aether::PagedKVWriteOp> 
                           : Value(rewriter.create<arith::ConstantIndexOp>(loc, cacheTy.getDimSize(1)));
 
     auto tokLoop = rewriter.create<scf::ForOp>(loc, c0, numTokens, c1);
+    bool singleTok = !keyTy.isDynamicDim(0) && keyTy.getDimSize(0) == 1;
+    if (!singleTok)
+      tokLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("paged_kv_write"));
     {
       OpBuilder::InsertionGuard g1(rewriter);
       rewriter.setInsertionPointToStart(tokLoop.getBody());
@@ -2268,6 +2274,8 @@ struct LowerPagedKVWriteOp : public OpConversionPattern<aether::PagedKVWriteOp> 
       Value slot = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), slotRaw);
       Value valid = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, slot, c0);
       auto ifValid = rewriter.create<scf::IfOp>(loc, valid, /*withElseRegion=*/false);
+      if (singleTok)
+        ifValid->setAttr("aether.semantic_op", rewriter.getStringAttr("paged_kv_write"));
       rewriter.setInsertionPointToStart(&ifValid.getThenRegion().front());
       Value blkId = rewriter.create<arith::DivSIOp>(loc, slot, blockSize);
       Value blkOff = rewriter.create<arith::RemSIOp>(loc, slot, blockSize);
@@ -2349,6 +2357,13 @@ struct LowerPagedAttentionOp : public OpConversionPattern<aether::PagedAttention
     bool isCausal = op.getCausal();
 
     auto seqLoop = rewriter.create<scf::ForOp>(loc, c0, numSeqs, c1);
+    bool singleSeq = !ctxTy.isDynamicDim(0) && ctxTy.getDimSize(0) == 1;
+    if (!singleSeq) {
+      seqLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("paged_attention"));
+      seqLoop->setAttr("aether.paged_scale",
+                       rewriter.getF32FloatAttr(static_cast<float>(op.getScale().convertToDouble())));
+      seqLoop->setAttr("aether.paged_causal", rewriter.getBoolAttr(isCausal));
+    }
     {
       OpBuilder::InsertionGuard gSeq(rewriter);
       rewriter.setInsertionPointToStart(seqLoop.getBody());
@@ -2365,6 +2380,12 @@ struct LowerPagedAttentionOp : public OpConversionPattern<aether::PagedAttention
       Value ctxLen = rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(), ctxLenRaw);
 
       auto qiLoop = rewriter.create<scf::ForOp>(loc, c0, qLen, c1);
+      if (singleSeq) {
+        qiLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("paged_attention"));
+        qiLoop->setAttr("aether.paged_scale",
+                        rewriter.getF32FloatAttr(static_cast<float>(op.getScale().convertToDouble())));
+        qiLoop->setAttr("aether.paged_causal", rewriter.getBoolAttr(isCausal));
+      }
       rewriter.setInsertionPointToStart(qiLoop.getBody());
       Value qi = qiLoop.getInductionVar();
       Value tokPos = rewriter.create<arith::AddIOp>(loc, qStart, qi);

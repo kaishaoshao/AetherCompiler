@@ -12,8 +12,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define AETHER_MAX_TENSORS 64
-#define AETHER_MAX_ARGS 64
+#define AETHER_MAX_TENSORS 1024
+#define AETHER_MAX_ARGS 1024
 #define AETHER_PATH_MAX 1024
 
 typedef struct {
@@ -65,6 +65,7 @@ struct aether_session {
   /* x86_cpu backend state */
   void *dl_handle;
   void *fn_ptr;
+  void (*entry_packed)(void **);
   int32_t cuda_full_graph;
   void (*cuda_begin_step)(const void *const *, const size_t *, int32_t,
                           void *const *, const size_t *, int32_t,
@@ -343,6 +344,7 @@ static aether_status_t x86_init(aether_session_t *s) {
   s->dl_handle = dlopen(s->artifact_path, RTLD_NOW | RTLD_LOCAL);
   if (!s->dl_handle) return AETHER_ERR_DLOPEN;
   s->fn_ptr = dlsym(s->dl_handle, s->c_symbol);
+  { union { void *p; void (*fn)(void **); } up; up.p = dlsym(s->dl_handle, "aether_entry_packed"); s->entry_packed = up.fn; }
   if (!s->fn_ptr) {
     dlclose(s->dl_handle);
     s->dl_handle = NULL;
@@ -431,11 +433,11 @@ static aether_status_t x86_run(aether_session_t *s,
     if (s->cuda_try_replay_graph()) {
       return AETHER_OK;
     }
-    aether_status_t st = invoke_ciface_ptrs(s->fn_ptr, ptrs, idx);
+    aether_status_t st = s->entry_packed ? (s->entry_packed(ptrs), AETHER_OK) : invoke_ciface_ptrs(s->fn_ptr, ptrs, idx);
     s->cuda_end_step();
     return st;
   }
-  return invoke_ciface_ptrs(s->fn_ptr, ptrs, idx);
+  return s->entry_packed ? (s->entry_packed(ptrs), AETHER_OK) : invoke_ciface_ptrs(s->fn_ptr, ptrs, idx);
 }
 
 static void x86_destroy(aether_session_t *s) {
