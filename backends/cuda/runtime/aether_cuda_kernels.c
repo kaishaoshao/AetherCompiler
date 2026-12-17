@@ -604,6 +604,10 @@ void aether_ptx_mul_f32(const float *A, const float *B, float *Y, i64 total) {
 //   - InferGen O(w) Sliding Window (window_tokens > 0) + evicted block (-1) skip
 //   - Online-Softmax (Dao et al.) in registers with warp-shuffle reductions
 // ============================================================================
+__attribute__((address_space(3))) static float g_fdM[8];
+__attribute__((address_space(3))) static float g_fdL[8];
+__attribute__((address_space(3))) static float g_fdO[8][256];
+
 __attribute__((nvptx_kernel))
 void aether_ptx_ragged_paged_attention_f32(
     const float *Q,             // [total_q_tokens, num_q_heads, D]
@@ -620,9 +624,11 @@ void aether_ptx_ragged_paged_attention_f32(
     int max_blocks_per_seq,
     int window_tokens,
     float scale) {
+  // FlashDecoding 8-Warp Split-KV: Block = (32, 8, 1) = 256 threads per (q_idx, qh)
   int q_idx = __nvvm_read_ptx_sreg_ctaid_x();
   int qh = __nvvm_read_ptx_sreg_ctaid_y();
-  int lane = __nvvm_read_ptx_sreg_tid_x();
+  int lane = __nvvm_read_ptx_sreg_tid_x(); // 0..31 along head_dim
+  int wy = __nvvm_read_ptx_sreg_tid_y();   // 0..7 split-KV warp index
 
   int seq_id = seq_ids[q_idx];
   int q_pos = q_positions[q_idx];
@@ -638,7 +644,7 @@ void aether_ptx_ragged_paged_attention_f32(
   const float *q_ptr = Q + q_base;
   float *o_ptr = O + q_base;
 
-  // Support head_dim up to 256 entirely in registers (8 regs/lane)
+  // Support head_dim up to 256 in registers (8 floats/lane)
   float q_reg[8];
   float o_reg[8];
   #pragma unroll
@@ -653,7 +659,8 @@ void aether_ptx_ragged_paged_attention_f32(
   i64 block_floats = (i64)num_kv_heads * (i64)block_size * (i64)head_dim;
   const int *bt = block_tables + (i64)seq_id * (i64)max_blocks_per_seq;
 
-  for (int t = start_pos; t <= q_pos; ++t) {
+  // Phase 1: 8 warps scan KV tokens in parallel (strided by 8)
+  for (int t = start_pos + wy; t <= q_pos; t += 8) {
     int lb = t / block_size;
     int off = t - lb * block_size;
     int pb = bt[lb];
@@ -689,16 +696,53 @@ void aether_ptx_ragged_paged_attention_f32(
     }
   }
 
-  float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+  if (lane == 0) {
+    g_fdM[wy] = m_i;
+    g_fdL[wy] = l_i;
+  }
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int d = lane + k * 32;
     if (d < head_dim) {
-      o_ptr[d] = o_reg[k] * inv_l;
+      g_fdO[wy][d] = o_reg[k];
+    }
+  }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  // Phase 2: Warp 0 merges all 8 partial online-softmax states exactly!
+  if (wy == 0) {
+    float m_global = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_fdL[w] > 0.0f && g_fdM[w] > m_global) m_global = g_fdM[w];
+    }
+    float w_sc[8];
+    float l_global = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_fdL[w] > 0.0f) {
+        float sc = ptx_exp_f32(g_fdM[w] - m_global);
+        w_sc[w] = sc;
+        l_global += g_fdL[w] * sc;
+      } else {
+        w_sc[w] = 0.0f;
+      }
+    }
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          acc += g_fdO[w][d] * w_sc[w];
+        }
+        o_ptr[d] = acc * inv_l;
+      }
     }
   }
 }
-
 
 // ============================================================================
 // Kernel 11: Coalesced (32 x 4) Decode GEMV (`M <= 4`)
@@ -750,5 +794,687 @@ void aether_ptx_gemv_f32(const float *A, i64 lda,
       float s3 = g_gemvRed[3][0][tx] + g_gemvRed[3][1][tx] + g_gemvRed[3][2][tx] + g_gemvRed[3][3][tx];
       C[3 * ldc + col] = beta_zero ? s3 : (C[3 * ldc + col] + s3);
     }
+  }
+}
+
+
+// ============================================================================
+// Route G (CUDA v4) Helpers: BF16 / FP8 E4M3FN / UE8M0 / 128-bit Vector Loads
+// ============================================================================
+typedef unsigned short u16;
+typedef struct __attribute__((aligned(16))) { u32 x, y, z, w; } u32x4;
+
+static inline u16 ptx_f32_to_bf16(float x) {
+  u16 r;
+  __asm__("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(x));
+  return r;
+}
+
+static inline float ptx_bf16_to_f32(u16 h) {
+  u32 bits = ((u32)h) << 16;
+  float f;
+  __asm__("mov.b32 %0, %1;" : "=f"(f) : "r"(bits));
+  return f;
+}
+
+static inline float ptx_ue8m0_to_f32(u8 e) {
+  // IEEE/OCP MX UE8M0: pure power-of-two exponent 2^(e - 127), encoded directly into FP32 exp bits!
+  u32 bits = ((u32)e) << 23;
+  float f;
+  __asm__("mov.b32 %0, %1;" : "=f"(f) : "r"(bits));
+  return f;
+}
+
+static inline float ptx_fp8_e4m3_to_f32(u8 q) {
+  u32 sign = ((u32)q >> 7) & 1u;
+  u32 exp = ((u32)q >> 3) & 0xFu;
+  u32 mant = (u32)q & 0x7u;
+  u32 bits;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      bits = sign << 31;
+    } else {
+      // Subnormal: mant * 2^-9
+      float v = (float)mant * 0.001953125f;
+      return sign ? -v : v;
+    }
+  } else {
+    bits = (sign << 31) | ((exp + 120u) << 23) | (mant << 20);
+  }
+  float f;
+  __asm__("mov.b32 %0, %1;" : "=f"(f) : "r"(bits));
+  return f;
+}
+
+static inline u8 ptx_f32_to_fp8_e4m3_rn(float x) {
+  // Fast hardware PTX 8.4+ FP8 E4M3FN conversion (sm_89 / sm_90 / sm_120)
+  u16 packed;
+  __asm__("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(0.0f), "f"(x));
+  return (u8)(packed & 0xFFu);
+}
+
+static inline unsigned long long ptx_smem_addr(const void __attribute__((address_space(3))) *p) {
+  return (unsigned long long)p;
+}
+
+// ============================================================================
+// Kernel 12: Coalesced F32 -> BF16 & F32 -> FP8 E4M3FN Conversion Kernels
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_f32_to_bf16(const float *X, u16 *Y, i64 total) {
+  i64 idx = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 256 + (i64)__nvvm_read_ptx_sreg_tid_x();
+  if (idx < total) {
+    Y[idx] = ptx_f32_to_bf16(X[idx]);
+  }
+}
+
+__attribute__((nvptx_kernel))
+void aether_ptx_f32_to_fp8_e4m3(const float *X, u8 *Y, float inv_scale, i64 total) {
+  i64 idx = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 256 + (i64)__nvvm_read_ptx_sreg_tid_x();
+  if (idx < total) {
+    Y[idx] = ptx_f32_to_fp8_e4m3_rn(X[idx] * inv_scale);
+  }
+}
+
+// ============================================================================
+// Kernel 13: 128x128 CTA BF16 Tensor Core GEMM (`mma.sync.aligned.m16n8k16`)
+//            with 2-Stage Software-Pipelined `cp.async.cg.shared.global`!
+//
+// Computes C[M, N] = A[M, K] @ W[N, K]^T   (A, W both row-major BF16 u16; C FP32)
+// Grid:  ((N + 127) / 128, (M + 127) / 128, 1)
+// Block: (256, 1, 1) -- 8 warps arranged as 2 warp-rows x 4 warp-cols;
+//                       each warp computes a 64x32 tile (4x4 of 16x8 MMA tiles).
+// Shared Mem: 2 stages x (128x36 + 128x36) u16 = 36,864 B (0 bank conflicts!)
+// ============================================================================
+__attribute__((address_space(3))) static u16 g_bf16A[2][128][40];
+__attribute__((address_space(3))) static u16 g_bf16B[2][128][40];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_gemm_bf16_mma(const u16 *A, i64 lda,
+                              const u16 *W_nk, i64 ldw,
+                              float *C, i64 ldc,
+                              i64 M, i64 N, i64 K, int beta_zero) {
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp_id >> 2;   // 0..1 -> 64 rows each (2 x 64 = 128)
+  int wn = warp_id & 3;    // 0..3 -> 32 cols each (4 x 32 = 128)
+  int g = lane >> 2;       // 0..7
+  int t2 = (lane & 3) * 2; // 0, 2, 4, 6
+
+  i64 row0 = (i64)__nvvm_read_ptx_sreg_ctaid_y() * 128;
+  i64 col0 = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 128;
+
+  // 4x4 MMA tiles per warp -> 64 FP32 accumulators in registers
+  float acc[4][4][4];
+  #pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
+      acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
+    }
+
+  // 256 threads load 128x32 BF16 = 8192 bytes = 512 chunks of 16B (2 chunks/thread!)
+  int load_r0 = tid >> 2;           // 0..63
+  int load_r1 = load_r0 + 64;       // 64..127
+  int load_c = (tid & 3) * 8;       // 0, 8, 16, 24 (8 BF16 = 16 bytes)
+
+  int num_tiles = (int)((K + 31) / 32);
+  int use_cp_async = ((K & 7) == 0 && (lda & 7) == 0 && (ldw & 7) == 0);
+
+  // Helper lambda-style macro to load stage `st` for tile `kt`
+  #define LOAD_BF16_STAGE(ST, KT) do { \
+    i64 kbase = (i64)(KT) * 32; \
+    i64 ga0 = row0 + load_r0, ga1 = row0 + load_r1; \
+    i64 gw0 = col0 + load_r0, gw1 = col0 + load_r1; \
+    if (use_cp_async && kbase + load_c + 8 <= K) { \
+      if (ga0 < M) { \
+        unsigned long long sa0 = ptx_smem_addr(&g_bf16A[ST][load_r0][load_c]); \
+        const void *pa0 = (const void *)(A + ga0 * lda + kbase + load_c); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sa0), "l"(pa0) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_bf16A[ST][load_r0][load_c]) = (u32x4){0,0,0,0}; \
+      } \
+      if (ga1 < M) { \
+        unsigned long long sa1 = ptx_smem_addr(&g_bf16A[ST][load_r1][load_c]); \
+        const void *pa1 = (const void *)(A + ga1 * lda + kbase + load_c); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sa1), "l"(pa1) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_bf16A[ST][load_r1][load_c]) = (u32x4){0,0,0,0}; \
+      } \
+      if (gw0 < N) { \
+        unsigned long long sb0 = ptx_smem_addr(&g_bf16B[ST][load_r0][load_c]); \
+        const void *pb0 = (const void *)(W_nk + gw0 * ldw + kbase + load_c); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sb0), "l"(pb0) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_bf16B[ST][load_r0][load_c]) = (u32x4){0,0,0,0}; \
+      } \
+      if (gw1 < N) { \
+        unsigned long long sb1 = ptx_smem_addr(&g_bf16B[ST][load_r1][load_c]); \
+        const void *pb1 = (const void *)(W_nk + gw1 * ldw + kbase + load_c); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sb1), "l"(pb1) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_bf16B[ST][load_r1][load_c]) = (u32x4){0,0,0,0}; \
+      } \
+    } else { \
+      for (int e = 0; e < 8; ++e) { \
+        i64 kk = kbase + load_c + e; \
+        g_bf16A[ST][load_r0][load_c + e] = (ga0 < M && kk < K) ? A[ga0 * lda + kk] : (u16)0; \
+        g_bf16A[ST][load_r1][load_c + e] = (ga1 < M && kk < K) ? A[ga1 * lda + kk] : (u16)0; \
+        g_bf16B[ST][load_r0][load_c + e] = (gw0 < N && kk < K) ? W_nk[gw0 * ldw + kk] : (u16)0; \
+        g_bf16B[ST][load_r1][load_c + e] = (gw1 < N && kk < K) ? W_nk[gw1 * ldw + kk] : (u16)0; \
+      } \
+    } \
+  } while (0)
+
+  // Prologue: kick off stage 0
+  if (num_tiles > 0) {
+    LOAD_BF16_STAGE(0, 0);
+    if (use_cp_async) __asm__ volatile("cp.async.commit_group;" ::: "memory");
+  }
+
+  for (int kt = 0; kt < num_tiles; ++kt) {
+    int cur = kt & 1;
+    int nxt = cur ^ 1;
+    // Kick off next tile asynchronously before waiting for cur!
+    if (kt + 1 < num_tiles) {
+      LOAD_BF16_STAGE(nxt, kt + 1);
+      if (use_cp_async) __asm__ volatile("cp.async.commit_group;" ::: "memory");
+      if (use_cp_async) __asm__ volatile("cp.async.wait_group 1;" ::: "memory");
+    } else {
+      if (use_cp_async) __asm__ volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+
+    // 2 k-steps of 16 -> 32 unrolled `mma.sync.aligned.m16n8k16` instructions!
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      int koff = ks * 16;
+      u32 a0[4], a1[4], a2[4], a3[4];
+      u32 b0[4], b1[4];
+      #pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        int r = wm * 64 + mi * 16 + g;
+        a0[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_bf16A[cur][r][koff + t2]);
+        a1[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_bf16A[cur][r + 8][koff + t2]);
+        a2[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_bf16A[cur][r][koff + t2 + 8]);
+        a3[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_bf16A[cur][r + 8][koff + t2 + 8]);
+      }
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        int c = wn * 32 + ni * 8 + g;
+        b0[ni] = *(const u32 __attribute__((address_space(3))) *)(&g_bf16B[cur][c][koff + t2]);
+        b1[ni] = *(const u32 __attribute__((address_space(3))) *)(&g_bf16B[cur][c][koff + t2 + 8]);
+      }
+      #pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          __asm__ volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]),
+              "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+            : "r"(a0[mi]), "r"(a1[mi]), "r"(a2[mi]), "r"(a3[mi]),
+              "r"(b0[ni]), "r"(b1[ni]));
+        }
+      }
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+  }
+  #undef LOAD_BF16_STAGE
+
+  // Store 4x4 MMA results to C[M, N]
+  #pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    i64 r0 = row0 + wm * 64 + mi * 16 + g;
+    i64 r1 = r0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      i64 c0 = col0 + wn * 32 + ni * 8 + t2;
+      i64 c1 = c0 + 1;
+      if (r0 < M) {
+        if (c0 < N) C[r0 * ldc + c0] = beta_zero ? acc[mi][ni][0] : (C[r0 * ldc + c0] + acc[mi][ni][0]);
+        if (c1 < N) C[r0 * ldc + c1] = beta_zero ? acc[mi][ni][1] : (C[r0 * ldc + c1] + acc[mi][ni][1]);
+      }
+      if (r1 < M) {
+        if (c0 < N) C[r1 * ldc + c0] = beta_zero ? acc[mi][ni][2] : (C[r1 * ldc + c0] + acc[mi][ni][2]);
+        if (c1 < N) C[r1 * ldc + c1] = beta_zero ? acc[mi][ni][3] : (C[r1 * ldc + c1] + acc[mi][ni][3]);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 14: 128x64 CTA Native FP8 E4M3FN Tensor Core GEMM
+//            (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`)
+//            with Block-128 / UE8M0 Native Scaling (DeepSeek-V4 & Qwen3-FP8!)
+//
+// Computes C[M, N] = (A_fp8[M, K] * scale_A) @ (W_nk_fp8[N, K] * S_w[N/128, K/128])^T
+// Grid:  ((N + 63) / 64, (M + 127) / 128, 1)
+// Block: (256, 1, 1) -- 8 warps arranged as 4 warp-rows x 2 warp-cols;
+//                       each warp computes 32x32 (2x4 of 16x8 MMA tiles).
+// Every K_BLOCK=128 (2 x 64) shares ONE scale S_w[n/128, k/128], applied ONCE!
+// ============================================================================
+__attribute__((address_space(3))) static u8 g_fp8tA[2][128][80]; // 2 x 128x80 = 20,480 B (16B aligned)
+__attribute__((address_space(3))) static u8 g_fp8tB[2][64][80];  // 2 x 64x80  = 10,240 B (16B aligned)
+
+__attribute__((nvptx_kernel))
+void aether_ptx_gemm_fp8_e4m3_mma(const u8 *A_fp8, i64 lda, float scale_A,
+                                  const u8 *W_nk_fp8, i64 ldw,
+                                  const void *S_w, i64 lds, int is_ue8m0,
+                                  float *C, i64 ldc,
+                                  i64 M, i64 N, i64 K, int beta_zero) {
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp_id >> 1;   // 0..3 -> 32 rows each (4 x 32 = 128)
+  int wn = warp_id & 1;    // 0..1 -> 32 cols each (2 x 32 = 64)
+  int g = lane >> 2;       // 0..7
+  int t4 = (lane & 3) * 4; // 0, 4, 8, 12
+
+  i64 row0 = (i64)__nvvm_read_ptx_sreg_ctaid_y() * 128;
+  i64 col0 = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 64;
+  i64 nb = col0 >> 7;      // Entire 64-col CTA lies inside ONE N/128 scale block!
+
+  float acc[2][4][4];
+  float blk_acc[2][4][4];
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
+      acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
+      blk_acc[mi][ni][0] = 0.0f; blk_acc[mi][ni][1] = 0.0f;
+      blk_acc[mi][ni][2] = 0.0f; blk_acc[mi][ni][3] = 0.0f;
+    }
+
+  int ra0 = tid >> 2;        // 0..63
+  int ra1 = ra0 + 64;        // 64..127
+  int ca = (tid & 3) * 16;   // 0, 16, 32, 48
+  int rb = tid >> 2;         // 0..63
+  int cb = (tid & 3) * 16;   // 0, 16, 32, 48
+
+  int num_tiles = (int)((K + 63) / 64);
+  int use_cp_async = ((K & 15) == 0 && (lda & 15) == 0 && (ldw & 15) == 0);
+
+  #define LOAD_FP8_STAGE(ST, KT) do { \
+    i64 kbase = (i64)(KT) * 64; \
+    i64 ga0 = row0 + ra0, ga1 = row0 + ra1, gw = col0 + rb; \
+    if (use_cp_async && kbase + ca + 16 <= K) { \
+      if (ga0 < M) { \
+        unsigned long long sa0 = ptx_smem_addr(&g_fp8tA[ST][ra0][ca]); \
+        const void *pa0 = (const void *)(A_fp8 + ga0 * lda + kbase + ca); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sa0), "l"(pa0) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_fp8tA[ST][ra0][ca]) = (u32x4){0,0,0,0}; \
+      } \
+      if (ga1 < M) { \
+        unsigned long long sa1 = ptx_smem_addr(&g_fp8tA[ST][ra1][ca]); \
+        const void *pa1 = (const void *)(A_fp8 + ga1 * lda + kbase + ca); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sa1), "l"(pa1) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_fp8tA[ST][ra1][ca]) = (u32x4){0,0,0,0}; \
+      } \
+      if (gw < N) { \
+        unsigned long long sb0 = ptx_smem_addr(&g_fp8tB[ST][rb][cb]); \
+        const void *pb0 = (const void *)(W_nk_fp8 + gw * ldw + kbase + cb); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sb0), "l"(pb0) : "memory"); \
+      } else { \
+        *(u32x4 __attribute__((address_space(3))) *)(&g_fp8tB[ST][rb][cb]) = (u32x4){0,0,0,0}; \
+      } \
+    } else { \
+      for (int e = 0; e < 16; ++e) { \
+        i64 kk = kbase + ca + e; \
+        g_fp8tA[ST][ra0][ca + e] = (ga0 < M && kk < K) ? A_fp8[ga0 * lda + kk] : (u8)0; \
+        g_fp8tA[ST][ra1][ca + e] = (ga1 < M && kk < K) ? A_fp8[ga1 * lda + kk] : (u8)0; \
+        g_fp8tB[ST][rb][cb + e]  = (gw < N && kk < K)  ? W_nk_fp8[gw * ldw + kk] : (u8)0; \
+      } \
+    } \
+  } while (0)
+
+  if (num_tiles > 0) {
+    LOAD_FP8_STAGE(0, 0);
+    if (use_cp_async) __asm__ volatile("cp.async.commit_group;" ::: "memory");
+  }
+
+  for (int kt = 0; kt < num_tiles; ++kt) {
+    int cur = kt & 1;
+    int nxt = cur ^ 1;
+    if (kt + 1 < num_tiles) {
+      LOAD_FP8_STAGE(nxt, kt + 1);
+      if (use_cp_async) __asm__ volatile("cp.async.commit_group;" ::: "memory");
+      if (use_cp_async) __asm__ volatile("cp.async.wait_group 1;" ::: "memory");
+    } else {
+      if (use_cp_async) __asm__ volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      int koff = ks * 32;
+      u32 a0[2], a1[2], a2[2], a3[2];
+      u32 b0[4], b1[4];
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        int r = wm * 32 + mi * 16 + g;
+        a0[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8tA[cur][r][koff + t4]);
+        a1[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8tA[cur][r + 8][koff + t4]);
+        a2[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8tA[cur][r][koff + t4 + 16]);
+        a3[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8tA[cur][r + 8][koff + t4 + 16]);
+      }
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        int c = wn * 32 + ni * 8 + g;
+        b0[ni] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8tB[cur][c][koff + t4]);
+        b1[ni] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8tB[cur][c][koff + t4 + 16]);
+      }
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          __asm__ volatile(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(blk_acc[mi][ni][0]), "+f"(blk_acc[mi][ni][1]),
+              "+f"(blk_acc[mi][ni][2]), "+f"(blk_acc[mi][ni][3])
+            : "r"(a0[mi]), "r"(a1[mi]), "r"(a2[mi]), "r"(a3[mi]),
+              "r"(b0[ni]), "r"(b1[ni]));
+        }
+      }
+    }
+
+    // Every 2 tiles (= 128 K-elements) flush Block-128 scale into `acc`!
+    if ((kt & 1) == 1 || kt == num_tiles - 1) {
+      i64 kb = (i64)(kt >> 1);
+      float sw = is_ue8m0
+          ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + kb])
+          : ((const float *)S_w)[nb * lds + kb];
+      float combined_scale = scale_A * sw;
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          acc[mi][ni][0] += blk_acc[mi][ni][0] * combined_scale;
+          acc[mi][ni][1] += blk_acc[mi][ni][1] * combined_scale;
+          acc[mi][ni][2] += blk_acc[mi][ni][2] * combined_scale;
+          acc[mi][ni][3] += blk_acc[mi][ni][3] * combined_scale;
+          blk_acc[mi][ni][0] = 0.0f; blk_acc[mi][ni][1] = 0.0f;
+          blk_acc[mi][ni][2] = 0.0f; blk_acc[mi][ni][3] = 0.0f;
+        }
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+  }
+  #undef LOAD_FP8_STAGE
+
+  int t2 = (lane & 3) * 2;
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    i64 r0 = row0 + wm * 32 + mi * 16 + g;
+    i64 r1 = r0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      i64 c0 = col0 + wn * 32 + ni * 8 + t2;
+      i64 c1 = c0 + 1;
+      if (r0 < M) {
+        if (c0 < N) C[r0 * ldc + c0] = beta_zero ? acc[mi][ni][0] : (C[r0 * ldc + c0] + acc[mi][ni][0]);
+        if (c1 < N) C[r0 * ldc + c1] = beta_zero ? acc[mi][ni][1] : (C[r0 * ldc + c1] + acc[mi][ni][1]);
+      }
+      if (r1 < M) {
+        if (c0 < N) C[r1 * ldc + c0] = beta_zero ? acc[mi][ni][2] : (C[r1 * ldc + c0] + acc[mi][ni][2]);
+        if (c1 < N) C[r1 * ldc + c1] = beta_zero ? acc[mi][ni][3] : (C[r1 * ldc + c1] + acc[mi][ni][3]);
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 15: Vectorized 128-bit `uint4` HBM3e-Saturating BF16 Decode GEMV (M <= 8)
+//
+// Weight layout: W_nk[N, K] row-major BF16 (direct HuggingFace safetensors layout!)
+// Grid:  ((N + 3) / 4, 1, 1) -- 4 output rows per CTA (1 warp per row)
+// Block: (32, 4, 1)          -- 32 lanes x 16 bytes (`uint4` = 8 BF16) = 512B/warp!
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_gemv_f32_bf16(const float *A, i64 lda,
+                              const u16 *W_nk, i64 ldw,
+                              float *C, i64 ldc,
+                              i64 M, i64 N, i64 K, int beta_zero) {
+  int lane = __nvvm_read_ptx_sreg_tid_x();
+  int wy = __nvvm_read_ptx_sreg_tid_y();
+  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 4 + (i64)wy;
+  if (row_n >= N) return;
+
+  const u16 *w_row = W_nk + row_n * ldw;
+  i64 k_vec_end = (K & ~(i64)7);
+  if (M == 1) {
+    float acc0 = 0.0f;
+    for (i64 k = (i64)lane * 8; k < k_vec_end; k += 256) {
+      u32x4 wv = *(const u32x4 *)(w_row + k);
+      const float *a = A + k;
+      acc0 += a[0] * ptx_bf16_to_f32((u16)(wv.x & 0xFFFFu))
+            + a[1] * ptx_bf16_to_f32((u16)(wv.x >> 16))
+            + a[2] * ptx_bf16_to_f32((u16)(wv.y & 0xFFFFu))
+            + a[3] * ptx_bf16_to_f32((u16)(wv.y >> 16))
+            + a[4] * ptx_bf16_to_f32((u16)(wv.z & 0xFFFFu))
+            + a[5] * ptx_bf16_to_f32((u16)(wv.z >> 16))
+            + a[6] * ptx_bf16_to_f32((u16)(wv.w & 0xFFFFu))
+            + a[7] * ptx_bf16_to_f32((u16)(wv.w >> 16));
+    }
+    for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
+      acc0 += A[k] * ptx_bf16_to_f32(w_row[k]);
+    }
+    float s = ptx_warp_reduce_sum(acc0);
+    if (lane == 0) C[row_n] = beta_zero ? s : (C[row_n] + s);
+    return;
+  }
+
+  float acc[8];
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+  for (i64 k = (i64)lane * 8; k < k_vec_end; k += 256) {
+    u32x4 wv = *(const u32x4 *)(w_row + k);
+    float w0 = ptx_bf16_to_f32((u16)(wv.x & 0xFFFFu));
+    float w1 = ptx_bf16_to_f32((u16)(wv.x >> 16));
+    float w2 = ptx_bf16_to_f32((u16)(wv.y & 0xFFFFu));
+    float w3 = ptx_bf16_to_f32((u16)(wv.y >> 16));
+    float w4 = ptx_bf16_to_f32((u16)(wv.z & 0xFFFFu));
+    float w5 = ptx_bf16_to_f32((u16)(wv.z >> 16));
+    float w6 = ptx_bf16_to_f32((u16)(wv.w & 0xFFFFu));
+    float w7 = ptx_bf16_to_f32((u16)(wv.w >> 16));
+
+    for (i64 m = 0; m < M; ++m) {
+      const float *a = A + m * lda + k;
+      acc[m] += a[0] * w0 + a[1] * w1 + a[2] * w2 + a[3] * w3
+              + a[4] * w4 + a[5] * w5 + a[6] * w6 + a[7] * w7;
+    }
+  }
+  for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
+    float w = ptx_bf16_to_f32(w_row[k]);
+    for (i64 m = 0; m < M; ++m) acc[m] += A[m * lda + k] * w;
+  }
+
+  for (i64 m = 0; m < M; ++m) {
+    float s = ptx_warp_reduce_sum(acc[m]);
+    if (lane == 0) {
+      C[m * ldc + row_n] = beta_zero ? s : (C[m * ldc + row_n] + s);
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 16: Vectorized 128-bit `uint4` HBM3e-Saturating FP8 Block-128 / UE8M0
+//            Decode GEMV (M <= 8) -- Direct DeepSeek-V4 & Qwen3-FP8 Format!
+//
+// Each thread loads 16 FP8 weights (`uint4` = 16 bytes) -> 512B/warp coalesced!
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_gemv_f32_fp8_b128(const float *A, i64 lda,
+                                  const u8 *W_nk, i64 ldw,
+                                  const void *S_w, i64 lds, int is_ue8m0,
+                                  float *C, i64 ldc,
+                                  i64 M, i64 N, i64 K, int beta_zero) {
+  int lane = __nvvm_read_ptx_sreg_tid_x();
+  int wy = __nvvm_read_ptx_sreg_tid_y();
+  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 4 + (i64)wy;
+  if (row_n >= N) return;
+
+  const u8 *w_row = W_nk + row_n * ldw;
+  i64 nb = row_n >> 7;
+  i64 k_vec_end = (K & ~(i64)15);
+  if (M == 1) {
+    float acc0 = 0.0f;
+    for (i64 k = (i64)lane * 16; k < k_vec_end; k += 512) {
+      i64 kb = k >> 7;
+      float sc = is_ue8m0
+          ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + kb])
+          : ((const float *)S_w)[nb * lds + kb];
+      u32x4 wv = *(const u32x4 *)(w_row + k);
+      const float *a = A + k;
+      float part = 0.0f;
+      part += a[0]  * ptx_fp8_e4m3_to_f32((u8)(wv.x & 0xFFu))
+            + a[1]  * ptx_fp8_e4m3_to_f32((u8)((wv.x >> 8) & 0xFFu))
+            + a[2]  * ptx_fp8_e4m3_to_f32((u8)((wv.x >> 16) & 0xFFu))
+            + a[3]  * ptx_fp8_e4m3_to_f32((u8)(wv.x >> 24))
+            + a[4]  * ptx_fp8_e4m3_to_f32((u8)(wv.y & 0xFFu))
+            + a[5]  * ptx_fp8_e4m3_to_f32((u8)((wv.y >> 8) & 0xFFu))
+            + a[6]  * ptx_fp8_e4m3_to_f32((u8)((wv.y >> 16) & 0xFFu))
+            + a[7]  * ptx_fp8_e4m3_to_f32((u8)(wv.y >> 24))
+            + a[8]  * ptx_fp8_e4m3_to_f32((u8)(wv.z & 0xFFu))
+            + a[9]  * ptx_fp8_e4m3_to_f32((u8)((wv.z >> 8) & 0xFFu))
+            + a[10] * ptx_fp8_e4m3_to_f32((u8)((wv.z >> 16) & 0xFFu))
+            + a[11] * ptx_fp8_e4m3_to_f32((u8)(wv.z >> 24))
+            + a[12] * ptx_fp8_e4m3_to_f32((u8)(wv.w & 0xFFu))
+            + a[13] * ptx_fp8_e4m3_to_f32((u8)((wv.w >> 8) & 0xFFu))
+            + a[14] * ptx_fp8_e4m3_to_f32((u8)((wv.w >> 16) & 0xFFu))
+            + a[15] * ptx_fp8_e4m3_to_f32((u8)(wv.w >> 24));
+      acc0 += part * sc;
+    }
+    for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
+      float sc = is_ue8m0
+          ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + (k >> 7)])
+          : ((const float *)S_w)[nb * lds + (k >> 7)];
+      acc0 += A[k] * ptx_fp8_e4m3_to_f32(w_row[k]) * sc;
+    }
+    float s = ptx_warp_reduce_sum(acc0);
+    if (lane == 0) C[row_n] = beta_zero ? s : (C[row_n] + s);
+    return;
+  }
+
+  float acc[8];
+  #pragma unroll
+  for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+  for (i64 k = (i64)lane * 16; k < k_vec_end; k += 512) {
+    i64 kb = k >> 7;
+    float sc = is_ue8m0
+        ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + kb])
+        : ((const float *)S_w)[nb * lds + kb];
+    u32x4 wv = *(const u32x4 *)(w_row + k);
+    u32 words[4] = {wv.x, wv.y, wv.z, wv.w};
+
+    for (i64 m = 0; m < M; ++m) {
+      const float *a = A + m * lda + k;
+      float part = 0.0f;
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        u32 wd = words[p];
+        part += a[p * 4 + 0] * ptx_fp8_e4m3_to_f32((u8)(wd & 0xFFu));
+        part += a[p * 4 + 1] * ptx_fp8_e4m3_to_f32((u8)((wd >> 8) & 0xFFu));
+        part += a[p * 4 + 2] * ptx_fp8_e4m3_to_f32((u8)((wd >> 16) & 0xFFu));
+        part += a[p * 4 + 3] * ptx_fp8_e4m3_to_f32((u8)(wd >> 24));
+      }
+      acc[m] += part * sc;
+    }
+  }
+  for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
+    float sc = is_ue8m0
+        ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + (k >> 7)])
+        : ((const float *)S_w)[nb * lds + (k >> 7)];
+    float w = ptx_fp8_e4m3_to_f32(w_row[k]) * sc;
+    for (i64 m = 0; m < M; ++m) acc[m] += A[m * lda + k] * w;
+  }
+
+  for (i64 m = 0; m < M; ++m) {
+    float s = ptx_warp_reduce_sum(acc[m]);
+    if (lane == 0) {
+      C[m * ldc + row_n] = beta_zero ? s : (C[m * ldc + row_n] + s);
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 17: GPU NeoX Rotary Position Embedding (`aether_ptx_rope_f32`)
+//
+// Applies RoPE in-place on ragged Q[total_q, num_q_heads, D] and
+// K[total_q, num_kv_heads, D] using precomputed cos/sin tables [max_pos, D/2].
+// Grid:  (total_q, num_q_heads + num_kv_heads, 1)
+// Block: (D/2, 1, 1)  (up to 256 threads for head_dim up to 512!)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_rope_f32(float *Q, float *K,
+                         const float *cos_tab, const float *sin_tab,
+                         const int *q_positions,
+                         int num_q_heads, int num_kv_heads, int head_dim) {
+  int qi = __nvvm_read_ptx_sreg_ctaid_x();
+  int hid = __nvvm_read_ptx_sreg_ctaid_y();
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int half = head_dim >> 1;
+  if (tid >= half) return;
+
+  int pos = q_positions[qi];
+  float c = cos_tab[(i64)pos * (i64)half + (i64)tid];
+  float s = sin_tab[(i64)pos * (i64)half + (i64)tid];
+
+  float *vec;
+  if (hid < num_q_heads) {
+    vec = Q + ((i64)qi * (i64)num_q_heads + (i64)hid) * (i64)head_dim;
+  } else {
+    int kvh = hid - num_q_heads;
+    vec = K + ((i64)qi * (i64)num_kv_heads + (i64)kvh) * (i64)head_dim;
+  }
+  float x0 = vec[tid];
+  float x1 = vec[tid + half];
+  vec[tid] = x0 * c - x1 * s;
+  vec[tid + half] = x1 * c + x0 * s;
+}
+
+// ============================================================================
+// Kernel 18: GPU Direct Paged KV-Cache Append (`aether_ptx_kv_append_f32`)
+//
+// Scatters ragged newly-projected K/V tokens directly into GPU-resident
+// Paged KV Pool `K_slab` / `V_slab` [num_blocks, num_kv_heads, block_size, D]
+// with ZERO host transfer!
+// Grid:  (total_q, num_kv_heads, 1)
+// Block: (head_dim, 1, 1)  (or stride loop if head_dim > 256)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_kv_append_f32(const float *K_new, const float *V_new,
+                              float *K_slab, float *V_slab,
+                              const int *block_tables,
+                              const int *seq_ids,
+                              const int *q_positions,
+                              int num_kv_heads, int block_size,
+                              int head_dim, int max_blocks_per_seq) {
+  int qi = __nvvm_read_ptx_sreg_ctaid_x();
+  int kvh = __nvvm_read_ptx_sreg_ctaid_y();
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int ntid = __nvvm_read_ptx_sreg_ntid_x();
+
+  int sid = seq_ids[qi];
+  int pos = q_positions[qi];
+  int lb = pos / block_size;
+  int off = pos - lb * block_size;
+  int pb = block_tables[(i64)sid * (i64)max_blocks_per_seq + (i64)lb];
+  if (pb < 0) return;
+
+  i64 block_floats = (i64)num_kv_heads * (i64)block_size * (i64)head_dim;
+  i64 dst_base = (i64)pb * block_floats +
+                 ((i64)kvh * (i64)block_size + (i64)off) * (i64)head_dim;
+  i64 src_base = ((i64)qi * (i64)num_kv_heads + (i64)kvh) * (i64)head_dim;
+
+  for (int d = tid; d < head_dim; d += ntid) {
+    K_slab[dst_base + d] = K_new[src_base + d];
+    V_slab[dst_base + d] = V_new[src_base + d];
   }
 }

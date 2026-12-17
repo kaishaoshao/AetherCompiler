@@ -93,6 +93,14 @@ def test_cuda_v3_full_graph_cse_zerofill_and_12_ptx_kernels(tmp_path: Path):
         "aether_ptx_softmax_f32",
         "aether_ptx_flash_attention_f32",
         "aether_ptx_ragged_paged_attention_f32",
+        "aether_ptx_f32_to_bf16",
+        "aether_ptx_f32_to_fp8_e4m3",
+        "aether_ptx_gemm_bf16_mma",
+        "aether_ptx_gemm_fp8_e4m3_mma",
+        "aether_ptx_gemv_f32_bf16",
+        "aether_ptx_gemv_f32_fp8_b128",
+        "aether_ptx_rope_f32",
+        "aether_ptx_kv_append_f32",
     ]:
         assert f".visible .entry {kernel}(" in ptx
 
@@ -109,5 +117,30 @@ def test_cuda_v3_full_graph_cse_zerofill_and_12_ptx_kernels(tmp_path: Path):
         "aether_cuda_kv_pool_sync",
         "aether_cuda_ragged_paged_attention_f32",
         "aether_cuda_get_stats",
+        "aether_cuda_bench_bf16_gemm",
+        "aether_cuda_bench_fp8_gemm",
+        "aether_cuda_bench_bf16_gemv",
+        "aether_cuda_bench_fp8_gemv",
+        "aether_cuda_llm_create",
+        "aether_cuda_llm_load_layer_weights",
+        "aether_cuda_llm_bench_decode",
+        "aether_cuda_llm_destroy",
     ]:
         assert sym in nm_out
+
+
+@pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT), reason="Requires LLVM-19 and aether-opt")
+def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
+    clang = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
+    ptx_out = tmp_path / "v4.ptx"
+    subprocess.run(
+        [clang, "--target=nvptx64-nvidia-cuda", "-march=sm_89", "-O3", "-S", "-x", "c",
+         str(REPO_ROOT / "backends/cuda/runtime/aether_cuda_kernels.c"), "-o", str(ptx_out)],
+        check=True,
+    )
+    ptx = ptx_out.read_text(encoding="utf-8")
+    assert ptx.count(".visible .entry ") == 20
+    assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ptx
+    assert "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" in ptx
+    assert "cp.async.cg.shared.global" in ptx
+    assert "cvt.rn.satfinite.e4m3x2.f32" in ptx
