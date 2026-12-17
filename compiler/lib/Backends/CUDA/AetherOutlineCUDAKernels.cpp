@@ -1,17 +1,23 @@
 //===----------------------------------------------------------------------===//
-// AetherOutlineCUDAKernels: Pluggable NVIDIA GPU (NVPTX / CUDA) Backend Pass
+// AetherOutlineCUDAKernels v2: Full-Graph Pluggable NVIDIA GPU Backend Pass
 //
-// 严格消费中端契约 #2 (`.mid.mlir`)，将热点 GEMM 与零物化 FP8 融合矩阵乘自动
-// 外提为 NVIDIA GPU 核函数启动桩（带 `llvm.emit_c_interface`）：
-//   - FP32 `linalg.matmul` / 2D contraction `linalg.generic` -> `@aether_cuda_gemm_f32`
-//   - Fused FP8 E4M3FN Block-128 `scf.for` -> `@aether_cuda_fp8_e4m3_gemm_b128`
-// 底层由 LLVM-19 NVPTX64 后端生成的 PTX 8.5 + `libcuda.so.1` Driver API 执行！
+// 严格消费中端契约 #2 (`.mid.mlir`)，将全部热点算子外提为 NVIDIA GPU 核函数：
+//   1. FP32 GEMM (`linalg.matmul` / 2D contraction) -> `@aether_cuda_gemm_f32`
+//      （若紧邻前置 `linalg.fill(0.0, C)`，融合擦除 CPU 清零循环 -> `@aether_cuda_gemm_f32_zero`）
+//   2. Fused FP8 E4M3FN Block-128 `scf.for` -> `@aether_cuda_fp8_e4m3_gemm_b128`
+//   3. 2D RMSNorm (`aether.semantic_op = "rms_norm"`) -> `@aether_cuda_rmsnorm_f32`
+//   4. 2D SiLU / Fused SwiGLU (`silu(gate) * up`) -> `@aether_cuda_silu_f32` / `@aether_cuda_swiglu_f32`
+//   5. 2D Last-Axis Softmax (`aether.semantic_op = "softmax"`) -> `@aether_cuda_softmax_f32`
+//   6. 3D Online-Softmax FlashAttention (`aether.semantic_op = "flash_attention"`)
+//      -> `@aether_cuda_flash_attention_f32`
 //===----------------------------------------------------------------------===//
 
 #include "aether/Backends/CUDA/Passes.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
@@ -31,8 +37,8 @@ using namespace mlir;
 
 namespace {
 
-static bool isRowMajorRank2(MemRefType mt, bool wantI8) {
-  if (!mt || mt.getRank() != 2)
+static bool isRowMajorRankN(MemRefType mt, int64_t rank, bool wantI8) {
+  if (!mt || mt.getRank() != rank)
     return false;
   if (wantI8 ? !mt.getElementType().isInteger(8) : !mt.getElementType().isF32())
     return false;
@@ -40,15 +46,99 @@ static bool isRowMajorRank2(MemRefType mt, bool wantI8) {
     return true;
   if (auto strided = dyn_cast<StridedLayoutAttr>(mt.getLayout())) {
     auto strides = strided.getStrides();
-    return strides.size() == 2 && strides[1] == 1;
+    return static_cast<int64_t>(strides.size()) == rank && strides.back() == 1;
   }
   return false;
+}
+
+static bool isRowMajorRank2(MemRefType mt, bool wantI8) {
+  return isRowMajorRankN(mt, 2, wantI8);
 }
 
 static bool is2DContractionGeneric(linalg::GenericOp gen) {
   if (gen.getNumDpsInputs() != 2 || gen.getNumDpsInits() != 1)
     return false;
   return gen.getNumLoops() == 3 && gen.getNumReductionLoops() == 1 && gen.getNumParallelLoops() == 2;
+}
+
+static bool isAllParallel2DF32Generic(linalg::GenericOp gen) {
+  if (gen.getNumLoops() != 2 || gen.getNumParallelLoops() != 2 || gen.getNumDpsInits() != 1)
+    return false;
+  if (!isRowMajorRank2(dyn_cast<MemRefType>(gen.getDpsInits()[0].getType()), false))
+    return false;
+  for (Value v : gen.getDpsInputs()) {
+    if (!isRowMajorRank2(dyn_cast<MemRefType>(v.getType()), false))
+      return false;
+  }
+  return true;
+}
+
+/// Match `silu(x) = x / (1.0 + exp(-x))` inside a 1-input 2D parallel linalg.generic
+static bool isSiluExpr(Value v, Value arg0) {
+  auto div = v.getDefiningOp<arith::DivFOp>();
+  if (!div || div.getLhs() != arg0)
+    return false;
+  auto add = div.getRhs().getDefiningOp<arith::AddFOp>();
+  if (!add)
+    return false;
+  Value a = add.getLhs(), b = add.getRhs();
+  auto isOne = [](Value x) {
+    if (auto c = x.getDefiningOp<arith::ConstantOp>())
+      if (auto fa = dyn_cast<FloatAttr>(c.getValue()))
+        return fa.getValueAsDouble() == 1.0;
+    return false;
+  };
+  Value expCand = isOne(a) ? b : (isOne(b) ? a : Value());
+  if (!expCand)
+    return false;
+  auto expOp = expCand.getDefiningOp<math::ExpOp>();
+  if (!expOp)
+    return false;
+  auto negOp = expOp.getOperand().getDefiningOp<arith::NegFOp>();
+  return negOp && negOp.getOperand() == arg0;
+}
+
+enum class EwiseKind { None, Silu, SwiGLU01, SwiGLU10 };
+
+static EwiseKind classifySiluOrSwiGLU(linalg::GenericOp gen) {
+  if (!isAllParallel2DF32Generic(gen))
+    return EwiseKind::None;
+  Block *body = gen.getBody();
+  auto yieldOp = dyn_cast<linalg::YieldOp>(body->getTerminator());
+  if (!yieldOp || yieldOp.getNumOperands() != 1)
+    return EwiseKind::None;
+  Value res = yieldOp.getOperand(0);
+  if (gen.getNumDpsInputs() == 1) {
+    if (isSiluExpr(res, body->getArgument(0)))
+      return EwiseKind::Silu;
+    return EwiseKind::None;
+  }
+  if (gen.getNumDpsInputs() == 2) {
+    if (auto mul = res.getDefiningOp<arith::MulFOp>()) {
+      Value a0 = body->getArgument(0), a1 = body->getArgument(1);
+      if (isSiluExpr(mul.getLhs(), a0) && mul.getRhs() == a1)
+        return EwiseKind::SwiGLU01;
+      if (isSiluExpr(mul.getRhs(), a0) && mul.getLhs() == a1)
+        return EwiseKind::SwiGLU01;
+      if (isSiluExpr(mul.getLhs(), a1) && mul.getRhs() == a0)
+        return EwiseKind::SwiGLU10;
+      if (isSiluExpr(mul.getRhs(), a1) && mul.getLhs() == a0)
+        return EwiseKind::SwiGLU10;
+    }
+  }
+  return EwiseKind::None;
+}
+
+static bool isZeroFillOf(Operation *op, Value targetBuf) {
+  auto fill = dyn_cast_or_null<linalg::FillOp>(op);
+  if (!fill || fill.getDpsInits().size() != 1 || fill.getDpsInits()[0] != targetBuf)
+    return false;
+  auto cst = fill.getDpsInputs()[0].getDefiningOp<arith::ConstantOp>();
+  if (!cst)
+    return false;
+  if (auto fa = dyn_cast<FloatAttr>(cst.getValue()))
+    return fa.getValueAsDouble() == 0.0;
+  return false;
 }
 
 struct FusedFP8CUDAMatch {
@@ -68,9 +158,6 @@ static std::optional<FusedFP8CUDAMatch> matchFusedFP8Loop(scf::ForOp k0Loop) {
 
   Value scVal, qwVal, outVal, lhsVal;
   memref::AllocaOp wRowAlloca;
-  // When N <= 128, --canonicalize folds the single-iteration n0Loop away, so
-  // `memref.load %sc[k/128, 0]` lives directly in k0Loop; when N > 128 it lives
-  // directly inside the first nested n0Loop.
   for (Operation &op : k0Loop.getBody()->without_terminator()) {
     if (auto ld = dyn_cast<memref::LoadOp>(&op)) {
       if (isRowMajorRank2(dyn_cast<MemRefType>(ld.getMemRef().getType()), false)) {
@@ -126,6 +213,80 @@ static std::optional<FusedFP8CUDAMatch> matchFusedFP8Loop(scf::ForOp k0Loop) {
   return FusedFP8CUDAMatch{k0Loop, lhsVal, qwVal, scVal, outVal, wRowAlloca};
 }
 
+struct FlashAttnCUDAMatch {
+  scf::ForOp outerLoop;
+  Value qVal, ktVal, vVal, maskVal, outBuf;
+  float scale;
+  bool hasMask;
+  SmallVector<memref::AllocaOp> deadAllocas;
+};
+
+static std::optional<FlashAttnCUDAMatch> matchFlashAttnLoop(scf::ForOp loop) {
+  auto tag = loop->getAttrOfType<StringAttr>("aether.semantic_op");
+  if (!tag || tag.getValue() != "flash_attention")
+    return std::nullopt;
+  auto hasHeadAttr = loop->getAttrOfType<BoolAttr>("aether.flash_has_head");
+  if (!hasHeadAttr || !hasHeadAttr.getValue())
+    return std::nullopt; // 3D [H, S, D]
+  auto scaleAttr = loop->getAttrOfType<FloatAttr>("aether.flash_scale");
+  auto maskAttr = loop->getAttrOfType<BoolAttr>("aether.flash_has_mask");
+  float scale = scaleAttr ? static_cast<float>(scaleAttr.getValueAsDouble()) : 1.0f;
+  bool hasMask = maskAttr && maskAttr.getValue();
+
+  Value outBuf, maskVal;
+  SmallVector<Value> rank3Loads;
+  SmallVector<memref::AllocaOp> allocas;
+  loop.walk([&](Operation *op) {
+    if (auto st = dyn_cast<memref::StoreOp>(op)) {
+      auto mt = dyn_cast<MemRefType>(st.getMemRef().getType());
+      if (isRowMajorRankN(mt, 3, false))
+        outBuf = st.getMemRef();
+      else if (auto al = st.getMemRef().getDefiningOp<memref::AllocaOp>()) {
+        if (!llvm::is_contained(allocas, al))
+          allocas.push_back(al);
+      }
+    } else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+      Value mr = ld.getMemRef();
+      auto mt = dyn_cast<MemRefType>(mr.getType());
+      if (isRowMajorRankN(mt, 3, false)) {
+        if (!llvm::is_contained(rank3Loads, mr))
+          rank3Loads.push_back(mr);
+      } else if (hasMask && isRowMajorRank2(mt, false)) {
+        if (!mr.getDefiningOp<memref::AllocaOp>())
+          maskVal = mr;
+      }
+    }
+  });
+  if (!outBuf)
+    return std::nullopt;
+  // Filter out outBuf from rank3Loads; order of first appearance in FlashAttention body is Q, Kt, V!
+  SmallVector<Value> inputs3;
+  for (Value v : rank3Loads) {
+    if (v != outBuf)
+      inputs3.push_back(v);
+  }
+  if (inputs3.size() != 3)
+    return std::nullopt;
+  if (hasMask && !maskVal)
+    return std::nullopt;
+  return FlashAttnCUDAMatch{loop, inputs3[0], inputs3[1], inputs3[2], maskVal, outBuf, scale, hasMask, allocas};
+}
+
+/// Erase dead linalg.generic / linalg.fill writers targeting temporary reduction buffer `buf`
+static void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRRewriter &rw) {
+  SmallVector<Operation *> toErase;
+  for (Operation &op : *blk) {
+    if (&op == stopBefore)
+      break;
+    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(&op)) {
+      if (linalgOp.getDpsInits().size() == 1 && linalgOp.getDpsInits()[0] == buf)
+        toErase.push_back(&op);
+    }
+  }
+  for (Operation *op : llvm::reverse(toErase))
+    rw.eraseOp(op);
+}
+
 struct AetherOutlineCUDAKernelsPass
     : public aether::backends::cuda::impl::AetherOutlineCUDAKernelsBase<AetherOutlineCUDAKernelsPass> {
   using Base::Base;
@@ -134,71 +295,141 @@ struct AetherOutlineCUDAKernelsPass
     ModuleOp mod = getOperation();
     MLIRContext *ctx = mod.getContext();
 
-    auto dynLayout = StridedLayoutAttr::get(ctx, ShapedType::kDynamic, {ShapedType::kDynamic, 1});
-    auto dynF32Ty = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout);
-    auto dynI8Ty = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, IntegerType::get(ctx, 8), dynLayout);
+    auto dynLayout1 = StridedLayoutAttr::get(ctx, ShapedType::kDynamic, {1});
+    auto dynLayout2 = StridedLayoutAttr::get(ctx, ShapedType::kDynamic, {ShapedType::kDynamic, 1});
+    auto dynLayout3 = StridedLayoutAttr::get(ctx, ShapedType::kDynamic, {ShapedType::kDynamic, ShapedType::kDynamic, 1});
+    auto dynF32_1D = MemRefType::get({ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout1);
+    auto dynF32_2D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout2);
+    auto dynI8_2D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic}, IntegerType::get(ctx, 8), dynLayout2);
+    auto dynF32_3D = MemRefType::get({ShapedType::kDynamic, ShapedType::kDynamic, ShapedType::kDynamic}, Float32Type::get(ctx), dynLayout3);
+    auto f32Ty = Float32Type::get(ctx);
+    auto i32Ty = IntegerType::get(ctx, 32);
 
+    struct EwiseWork {
+      linalg::GenericOp op;
+      EwiseKind kind;
+    };
     struct FuncWork {
       func::FuncOp funcOp;
       SmallVector<linalg::LinalgOp> fp32Ops;
       SmallVector<FusedFP8CUDAMatch> fp8Ops;
+      SmallVector<linalg::GenericOp> rmsOps;
+      SmallVector<linalg::GenericOp> softmaxOps;
+      SmallVector<EwiseWork> ewiseOps;
+      SmallVector<FlashAttnCUDAMatch> flashOps;
     };
-    SmallVector<FuncWork> workList;
-    bool anyFp32 = false, anyFp8 = false;
+    SmallVector<FuncWork, 4> workList;
+    bool anyFp32 = false, anyFp32Zero = false, anyFp8 = false;
+    bool anyRms = false, anySilu = false, anySwiglu = false, anySm = false, anyFlash = false;
 
     mod.walk([&](func::FuncOp funcOp) {
       if (funcOp.isExternal() || funcOp.getBody().empty())
         return;
-      FuncWork w{funcOp, {}, {}};
+      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}};
       funcOp.walk([&](linalg::LinalgOp op) {
-        bool match = isa<linalg::MatmulOp>(op.getOperation());
-        if (!match) {
+        // 1. FP32 GEMM
+        bool isGemm = isa<linalg::MatmulOp>(op.getOperation());
+        if (!isGemm) {
           if (auto gen = dyn_cast<linalg::GenericOp>(op.getOperation()))
-            match = is2DContractionGeneric(gen);
+            isGemm = is2DContractionGeneric(gen);
         }
-        if (!match)
-          return;
-        auto aTy = dyn_cast<MemRefType>(op.getDpsInputs()[0].getType());
-        auto bTy = dyn_cast<MemRefType>(op.getDpsInputs()[1].getType());
-        auto cTy = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
-        if (!isRowMajorRank2(aTy, false) || !isRowMajorRank2(bTy, false) || !isRowMajorRank2(cTy, false))
-          return;
-        if (minElems > 0 && aTy.hasStaticShape() && bTy.hasStaticShape()) {
-          int64_t vol = aTy.getDimSize(0) * aTy.getDimSize(1) * bTy.getDimSize(1);
-          if (vol < minElems)
+        if (isGemm) {
+          auto aTy = dyn_cast<MemRefType>(op.getDpsInputs()[0].getType());
+          auto bTy = dyn_cast<MemRefType>(op.getDpsInputs()[1].getType());
+          auto cTy = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
+          if (!isRowMajorRank2(aTy, false) || !isRowMajorRank2(bTy, false) || !isRowMajorRank2(cTy, false))
             return;
+          if (minElems > 0 && aTy.hasStaticShape() && bTy.hasStaticShape()) {
+            int64_t vol = aTy.getDimSize(0) * aTy.getDimSize(1) * bTy.getDimSize(1);
+            if (vol < minElems)
+              return;
+          }
+          w.fp32Ops.push_back(op);
+          return;
         }
-        w.fp32Ops.push_back(op);
+        // 2. Semantic GPU Ops (RMSNorm / Softmax / SiLU / SwiGLU)
+        auto gen = dyn_cast<linalg::GenericOp>(op.getOperation());
+        if (!gen)
+          return;
+        if (auto sem = gen->getAttrOfType<StringAttr>("aether.semantic_op")) {
+          if (sem.getValue() == "rms_norm" && gen.getNumDpsInputs() == 3 && gen.getNumDpsInits() == 1) {
+            if (isRowMajorRank2(dyn_cast<MemRefType>(gen.getDpsInputs()[0].getType()), false) &&
+                isRowMajorRankN(dyn_cast<MemRefType>(gen.getDpsInputs()[2].getType()), 1, false) &&
+                isRowMajorRank2(dyn_cast<MemRefType>(gen.getDpsInits()[0].getType()), false)) {
+              w.rmsOps.push_back(gen);
+              return;
+            }
+          }
+          if (sem.getValue() == "softmax" && gen.getNumDpsInputs() == 3 && gen.getNumDpsInits() == 1) {
+            auto axisAttr = gen->getAttrOfType<IntegerAttr>("aether.softmax_axis");
+            if (axisAttr && axisAttr.getInt() == 1 &&
+                isRowMajorRank2(dyn_cast<MemRefType>(gen.getDpsInputs()[0].getType()), false) &&
+                isRowMajorRank2(dyn_cast<MemRefType>(gen.getDpsInits()[0].getType()), false)) {
+              w.softmaxOps.push_back(gen);
+              return;
+            }
+          }
+        }
+        EwiseKind ek = classifySiluOrSwiGLU(gen);
+        if (ek != EwiseKind::None)
+          w.ewiseOps.push_back({gen, ek});
       });
+
       funcOp.walk([&](scf::ForOp loop) {
-        if (auto m = matchFusedFP8Loop(loop))
+        if (auto m = matchFusedFP8Loop(loop)) {
           w.fp8Ops.push_back(*m);
+          return;
+        }
+        if (auto fm = matchFlashAttnLoop(loop)) {
+          w.flashOps.push_back(*fm);
+        }
       });
-      if (!w.fp32Ops.empty() || !w.fp8Ops.empty()) {
-        anyFp32 |= !w.fp32Ops.empty();
+
+      if (!w.fp32Ops.empty() || !w.fp8Ops.empty() || !w.rmsOps.empty() ||
+          !w.softmaxOps.empty() || !w.ewiseOps.empty() || !w.flashOps.empty()) {
+        for (linalg::LinalgOp op : w.fp32Ops) {
+          if (isZeroFillOf(op->getPrevNode(), op.getDpsInits()[0]))
+            anyFp32Zero = true;
+          else
+            anyFp32 = true;
+        }
         anyFp8 |= !w.fp8Ops.empty();
+        anyRms |= !w.rmsOps.empty();
+        anySm |= !w.softmaxOps.empty();
+        anyFlash |= !w.flashOps.empty();
+        for (auto &ew : w.ewiseOps) {
+          if (ew.kind == EwiseKind::Silu) anySilu = true;
+          else anySwiglu = true;
+        }
         workList.push_back(std::move(w));
       }
     });
 
-    if (!anyFp32 && !anyFp8)
+    if (workList.empty())
       return;
 
     std::string s32 = fp32Symbol.empty() ? "aether_cuda_gemm_f32" : fp32Symbol.getValue();
+    std::string s32z = s32 + "_zero";
     std::string s8 = fp8Symbol.empty() ? "aether_cuda_fp8_e4m3_gemm_b128" : fp8Symbol.getValue();
 
-    if (anyFp32 && !mod.lookupSymbol<func::FuncOp>(s32)) {
-      OpBuilder mb(mod.getBodyRegion());
-      auto decl = mb.create<func::FuncOp>(mod.getLoc(), s32, mb.getFunctionType({dynF32Ty, dynF32Ty, dynF32Ty}, {}));
-      decl.setPrivate();
-      decl->setAttr("llvm.emit_c_interface", mb.getUnitAttr());
-    }
-    if (anyFp8 && !mod.lookupSymbol<func::FuncOp>(s8)) {
-      OpBuilder mb(mod.getBodyRegion());
-      auto decl = mb.create<func::FuncOp>(mod.getLoc(), s8, mb.getFunctionType({dynF32Ty, dynI8Ty, dynF32Ty, dynF32Ty}, {}));
-      decl.setPrivate();
-      decl->setAttr("llvm.emit_c_interface", mb.getUnitAttr());
-    }
+    auto ensureDecl = [&](StringRef name, TypeRange ins) {
+      if (!mod.lookupSymbol<func::FuncOp>(name)) {
+        OpBuilder mb(mod.getBodyRegion());
+        auto decl = mb.create<func::FuncOp>(mod.getLoc(), name, mb.getFunctionType(ins, {}));
+        decl.setPrivate();
+        decl->setAttr("llvm.emit_c_interface", mb.getUnitAttr());
+      }
+    };
+
+    if (anyFp32) ensureDecl(s32, {dynF32_2D, dynF32_2D, dynF32_2D});
+    if (anyFp32Zero) ensureDecl(s32z, {dynF32_2D, dynF32_2D, dynF32_2D});
+    if (anyFp8) ensureDecl(s8, {dynF32_2D, dynI8_2D, dynF32_2D, dynF32_2D});
+    if (anyRms) ensureDecl("aether_cuda_rmsnorm_f32", {dynF32_2D, dynF32_1D, dynF32_2D, f32Ty});
+    if (anySilu) ensureDecl("aether_cuda_silu_f32", {dynF32_2D, dynF32_2D});
+    if (anySwiglu) ensureDecl("aether_cuda_swiglu_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
+    if (anySm) ensureDecl("aether_cuda_softmax_f32", {dynF32_2D, dynF32_2D});
+    if (anyFlash) ensureDecl("aether_cuda_flash_attention_f32",
+                             {dynF32_3D, dynF32_3D, dynF32_3D, dynF32_2D, dynF32_3D, f32Ty, i32Ty});
 
     auto castIf = [](IRRewriter &rw, Location loc, Value v, MemRefType tgt) -> Value {
       return (v.getType() == tgt) ? v : rw.create<memref::CastOp>(loc, tgt, v).getResult();
@@ -206,33 +437,127 @@ struct AetherOutlineCUDAKernelsPass
 
     for (auto &w : workList) {
       IRRewriter rewriter(ctx);
-      int64_t n32 = 0, n8 = 0;
+      int64_t n32 = 0, n8 = 0, nRms = 0, nSwi = 0, nSm = 0, nFlash = 0;
+
       for (linalg::LinalgOp op : w.fp32Ops) {
         Location loc = op.getLoc();
+        Operation *prev = op->getPrevNode();
+        bool fusedZero = isZeroFillOf(prev, op.getDpsInits()[0]);
         rewriter.setInsertionPoint(op);
-        Value aC = castIf(rewriter, loc, op.getDpsInputs()[0], dynF32Ty);
-        Value bC = castIf(rewriter, loc, op.getDpsInputs()[1], dynF32Ty);
-        Value cC = castIf(rewriter, loc, op.getDpsInits()[0], dynF32Ty);
-        rewriter.create<func::CallOp>(loc, s32, TypeRange{}, ValueRange{aC, bC, cC});
+        Value aC = castIf(rewriter, loc, op.getDpsInputs()[0], dynF32_2D);
+        Value bC = castIf(rewriter, loc, op.getDpsInputs()[1], dynF32_2D);
+        Value cC = castIf(rewriter, loc, op.getDpsInits()[0], dynF32_2D);
+        rewriter.create<func::CallOp>(loc, fusedZero ? s32z : s32, TypeRange{}, ValueRange{aC, bC, cC});
         rewriter.eraseOp(op);
+        if (fusedZero && prev)
+          rewriter.eraseOp(prev);
         n32++;
       }
+
       for (auto &m : w.fp8Ops) {
         Location loc = m.k0Loop.getLoc();
         rewriter.setInsertionPoint(m.k0Loop);
-        Value aC = castIf(rewriter, loc, m.lhs, dynF32Ty);
-        Value qC = castIf(rewriter, loc, m.qw, dynI8Ty);
-        Value sC = castIf(rewriter, loc, m.sc, dynF32Ty);
-        Value cC = castIf(rewriter, loc, m.outBuf, dynF32Ty);
+        Value aC = castIf(rewriter, loc, m.lhs, dynF32_2D);
+        Value qC = castIf(rewriter, loc, m.qw, dynI8_2D);
+        Value sC = castIf(rewriter, loc, m.sc, dynF32_2D);
+        Value cC = castIf(rewriter, loc, m.outBuf, dynF32_2D);
         rewriter.create<func::CallOp>(loc, s8, TypeRange{}, ValueRange{aC, qC, sC, cC});
         rewriter.eraseOp(m.k0Loop);
         if (m.deadWRow && m.deadWRow->use_empty())
           rewriter.eraseOp(m.deadWRow);
         n8++;
       }
-      w.funcOp->setAttr("aether.outlined_cuda_calls", rewriter.getI64IntegerAttr(n32 + n8));
+
+      for (linalg::GenericOp gen : w.rmsOps) {
+        Location loc = gen.getLoc();
+        Block *blk = gen->getBlock();
+        Value xVal = gen.getDpsInputs()[0];
+        Value sumSqBuf = gen.getDpsInputs()[1];
+        Value wVal = gen.getDpsInputs()[2];
+        Value yVal = gen.getDpsInits()[0];
+        float eps = 1e-6f;
+        if (auto ea = gen->getAttrOfType<FloatAttr>("aether.norm_eps"))
+          eps = static_cast<float>(ea.getValueAsDouble());
+        rewriter.setInsertionPoint(gen);
+        Value xC = castIf(rewriter, loc, xVal, dynF32_2D);
+        Value wC = castIf(rewriter, loc, wVal, dynF32_1D);
+        Value yC = castIf(rewriter, loc, yVal, dynF32_2D);
+        Value epsC = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(eps));
+        rewriter.create<func::CallOp>(loc, "aether_cuda_rmsnorm_f32", TypeRange{}, ValueRange{xC, wC, yC, epsC});
+        eraseDeadWritersOf(blk, sumSqBuf, gen, rewriter);
+        rewriter.eraseOp(gen);
+        nRms++;
+      }
+
+      for (linalg::GenericOp gen : w.softmaxOps) {
+        Location loc = gen.getLoc();
+        Block *blk = gen->getBlock();
+        Value xVal = gen.getDpsInputs()[0];
+        Value maxBuf = gen.getDpsInputs()[1];
+        Value sumBuf = gen.getDpsInputs()[2];
+        Value yVal = gen.getDpsInits()[0];
+        rewriter.setInsertionPoint(gen);
+        Value xC = castIf(rewriter, loc, xVal, dynF32_2D);
+        Value yC = castIf(rewriter, loc, yVal, dynF32_2D);
+        rewriter.create<func::CallOp>(loc, "aether_cuda_softmax_f32", TypeRange{}, ValueRange{xC, yC});
+        eraseDeadWritersOf(blk, sumBuf, gen, rewriter);
+        eraseDeadWritersOf(blk, maxBuf, gen, rewriter);
+        rewriter.eraseOp(gen);
+        nSm++;
+      }
+
+      for (auto &ew : w.ewiseOps) {
+        Location loc = ew.op.getLoc();
+        rewriter.setInsertionPoint(ew.op);
+        Value yC = castIf(rewriter, loc, ew.op.getDpsInits()[0], dynF32_2D);
+        if (ew.kind == EwiseKind::Silu) {
+          Value xC = castIf(rewriter, loc, ew.op.getDpsInputs()[0], dynF32_2D);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_silu_f32", TypeRange{}, ValueRange{xC, yC});
+        } else {
+          Value gVal = ew.op.getDpsInputs()[ew.kind == EwiseKind::SwiGLU01 ? 0 : 1];
+          Value uVal = ew.op.getDpsInputs()[ew.kind == EwiseKind::SwiGLU01 ? 1 : 0];
+          Value gC = castIf(rewriter, loc, gVal, dynF32_2D);
+          Value uC = castIf(rewriter, loc, uVal, dynF32_2D);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_swiglu_f32", TypeRange{}, ValueRange{gC, uC, yC});
+        }
+        rewriter.eraseOp(ew.op);
+        nSwi++;
+      }
+
+      for (auto &fm : w.flashOps) {
+        Location loc = fm.outerLoop.getLoc();
+        rewriter.setInsertionPoint(fm.outerLoop);
+        Value qC = castIf(rewriter, loc, fm.qVal, dynF32_3D);
+        Value ktC = castIf(rewriter, loc, fm.ktVal, dynF32_3D);
+        Value vC = castIf(rewriter, loc, fm.vVal, dynF32_3D);
+        Value outC = castIf(rewriter, loc, fm.outBuf, dynF32_3D);
+        Value maskC;
+        if (fm.hasMask) {
+          maskC = castIf(rewriter, loc, fm.maskVal, dynF32_2D);
+        } else {
+          Value dummy = rewriter.create<memref::AllocaOp>(loc, MemRefType::get({1, 1}, f32Ty));
+          maskC = castIf(rewriter, loc, dummy, dynF32_2D);
+        }
+        Value scC = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(fm.scale));
+        Value hmC = rewriter.create<arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(fm.hasMask ? 1 : 0));
+        rewriter.create<func::CallOp>(loc, "aether_cuda_flash_attention_f32", TypeRange{},
+                                      ValueRange{qC, ktC, vC, maskC, outC, scC, hmC});
+        rewriter.eraseOp(fm.outerLoop);
+        for (auto al : fm.deadAllocas) {
+          if (al && al->use_empty())
+            rewriter.eraseOp(al);
+        }
+        nFlash++;
+      }
+
+      int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash;
+      w.funcOp->setAttr("aether.outlined_cuda_calls", rewriter.getI64IntegerAttr(total));
       w.funcOp->setAttr("aether.outlined_cuda_fp32_calls", rewriter.getI64IntegerAttr(n32));
       w.funcOp->setAttr("aether.outlined_cuda_fp8_calls", rewriter.getI64IntegerAttr(n8));
+      w.funcOp->setAttr("aether.outlined_cuda_rmsnorm_calls", rewriter.getI64IntegerAttr(nRms));
+      w.funcOp->setAttr("aether.outlined_cuda_swiglu_calls", rewriter.getI64IntegerAttr(nSwi));
+      w.funcOp->setAttr("aether.outlined_cuda_softmax_calls", rewriter.getI64IntegerAttr(nSm));
+      w.funcOp->setAttr("aether.outlined_cuda_flash_attn_calls", rewriter.getI64IntegerAttr(nFlash));
     }
   }
 };

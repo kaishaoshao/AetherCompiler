@@ -150,11 +150,20 @@ def compile_midend_to_cuda(
     abi["mid_mlir_path"] = str(mid_mlir_path)
     abi["ptx_path"] = str(ptx_path)
     abi["ptx_lines"] = len(ptx_text.splitlines())
+    m_rms = re.search(r"aether\.outlined_cuda_rmsnorm_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_swi = re.search(r"aether\.outlined_cuda_swiglu_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_sm = re.search(r"aether\.outlined_cuda_softmax_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_fa = re.search(r"aether\.outlined_cuda_flash_attn_calls\s*=\s*(\d+)", res_cuda.stdout)
     abi["ptx_fma_insns"] = sum(1 for l in ptx_text.splitlines() if "fma.rn.f32" in l)
+    abi["ptx_mma_insns"] = sum(1 for l in ptx_text.splitlines() if "mma.sync.aligned.m16n8k8" in l)
     abi["shared_library"] = str(so_path)
     abi["outlined_cuda_calls"] = int(m_tot.group(1)) if m_tot else 0
     abi["outlined_cuda_fp32_calls"] = int(m_f32.group(1)) if m_f32 else 0
     abi["outlined_cuda_fp8_calls"] = int(m_fp8.group(1)) if m_fp8 else 0
+    abi["outlined_cuda_rmsnorm_calls"] = int(m_rms.group(1)) if m_rms else 0
+    abi["outlined_cuda_swiglu_calls"] = int(m_swi.group(1)) if m_swi else 0
+    abi["outlined_cuda_softmax_calls"] = int(m_sm.group(1)) if m_sm else 0
+    abi["outlined_cuda_flash_attn_calls"] = int(m_fa.group(1)) if m_fa else 0
 
     abi_path = out_root / f"{stem}.cuda.runtime_abi.json"
     abi_path.write_text(json.dumps(abi, indent=2), encoding="utf-8")

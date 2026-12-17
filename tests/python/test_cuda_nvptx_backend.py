@@ -119,7 +119,14 @@ def test_cuda_nvptx_swiglu_and_fp8_compile(tmp_path: Path):
     assert ".version 8." in ptx_text
     assert ".target sm_89" in ptx_text
     assert ".visible .entry aether_ptx_gemm_f32" in ptx_text
+    assert ".visible .entry aether_ptx_gemm_tf32_mma" in ptx_text
     assert ".visible .entry aether_ptx_fp8_e4m3_gemm_b128" in ptx_text
+    assert ".visible .entry aether_ptx_rmsnorm_f32" in ptx_text
+    assert ".visible .entry aether_ptx_swiglu_f32" in ptx_text
+    assert ".visible .entry aether_ptx_softmax_f32" in ptx_text
+    assert ".visible .entry aether_ptx_flash_attention_f32" in ptx_text
+    assert "mma.sync.aligned.m16n8k8" in ptx_text
+    assert abi_fp32["ptx_mma_insns"] >= 32
     assert "fma.rn.f32" in ptx_text
     assert "bar.sync" in ptx_text
     assert "st.shared.f32" in ptx_text

@@ -4,6 +4,7 @@
 # ==============================================================================
 add_library(aether_rt STATIC
   src/aether_runtime.c
+  src/aether_serving.c
 )
 target_include_directories(aether_rt PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -28,3 +29,12 @@ add_executable(aether-runtime-test
 )
 target_compile_options(aether-runtime-test PRIVATE -Wall -Wextra -std=c99)
 target_link_libraries(aether-runtime-test PRIVATE aether_rt m)
+
+add_executable(aether-serve tools/aether_serve.c)
+target_link_libraries(aether-serve PRIVATE aether_rt m)
+target_compile_options(aether-serve PRIVATE -Wall -Wextra -std=c99)
+
+add_executable(aether-serving-test tests/test_aether_serving_c.c)
+target_link_libraries(aether-serving-test PRIVATE aether_rt m)
+target_compile_options(aether-serving-test PRIVATE -Wall -Wextra -std=c99)
+

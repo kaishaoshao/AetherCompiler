@@ -15,3 +15,7 @@ aether_session_destroy(sess);
 
 - **当前内置后端 vtable**：`x86_cpu`（`dlopen` 直调 `_mlir_ciface_*`）与 `riscv_gc` / `riscv_gcv`（纯 POSIX `pipe/fork/execv` 直调静态 ELF）。
 - **未来自研 NPU 接入**：只需新增一个 `aether_backend_vtable_t` 驱动实现，上层 Serving 框架代码零改动。
+
+## Pure-C99 Continuous Batching Serving Engine (`serving.h` + `aether-serve`)
+- **Zero-Malloc Paged KV Cache Pool** (`aether_kv_pool_*`): O(1) free-list block allocator, CoW prefix sharing (`refcounts`), GQA PagedAttention, and Speculative Decoding Rollback.
+- **Iteration-Level Continuous Batching Scheduler** (`aether_engine_*`): mixes Prefill + Decode in one step, handles KV watermark preemption & resume, and runs transparently on `x86_cpu`, `riscv_gcv`, and `cuda` packages.

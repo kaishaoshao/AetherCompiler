@@ -10,6 +10,10 @@ add_test(
   NAME aether_c_runtime_api
   COMMAND $<TARGET_FILE:aether-runtime-test> $<TARGET_FILE:aether_mock_kernel>
 )
+add_test(
+  NAME aether_c_serving_engine
+  COMMAND $<TARGET_FILE:aether-serving-test> $<TARGET_FILE:aether_mock_kernel>
+)
 
 find_program(FILECHECK_BIN NAMES FileCheck-19 FileCheck HINTS "/usr/lib/llvm-19/bin")
 find_program(MLIR_OPT_BIN NAMES mlir-opt-19 mlir-opt HINTS "/usr/lib/llvm-19/bin")
@@ -138,6 +142,10 @@ if(FILECHECK_BIN)
     add_test(
       NAME mlir_conv_aether_outline_cuda_kernels
       COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_cuda_kernels.mlir --aether-outline-cuda-kernels | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_cuda_kernels.mlir"
+    )
+    add_test(
+      NAME mlir_conv_aether_outline_cuda_full_ops
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_cuda_full_ops.mlir --aether-to-linalg='flash-attention=true flash-br=32 flash-bc=32' --aether-linalg-fuse --canonicalize | ${MLIR_OPT_BIN} --one-shot-bufferize='bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map' | $<TARGET_FILE:aether-opt> --aether-outline-cuda-kernels | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_cuda_full_ops.mlir"
     )
   endif()
 

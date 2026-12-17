@@ -677,6 +677,8 @@ struct LowerRMSNormOp : public OpConversionPattern<aether::RMSNormOp> {
             scaled = nb.create<arith::TruncFOp>(nloc, elemTy, scaled);
           nb.create<linalg::YieldOp>(nloc, scaled);
         });
+    normed->setAttr("aether.semantic_op", rewriter.getStringAttr("rms_norm"));
+    normed->setAttr("aether.norm_eps", rewriter.getF32FloatAttr(op.getEps().convertToFloat()));
     rewriter.replaceOp(op, normed.getResults());
     return success();
   }
@@ -1230,10 +1232,21 @@ struct LowerFlashAttentionOp : public OpConversionPattern<aether::MatmulOp> {
 
     if (hasHead) {
       auto hLoop = rewriter.create<scf::ForOp>(loc, c0, hDim, c1);
+      hLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("flash_attention"));
+      hLoop->setAttr("aether.flash_scale", rewriter.getF32FloatAttr(scaleFactor));
+      hLoop->setAttr("aether.flash_has_head", rewriter.getBoolAttr(true));
+      hLoop->setAttr("aether.flash_has_mask", rewriter.getBoolAttr(static_cast<bool>(maskVal)));
       OpBuilder::InsertionGuard gH(rewriter);
       rewriter.setInsertionPointToStart(hLoop.getBody());
       emitHeadBody(hLoop.getInductionVar());
     } else {
+      auto qBlk = rewriter.create<scf::ForOp>(loc, c0, c1, c1);
+      qBlk->setAttr("aether.semantic_op", rewriter.getStringAttr("flash_attention"));
+      qBlk->setAttr("aether.flash_scale", rewriter.getF32FloatAttr(scaleFactor));
+      qBlk->setAttr("aether.flash_has_head", rewriter.getBoolAttr(false));
+      qBlk->setAttr("aether.flash_has_mask", rewriter.getBoolAttr(static_cast<bool>(maskVal)));
+      OpBuilder::InsertionGuard gQ0(rewriter);
+      rewriter.setInsertionPointToStart(qBlk.getBody());
       emitHeadBody(Value());
     }
 
@@ -1830,6 +1843,8 @@ struct LowerSoftmaxOp : public OpConversionPattern<aether::SoftmaxOp> {
           if (elemTy != f32Ty) prob = nb.create<arith::TruncFOp>(nloc, elemTy, prob);
           nb.create<linalg::YieldOp>(nloc, prob);
         });
+    out->setAttr("aether.semantic_op", rewriter.getStringAttr("softmax"));
+    out->setAttr("aether.softmax_axis", rewriter.getI64IntegerAttr(axis));
     rewriter.replaceOp(op, out.getResults());
     return success();
   }

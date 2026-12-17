@@ -99,6 +99,26 @@ aether_status_t aether_session_run(aether_session_t *session,
 aether_status_t aether_session_get_info(const aether_session_t *session,
                                         aether_session_info_t *out_info);
 
+
+typedef struct aether_tensor_spec_info {
+  char name[128];
+  aether_dtype_t dtype;
+  int32_t rank;
+  int64_t shape[AETHER_MAX_RANK];
+  size_t numel;
+  size_t nbytes;
+} aether_tensor_spec_info_t;
+
+aether_status_t aether_session_get_input_spec(const aether_session_t *session,
+                                              int32_t index,
+                                              aether_tensor_spec_info_t *out_spec);
+aether_status_t aether_session_get_weight_spec(const aether_session_t *session,
+                                               int32_t index,
+                                               aether_tensor_spec_info_t *out_spec);
+aether_status_t aether_session_get_output_spec(const aether_session_t *session,
+                                               int32_t index,
+                                               aether_tensor_spec_info_t *out_spec);
+
 void aether_session_destroy(aether_session_t *session);
 
 const char *aether_status_string(aether_status_t status);

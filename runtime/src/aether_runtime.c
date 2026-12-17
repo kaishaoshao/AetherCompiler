@@ -694,3 +694,41 @@ void aether_session_destroy(aether_session_t *s) {
   if (s->vtable && s->vtable->destroy) s->vtable->destroy(s);
   free(s);
 }
+
+static void fill_spec_info(const TensorSpec *src, aether_tensor_spec_info_t *dst) {
+  memset(dst, 0, sizeof(*dst));
+  snprintf(dst->name, sizeof(dst->name), "%s", src->name);
+  dst->dtype = src->dtype;
+  dst->rank = src->rank;
+  size_t numel = 1;
+  for (int32_t i = 0; i < src->rank && i < AETHER_MAX_RANK; ++i) {
+    dst->shape[i] = src->dims[i];
+    if (src->dims[i] > 0) numel *= (size_t)src->dims[i];
+  }
+  dst->numel = numel;
+  dst->nbytes = numel * aether_dtype_size(src->dtype);
+}
+
+aether_status_t aether_session_get_input_spec(const aether_session_t *s,
+                                              int32_t index,
+                                              aether_tensor_spec_info_t *out_spec) {
+  if (!s || !out_spec || index < 0 || index >= s->num_inputs) return AETHER_ERR_INVALID_ARG;
+  fill_spec_info(&s->input_specs[index], out_spec);
+  return AETHER_OK;
+}
+
+aether_status_t aether_session_get_weight_spec(const aether_session_t *s,
+                                               int32_t index,
+                                               aether_tensor_spec_info_t *out_spec) {
+  if (!s || !out_spec || index < 0 || index >= s->num_weights) return AETHER_ERR_INVALID_ARG;
+  fill_spec_info(&s->weight_specs[index], out_spec);
+  return AETHER_OK;
+}
+
+aether_status_t aether_session_get_output_spec(const aether_session_t *s,
+                                               int32_t index,
+                                               aether_tensor_spec_info_t *out_spec) {
+  if (!s || !out_spec || index < 0 || index >= s->num_outputs) return AETHER_ERR_INVALID_ARG;
+  fill_spec_info(&s->output_specs[index], out_spec);
+  return AETHER_OK;
+}

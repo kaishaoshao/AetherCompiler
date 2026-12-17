@@ -10,6 +10,8 @@ add_mlir_library(AetherBackendCUDA
   MLIRLinalgDialect
   MLIRMemRefDialect
   MLIRSCFDialect
+  MLIRArithDialect
+  MLIRMathDialect
   MLIRIR
   MLIRPass
   MLIRTransforms
