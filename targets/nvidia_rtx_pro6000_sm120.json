@@ -1,0 +1,41 @@
+{
+  "target_id": "nvidia-rtx-pro6000-sm120",
+  "prefer_static_workspace": true,
+  "compute": {
+    "id": "blackwell_pro6000_tc",
+    "kind": "systolic_cube",
+    "count": 188,
+    "vector_bits": 1024,
+    "mac_m": 32,
+    "mac_n": 32,
+    "mac_k": 32,
+    "supports_async_dma": true,
+    "local_tier": "sm_shared_mem",
+    "supported_ops": [
+      "linalg.matmul",
+      "linalg.batch_matmul"
+    ]
+  },
+  "memory_tiers": [
+    {
+      "name": "sm_shared_mem",
+      "space_id": 3,
+      "capacity_bytes": 131072,
+      "alignment_bytes": 128,
+      "read_bandwidth_gbs": 32000.0,
+      "write_bandwidth_gbs": 32000.0,
+      "latency_cycles": 20,
+      "is_scratchpad": true
+    },
+    {
+      "name": "gddr7_96gb_vram",
+      "space_id": 1,
+      "capacity_bytes": 0,
+      "alignment_bytes": 128,
+      "read_bandwidth_gbs": 1792.0,
+      "write_bandwidth_gbs": 1792.0,
+      "latency_cycles": 220,
+      "is_scratchpad": false
+    }
+  ]
+}

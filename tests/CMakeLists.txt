@@ -134,6 +134,13 @@ if(FILECHECK_BIN)
     endif()
   endif()
 
+  if(AETHER_ENABLE_BACKEND_CUDA)
+    add_test(
+      NAME mlir_conv_aether_outline_cuda_kernels
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_cuda_kernels.mlir --aether-outline-cuda-kernels | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_outline_cuda_kernels.mlir"
+    )
+  endif()
+
   add_test(
     NAME mlir_conv_aether_flash_attention_tiled
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_flash_attention_tiled.mlir --aether-to-linalg='flash-attention=true flash-br=32 flash-bc=32' | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/conversion/aether_flash_attention_tiled.mlir"

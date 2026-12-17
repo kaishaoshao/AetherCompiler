@@ -115,7 +115,7 @@ def validate_midend_contract(manifest_path: str | Path) -> dict:
         raise ValueError(f"Midend Contract #2 violation: leaked frontend ops {leaked_frontend_ops[:5]}")
 
     # 2. Zero backend-specific symbols / LLVM dialect ops may leak into Midend IR
-    forbidden_backend_tokens = ("aether_ukernel_", "aether.npu_cmdstream", "llvm.func", "llvm.call")
+    forbidden_backend_tokens = ("aether_ukernel_", "aether_cuda_", "aether.npu_cmdstream", "llvm.func", "llvm.call")
     for tok in forbidden_backend_tokens:
         if tok in ir_text:
             raise ValueError(f"Midend Contract #2 violation: leaked backend token '{tok}' in {mid_mlir.name}")

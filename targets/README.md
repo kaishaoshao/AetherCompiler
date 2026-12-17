@@ -10,3 +10,6 @@
 | `edge_npu_128k.json` | `backends/npu_sim/` | 边缘低功耗 NPU, 128 KB SRAM, 异步 DMA |
 | `custom_npu_256k.json` | `backends/npu_sim/` | 中端推理 NPU, 256 KB SRAM, 2× Systolic Cube |
 | `datacenter_npu_2m.json` | `backends/npu_sim/` | 数据中心大算力 NPU, 2 MB SRAM |
+
+- `nvidia_rtx5060ti_sm120.json`: NVIDIA GeForce RTX 5060 Ti (16 GB GDDR7, Blackwell `sm_120`, PTX 8.5 -> Driver JIT SASS).
+- `nvidia_rtx_pro6000_sm120.json`: NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GB GDDR7, `sm_120`, PTX 8.5 -> Driver JIT SASS).

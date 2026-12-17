@@ -9,6 +9,9 @@
 #ifdef AETHER_ENABLE_BACKEND_NPU
 #include "aether/Backends/NPU/Passes.h"
 #endif
+#ifdef AETHER_ENABLE_BACKEND_CUDA
+#include "aether/Backends/CUDA/Passes.h"
+#endif
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -34,6 +37,9 @@ int main(int argc, char **argv) {
 #endif
 #ifdef AETHER_ENABLE_BACKEND_NPU
   aether::backends::npu::registerNPUBackendPasses();
+#endif
+#ifdef AETHER_ENABLE_BACKEND_CUDA
+  aether::backends::cuda::registerCUDABackendPasses();
 #endif
 
   mlir::DialectRegistry registry;

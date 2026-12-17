@@ -37,8 +37,10 @@ add_definitions(${LLVM_DEFINITIONS})
 # ==============================================================================
 option(AETHER_ENABLE_BACKEND_RISCV "Enable RISC-V / RVV 1.0 backend MLIR passes" ON)
 option(AETHER_ENABLE_BACKEND_NPU "Enable NPU Command Stream backend MLIR passes" ON)
+option(AETHER_ENABLE_BACKEND_CUDA "Enable NVIDIA CUDA / NVPTX GPU backend MLIR passes" ON)
 message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_RISCV=${AETHER_ENABLE_BACKEND_RISCV}")
 message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_NPU=${AETHER_ENABLE_BACKEND_NPU}")
+message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_CUDA=${AETHER_ENABLE_BACKEND_CUDA}")
 
 # ==============================================================================
 # 2. 编译 C++ MLIR 前端核心 (L0 AetherSH -> L1 Aether/Contract -> L2 AetherR -> L3 Transforms)

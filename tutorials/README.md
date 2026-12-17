@@ -69,3 +69,4 @@
 | **Ch27** | [FP8 融合 RVV 1.0 微核自动外提、常驻 `clone()` 4 核线程池与 2026 前沿大模型实测](ch27-fp8-rvv-ukernel-multicore-pool-and-frontier-remote/README.md) | `[已验证]` |
 | **Ch28** | [中端硬件无关分块 FlashAttention（Online-Softmax）、统一 `aether-compile` CLI 与零依赖 C 运行时库（`libaether_rt.a`）](ch28-flash-attention-unified-cli-and-c-runtime/README.md) | `[已验证]` |
 | **附录 A** | [工程师 30 分钟扩展速查手册（新模型 / 新算子 / 新 Pass / 新 NPU 后端 SOP）](APPENDIX_A_NEW_MODEL_PLAYBOOK.md) | `[已验证]` |
+| **Ch29** | [ch29-nvidia-cuda-nvptx-backend-and-codesign-dse](./ch29-nvidia-cuda-nvptx-backend-and-codesign-dse/README.md) | 零 `nvcc` 可插拔 NVIDIA GPU（LLVM-19 NVPTX64 PTX 8.5）后端（RTX 5060 Ti + RTX PRO 6000 96GB 真实前沿权重实测 `CosSim=1.000000`）与 6 模型 × 4 维度软硬件协同 DSE 架构师报告器 |

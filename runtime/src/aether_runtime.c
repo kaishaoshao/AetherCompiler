@@ -97,6 +97,7 @@ const char *aether_backend_name(aether_backend_kind_t kind) {
     case AETHER_BACKEND_RISCV_GC: return "riscv_gc";
     case AETHER_BACKEND_RISCV_GCV: return "riscv_gcv";
     case AETHER_BACKEND_NPU_SIM: return "npu_sim";
+    case AETHER_BACKEND_CUDA: return "cuda";
     default: return "unknown";
   }
 }
@@ -586,6 +587,9 @@ aether_status_t aether_session_create(const char *package_path,
 
   if (strcmp(backend_str, "x86_cpu") == 0) {
     s->backend = AETHER_BACKEND_X86_CPU;
+    s->vtable = &g_x86_vtable;
+  } else if (strcmp(backend_str, "cuda") == 0) {
+    s->backend = AETHER_BACKEND_CUDA;
     s->vtable = &g_x86_vtable;
   } else if (strcmp(backend_str, "riscv_gc") == 0) {
     s->backend = AETHER_BACKEND_RISCV_GC;

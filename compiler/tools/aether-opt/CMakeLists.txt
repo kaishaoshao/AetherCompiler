@@ -25,3 +25,8 @@ if(AETHER_ENABLE_BACKEND_NPU)
   target_link_libraries(aether-opt PRIVATE AetherBackendNPU)
   target_compile_definitions(aether-opt PRIVATE AETHER_ENABLE_BACKEND_NPU=1)
 endif()
+
+if(AETHER_ENABLE_BACKEND_CUDA)
+  target_link_libraries(aether-opt PRIVATE AetherBackendCUDA)
+  target_compile_definitions(aether-opt PRIVATE AETHER_ENABLE_BACKEND_CUDA=1)
+endif()

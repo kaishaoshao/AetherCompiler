@@ -78,7 +78,7 @@ def compile_midend_to_so(
 
     # Backend Stage B3: LLVM IR -> Native x86_64 Shared Library (lib<stem>.so)
     so_path = out_root / f"lib{stem}.so"
-    llvm_lib_dir = str(Path(clang_bin).resolve().parents[1] / "lib")
+    x86_memref_rt = Path(__file__).resolve().parent / "runtime" / "x86_memref_rt.c"
     clang_cmd = [
         clang_bin,
         f"-{opt_level}",
@@ -86,12 +86,11 @@ def compile_midend_to_so(
         "-fPIC",
         "-shared",
         str(ll_path),
+        str(x86_memref_rt),
         "-lm",
         "-o",
         str(so_path),
     ]
-    if (Path(llvm_lib_dir) / "libmlir_c_runner_utils.so").exists():
-        clang_cmd.extend([f"-L{llvm_lib_dir}", f"-Wl,-rpath,{llvm_lib_dir}", "-Wl,--as-needed", "-lmlir_c_runner_utils"])
     subprocess.run(clang_cmd, check=True)
 
     abi = dict(manifest["abi"])

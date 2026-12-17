@@ -319,7 +319,7 @@ def compile_model_to_bundle(
 
 
 
-SUPPORTED_BACKENDS = ("none", "x86_cpu", "riscv_gc", "riscv_gcv", "npu_sim")
+SUPPORTED_BACKENDS = ("none", "x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim")
 
 
 def compile_bytecode_to_package(
@@ -343,7 +343,7 @@ def compile_bytecode_to_package(
     num_cores: int = 1,
 ) -> dict:
     """Unified Midend + Pluggable Backend Driver -> `aether_package.json` (`aether.package.v1`)."""
-    if backend not in ("x86_cpu", "riscv_gc", "riscv_gcv", "npu_sim"):
+    if backend not in ("x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim"):
         raise ValueError(f"Unsupported backend '{backend}'")
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -392,6 +392,15 @@ def compile_bytecode_to_package(
         abi = compile_midend_to_so(mid_manifest_path, be_dir, opt_level=opt_level)
         pkg["artifact_path"] = str(Path(abi["shared_library"]).relative_to(out_root))
         pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
+    elif backend == "cuda":
+        from backends.cuda.compile_cuda import compile_midend_to_cuda
+
+        abi = compile_midend_to_cuda(mid_manifest_path, be_dir, opt_level=opt_level)
+        pkg["artifact_path"] = str(Path(abi["shared_library"]).relative_to(out_root))
+        pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
+        pkg["ptx_path"] = str(Path(abi["ptx_path"]).relative_to(out_root))
+        pkg["outlined_cuda_calls"] = abi.get("outlined_cuda_calls", 0)
+        pkg["outlined_cuda_fp8_calls"] = abi.get("outlined_cuda_fp8_calls", 0)
     elif backend in ("riscv_gc", "riscv_gcv"):
         from backends.riscv.compile_riscv import compile_midend_to_riscv
 

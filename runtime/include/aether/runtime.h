@@ -49,7 +49,8 @@ typedef enum aether_backend_kind {
   AETHER_BACKEND_X86_CPU = 1,
   AETHER_BACKEND_RISCV_GC = 2,
   AETHER_BACKEND_RISCV_GCV = 3,
-  AETHER_BACKEND_NPU_SIM = 4
+  AETHER_BACKEND_NPU_SIM = 4,
+  AETHER_BACKEND_CUDA = 5
 } aether_backend_kind_t;
 
 typedef struct aether_tensor_desc {
