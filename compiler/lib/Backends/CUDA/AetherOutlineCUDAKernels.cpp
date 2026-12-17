@@ -98,7 +98,15 @@ static bool isSiluExpr(Value v, Value arg0) {
   return negOp && negOp.getOperand() == arg0;
 }
 
-enum class EwiseKind { None, Silu, SwiGLU01, SwiGLU10 };
+enum class EwiseKind { None, Silu, SwiGLU01, SwiGLU10, Add, Mul };
+
+static bool hasAllIdentityIndexingMaps(linalg::GenericOp gen) {
+  for (AffineMap m : gen.getIndexingMapsArray()) {
+    if (!m.isIdentity())
+      return false;
+  }
+  return true;
+}
 
 static EwiseKind classifySiluOrSwiGLU(linalg::GenericOp gen) {
   if (!isAllParallel2DF32Generic(gen))
@@ -114,8 +122,8 @@ static EwiseKind classifySiluOrSwiGLU(linalg::GenericOp gen) {
     return EwiseKind::None;
   }
   if (gen.getNumDpsInputs() == 2) {
+    Value a0 = body->getArgument(0), a1 = body->getArgument(1);
     if (auto mul = res.getDefiningOp<arith::MulFOp>()) {
-      Value a0 = body->getArgument(0), a1 = body->getArgument(1);
       if (isSiluExpr(mul.getLhs(), a0) && mul.getRhs() == a1)
         return EwiseKind::SwiGLU01;
       if (isSiluExpr(mul.getRhs(), a0) && mul.getLhs() == a1)
@@ -124,6 +132,16 @@ static EwiseKind classifySiluOrSwiGLU(linalg::GenericOp gen) {
         return EwiseKind::SwiGLU10;
       if (isSiluExpr(mul.getRhs(), a1) && mul.getLhs() == a0)
         return EwiseKind::SwiGLU10;
+      if (hasAllIdentityIndexingMaps(gen) &&
+          ((mul.getLhs() == a0 && mul.getRhs() == a1) ||
+           (mul.getLhs() == a1 && mul.getRhs() == a0)))
+        return EwiseKind::Mul;
+    }
+    if (auto add = res.getDefiningOp<arith::AddFOp>()) {
+      if (hasAllIdentityIndexingMaps(gen) &&
+          ((add.getLhs() == a0 && add.getRhs() == a1) ||
+           (add.getLhs() == a1 && add.getRhs() == a0)))
+        return EwiseKind::Add;
     }
   }
   return EwiseKind::None;
@@ -139,6 +157,42 @@ static bool isZeroFillOf(Operation *op, Value targetBuf) {
   if (auto fa = dyn_cast<FloatAttr>(cst.getValue()))
     return fa.getValueAsDouble() == 0.0;
   return false;
+}
+
+/// Trace whether `targetBuf` is guaranteed zero-initialized immediately prior to
+/// `gemmOp` in the same block via either:
+///   (a) a prior `linalg.fill(0.0, targetBuf)` with no intervening use of `targetBuf`, or
+///   (b) a prior `memref.copy(src, targetBuf)` where `src` itself was zero-filled by
+///       `linalg.fill(0.0, src)` with no intervening write to `src` or `targetBuf`.
+/// This handles CSE'd zero-fills shared across parallel Gate+Up / Q+K+V projections!
+static Operation *findDominantZeroInitBefore(Operation *gemmOp, Value targetBuf) {
+  Block *blk = gemmOp->getBlock();
+  if (!blk)
+    return nullptr;
+  for (Operation *cur = gemmOp->getPrevNode(); cur; cur = cur->getPrevNode()) {
+    if (isZeroFillOf(cur, targetBuf))
+      return cur;
+    if (auto cp = dyn_cast<memref::CopyOp>(cur)) {
+      if (cp.getTarget() == targetBuf) {
+        if (findDominantZeroInitBefore(cp, cp.getSource()) != nullptr)
+          return cp;
+        return nullptr;
+      }
+      if (cp.getSource() == targetBuf)
+        continue; // reading targetBuf before overwrite does not invalidate prior fill
+    }
+    // Any other op referencing targetBuf conservatively stops the trace
+    bool touches = false;
+    for (Value operand : cur->getOperands()) {
+      if (operand == targetBuf) {
+        touches = true;
+        break;
+      }
+    }
+    if (touches)
+      return nullptr;
+  }
+  return nullptr;
 }
 
 struct FusedFP8CUDAMatch {
@@ -328,7 +382,7 @@ struct AetherOutlineCUDAKernelsPass
     };
     SmallVector<FuncWork, 4> workList;
     bool anyFp32 = false, anyFp32Zero = false, anyFp8 = false;
-    bool anyRms = false, anySilu = false, anySwiglu = false, anySm = false, anyFlash = false;
+    bool anyRms = false, anySilu = false, anySwiglu = false, anyAdd = false, anyMul = false, anySm = false, anyFlash = false;
 
     mod.walk([&](func::FuncOp funcOp) {
       if (funcOp.isExternal() || funcOp.getBody().empty())
@@ -396,7 +450,7 @@ struct AetherOutlineCUDAKernelsPass
       if (!w.fp32Ops.empty() || !w.fp8Ops.empty() || !w.rmsOps.empty() ||
           !w.softmaxOps.empty() || !w.ewiseOps.empty() || !w.flashOps.empty()) {
         for (linalg::LinalgOp op : w.fp32Ops) {
-          if (isZeroFillOf(op->getPrevNode(), op.getDpsInits()[0]))
+          if (findDominantZeroInitBefore(op, op.getDpsInits()[0]) != nullptr)
             anyFp32Zero = true;
           else
             anyFp32 = true;
@@ -406,8 +460,14 @@ struct AetherOutlineCUDAKernelsPass
         anySm |= !w.softmaxOps.empty();
         anyFlash |= !w.flashOps.empty();
         for (auto &ew : w.ewiseOps) {
-          if (ew.kind == EwiseKind::Silu) anySilu = true;
-          else anySwiglu = true;
+          if (ew.kind == EwiseKind::Silu)
+            anySilu = true;
+          else if (ew.kind == EwiseKind::Add)
+            anyAdd = true;
+          else if (ew.kind == EwiseKind::Mul)
+            anyMul = true;
+          else
+            anySwiglu = true;
         }
         workList.push_back(std::move(w));
       }
@@ -435,6 +495,8 @@ struct AetherOutlineCUDAKernelsPass
     if (anyRms) ensureDecl("aether_cuda_rmsnorm_f32", {dynF32_2D, dynF32_1D, dynF32_2D, f32Ty});
     if (anySilu) ensureDecl("aether_cuda_silu_f32", {dynF32_2D, dynF32_2D});
     if (anySwiglu) ensureDecl("aether_cuda_swiglu_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
+    if (anyAdd) ensureDecl("aether_cuda_add_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
+    if (anyMul) ensureDecl("aether_cuda_mul_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
     if (anySm) ensureDecl("aether_cuda_softmax_f32", {dynF32_2D, dynF32_2D});
     if (anyFlash) ensureDecl("aether_cuda_flash_attention_f32",
                              {dynF32_3D, dynF32_3D, dynF32_3D, dynF32_2D, dynF32_3D, f32Ty, i32Ty});
@@ -447,19 +509,79 @@ struct AetherOutlineCUDAKernelsPass
       IRRewriter rewriter(ctx);
       int64_t n32 = 0, n8 = 0, nRms = 0, nSwi = 0, nSm = 0, nFlash = 0;
 
+      SmallVector<Operation *, 8> zeroInitsToClean;
       for (linalg::LinalgOp op : w.fp32Ops) {
         Location loc = op.getLoc();
-        Operation *prev = op->getPrevNode();
-        bool fusedZero = isZeroFillOf(prev, op.getDpsInits()[0]);
         rewriter.setInsertionPoint(op);
-        Value aC = castIf(rewriter, loc, op.getDpsInputs()[0], dynF32_2D);
-        Value bC = castIf(rewriter, loc, op.getDpsInputs()[1], dynF32_2D);
-        Value cC = castIf(rewriter, loc, op.getDpsInits()[0], dynF32_2D);
+        Value aVal = op.getDpsInputs()[0];
+        Value bVal = op.getDpsInputs()[1];
+        Value cVal = op.getDpsInits()[0];
+        Operation *zeroInit = findDominantZeroInitBefore(op, cVal);
+        bool fusedZero = (zeroInit != nullptr);
+        Value aC = castIf(rewriter, loc, aVal, dynF32_2D);
+        Value bC = castIf(rewriter, loc, bVal, dynF32_2D);
+        Value cC = castIf(rewriter, loc, cVal, dynF32_2D);
         rewriter.create<func::CallOp>(loc, fusedZero ? s32z : s32, TypeRange{}, ValueRange{aC, bC, cC});
         rewriter.eraseOp(op);
-        if (fusedZero && prev)
-          rewriter.eraseOp(prev);
+        if (fusedZero) {
+          zeroInitsToClean.push_back(zeroInit);
+        }
         n32++;
+      }
+      // Clean up dead zero-copies first, then dead zero-fills (only if no remaining reader!)
+      for (int pass = 0; pass < 2; ++pass) {
+        for (Operation *zi : zeroInitsToClean) {
+          if (!zi || !zi->getBlock())
+            continue;
+          bool isCopy = isa<memref::CopyOp>(zi);
+          if ((pass == 0 && !isCopy) || (pass == 1 && isCopy))
+            continue;
+          Value buf = isCopy ? cast<memref::CopyOp>(zi).getTarget()
+                             : cast<linalg::FillOp>(zi).getDpsInits()[0];
+          // Safe to erase if no later op in the block reads `buf` before an overwrite
+          bool hasReader = false;
+          for (Operation *after = zi->getNextNode(); after; after = after->getNextNode()) {
+            if (auto call = dyn_cast<func::CallOp>(after)) {
+              // Calls to `*_zero` overwrite their 3rd arg (cast of buf) without reading it
+              bool isOverwriteOnly = false;
+              if (call.getCallee() == s32z && call.getNumOperands() == 3) {
+                Value outArg = call.getOperand(2);
+                if (auto castOp = outArg.getDefiningOp<memref::CastOp>())
+                  outArg = castOp.getSource();
+                if (outArg == buf) {
+                  isOverwriteOnly = true;
+                  // Also check it's not used as input A or B
+                  for (unsigned k = 0; k < 2; ++k) {
+                    Value inArg = call.getOperand(k);
+                    if (auto c2 = inArg.getDefiningOp<memref::CastOp>()) inArg = c2.getSource();
+                    if (inArg == buf) isOverwriteOnly = false;
+                  }
+                }
+              }
+              if (isOverwriteOnly)
+                break;
+            }
+            if (isa<memref::CastOp>(after))
+              continue;
+            bool usesBuf = false;
+            for (Value v : after->getOperands()) {
+              Value base = v;
+              if (auto cOp = base.getDefiningOp<memref::CastOp>()) base = cOp.getSource();
+              if (base == buf) { usesBuf = true; break; }
+            }
+            if (usesBuf) {
+              if (auto cp = dyn_cast<memref::CopyOp>(after)) {
+                if (cp.getTarget() == buf && cp.getSource() != buf) break;
+              }
+              hasReader = true;
+              break;
+            }
+          }
+          if (!hasReader) {
+            rewriter.eraseOp(zi);
+            zi = nullptr;
+          }
+        }
       }
 
       for (auto &m : w.fp8Ops) {
@@ -521,6 +643,11 @@ struct AetherOutlineCUDAKernelsPass
         if (ew.kind == EwiseKind::Silu) {
           Value xC = castIf(rewriter, loc, ew.op.getDpsInputs()[0], dynF32_2D);
           rewriter.create<func::CallOp>(loc, "aether_cuda_silu_f32", TypeRange{}, ValueRange{xC, yC});
+        } else if (ew.kind == EwiseKind::Add || ew.kind == EwiseKind::Mul) {
+          Value aC = castIf(rewriter, loc, ew.op.getDpsInputs()[0], dynF32_2D);
+          Value bC = castIf(rewriter, loc, ew.op.getDpsInputs()[1], dynF32_2D);
+          const char *sym = ew.kind == EwiseKind::Add ? "aether_cuda_add_f32" : "aether_cuda_mul_f32";
+          rewriter.create<func::CallOp>(loc, sym, TypeRange{}, ValueRange{aC, bC, yC});
         } else {
           Value gVal = ew.op.getDpsInputs()[ew.kind == EwiseKind::SwiGLU01 ? 0 : 1];
           Value uVal = ew.op.getDpsInputs()[ew.kind == EwiseKind::SwiGLU01 ? 1 : 0];
@@ -558,6 +685,28 @@ struct AetherOutlineCUDAKernelsPass
         nFlash++;
       }
 
+      // Outline any remaining 2D row-major f32 `memref.copy` to GPU DtoD copy
+      // (`@aether_cuda_copy_f32`) so LLVM lowering never emits a host `llvm.memcpy`
+      // that bypasses GPU-resident activations!
+      SmallVector<memref::CopyOp, 4> copiesToOutline;
+      w.funcOp.walk([&](memref::CopyOp cp) {
+        auto sTy = dyn_cast<MemRefType>(cp.getSource().getType());
+        auto dTy = dyn_cast<MemRefType>(cp.getTarget().getType());
+        if (isRowMajorRank2(sTy, false) && isRowMajorRank2(dTy, false))
+          copiesToOutline.push_back(cp);
+      });
+      if (!copiesToOutline.empty()) {
+        ensureDecl("aether_cuda_copy_f32", {dynF32_2D, dynF32_2D});
+        for (memref::CopyOp cp : copiesToOutline) {
+          Location loc = cp.getLoc();
+          rewriter.setInsertionPoint(cp);
+          Value sC = castIf(rewriter, loc, cp.getSource(), dynF32_2D);
+          Value dC = castIf(rewriter, loc, cp.getTarget(), dynF32_2D);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_copy_f32", TypeRange{}, ValueRange{sC, dC});
+          rewriter.eraseOp(cp);
+        }
+      }
+
       int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash;
       w.funcOp->setAttr("aether.outlined_cuda_calls", rewriter.getI64IntegerAttr(total));
       w.funcOp->setAttr("aether.outlined_cuda_fp32_calls", rewriter.getI64IntegerAttr(n32));
@@ -566,6 +715,13 @@ struct AetherOutlineCUDAKernelsPass
       w.funcOp->setAttr("aether.outlined_cuda_swiglu_calls", rewriter.getI64IntegerAttr(nSwi));
       w.funcOp->setAttr("aether.outlined_cuda_softmax_calls", rewriter.getI64IntegerAttr(nSm));
       w.funcOp->setAttr("aether.outlined_cuda_flash_attn_calls", rewriter.getI64IntegerAttr(nFlash));
+      int64_t remainingCpuCompute = 0;
+      w.funcOp.walk([&](Operation *remOp) {
+        if (isa<linalg::LinalgOp>(remOp) || isa<scf::ForOp>(remOp))
+          remainingCpuCompute++;
+      });
+      w.funcOp->setAttr("aether.cuda_full_graph", rewriter.getBoolAttr(total > 0 && remainingCpuCompute == 0));
+      w.funcOp->setAttr("aether.cuda_remaining_cpu_ops", rewriter.getI64IntegerAttr(remainingCpuCompute));
     }
   }
 };

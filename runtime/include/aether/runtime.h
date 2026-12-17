@@ -120,6 +120,8 @@ aether_status_t aether_session_get_output_spec(const aether_session_t *session,
                                                int32_t index,
                                                aether_tensor_spec_info_t *out_spec);
 
+void *aether_session_get_native_handle(const aether_session_t *session);
+
 void aether_session_destroy(aether_session_t *session);
 
 const char *aether_status_string(aether_status_t status);

@@ -76,6 +76,37 @@ aether_status_t aether_kv_pool_paged_attention_f32(const aether_kv_pool_t *pool,
                                                    float scale,
                                                    float *out_vec);
 
+/* F2: Ragged Continuous Batching PagedAttention Descriptor
+ * Packs variable-length Prefill chunks + Decode tokens across `num_seqs`
+ * concurrent requests into ONE ragged batch (CPU reference or 1-launch GPU). */
+typedef struct aether_ragged_paged_attn_desc {
+  int32_t total_q_tokens;
+  int32_t num_seqs;
+  int32_t num_q_heads;
+  int32_t max_blocks_per_seq;
+  int32_t window_tokens;         /* 0 = full causal; >0 = InferGen O(w) sliding window */
+  float scale;
+  const float *q_ragged;         /* [total_q_tokens, num_q_heads, head_dim] */
+  const int32_t *seq_ids;        /* [total_q_tokens] -> owning seq index in [0, num_seqs) */
+  const int32_t *q_positions;    /* [total_q_tokens] -> causal logical position */
+  const int32_t *block_tables;   /* [num_seqs, max_blocks_per_seq] (-1 = evicted window block) */
+  float *out_ragged;             /* [total_q_tokens, num_q_heads, head_dim] */
+} aether_ragged_paged_attn_desc_t;
+
+aether_status_t aether_kv_pool_ragged_paged_attention_f32(
+    const aether_kv_pool_t *pool,
+    const aether_ragged_paged_attn_desc_t *desc);
+
+aether_status_t aether_kv_pool_sync_to_device(aether_kv_pool_t *pool,
+                                              const aether_session_t *session);
+
+aether_status_t aether_kv_pool_ragged_paged_attention_exec(
+    aether_kv_pool_t *pool,
+    const aether_session_t *session,
+    const aether_ragged_paged_attn_desc_t *desc,
+    int32_t kv_already_resident,
+    int32_t *out_used_gpu);
+
 /*===----------------------------------------------------------------------===*/
 /* Continuous Batching Serving Engine                                         */
 /*===----------------------------------------------------------------------===*/

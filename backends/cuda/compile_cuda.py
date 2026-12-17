@@ -75,6 +75,7 @@ def compile_midend_to_cuda(
     m_tot = re.search(r"aether\.outlined_cuda_calls\s*=\s*(\d+)", res_cuda.stdout)
     m_f32 = re.search(r"aether\.outlined_cuda_fp32_calls\s*=\s*(\d+)", res_cuda.stdout)
     m_fp8 = re.search(r"aether\.outlined_cuda_fp8_calls\s*=\s*(\d+)", res_cuda.stdout)
+    cuda_full_graph = bool(re.search(r"aether\.cuda_full_graph\s*=\s*true", res_cuda.stdout))
 
     # Stage B2: Compile Device Kernels -> Genuine NVIDIA PTX 8.5 via LLVM-19 NVPTX64 (ZERO nvcc needed!)
     ptx_path = out_root / f"{stem}.{sm_arch}.ptx"
@@ -164,6 +165,7 @@ def compile_midend_to_cuda(
     abi["outlined_cuda_swiglu_calls"] = int(m_swi.group(1)) if m_swi else 0
     abi["outlined_cuda_softmax_calls"] = int(m_sm.group(1)) if m_sm else 0
     abi["outlined_cuda_flash_attn_calls"] = int(m_fa.group(1)) if m_fa else 0
+    abi["cuda_full_graph"] = cuda_full_graph
 
     abi_path = out_root / f"{stem}.cuda.runtime_abi.json"
     abi_path.write_text(json.dumps(abi, indent=2), encoding="utf-8")

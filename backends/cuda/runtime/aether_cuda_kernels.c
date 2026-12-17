@@ -569,3 +569,186 @@ void aether_ptx_flash_attention_f32(const float *Q, i64 q_sh, i64 q_sr,
     }
   }
 }
+
+
+// ============================================================================
+// Kernel 8 & 9: 2D Elementwise Residual Add & Mul (keeps full Transformer
+// blocks 100% GPU-resident with zero CPU fallback gaps!)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_add_f32(const float *A, const float *B, float *Y, i64 total) {
+  i64 idx = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 256 + (i64)__nvvm_read_ptx_sreg_tid_x();
+  if (idx < total) {
+    Y[idx] = A[idx] + B[idx];
+  }
+}
+
+__attribute__((nvptx_kernel))
+void aether_ptx_mul_f32(const float *A, const float *B, float *Y, i64 total) {
+  i64 idx = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 256 + (i64)__nvvm_read_ptx_sreg_tid_x();
+  if (idx < total) {
+    Y[idx] = A[idx] * B[idx];
+  }
+}
+
+// ============================================================================
+// Kernel 10: Single-Launch Ragged Continuous Batching GPU PagedAttention
+//
+// Grid:  (total_q_tokens, num_q_heads, 1)
+// Block: (32, 1, 1)  -- 1 warp per (ragged_query_token, query_head)
+//
+// Supports in ONE single GPU kernel launch:
+//   - Mixed Prefill (variable-length chunks) + Decode (1 token) in one batch
+//   - GQA (num_q_heads >= num_kv_heads)
+//   - Paged KV block table indirection [num_seqs, max_blocks_per_seq]
+//   - InferGen O(w) Sliding Window (window_tokens > 0) + evicted block (-1) skip
+//   - Online-Softmax (Dao et al.) in registers with warp-shuffle reductions
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_ragged_paged_attention_f32(
+    const float *Q,             // [total_q_tokens, num_q_heads, D]
+    const float *K_slab,        // [num_blocks, num_kv_heads, block_size, D]
+    const float *V_slab,        // [num_blocks, num_kv_heads, block_size, D]
+    const int *block_tables,    // [num_seqs, max_blocks_per_seq]
+    const int *seq_ids,         // [total_q_tokens]
+    const int *q_positions,     // [total_q_tokens]
+    float *O,                   // [total_q_tokens, num_q_heads, D]
+    int num_q_heads,
+    int num_kv_heads,
+    int block_size,
+    int head_dim,
+    int max_blocks_per_seq,
+    int window_tokens,
+    float scale) {
+  int q_idx = __nvvm_read_ptx_sreg_ctaid_x();
+  int qh = __nvvm_read_ptx_sreg_ctaid_y();
+  int lane = __nvvm_read_ptx_sreg_tid_x();
+
+  int seq_id = seq_ids[q_idx];
+  int q_pos = q_positions[q_idx];
+  int group = num_q_heads / num_kv_heads;
+  int kvh = qh / group;
+
+  int start_pos = 0;
+  if (window_tokens > 0 && q_pos >= window_tokens) {
+    start_pos = q_pos - window_tokens + 1;
+  }
+
+  i64 q_base = ((i64)q_idx * (i64)num_q_heads + (i64)qh) * (i64)head_dim;
+  const float *q_ptr = Q + q_base;
+  float *o_ptr = O + q_base;
+
+  // Support head_dim up to 256 entirely in registers (8 regs/lane)
+  float q_reg[8];
+  float o_reg[8];
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int d = lane + k * 32;
+    q_reg[k] = (d < head_dim) ? q_ptr[d] : 0.0f;
+    o_reg[k] = 0.0f;
+  }
+
+  float m_i = -1.0e30f;
+  float l_i = 0.0f;
+  i64 block_floats = (i64)num_kv_heads * (i64)block_size * (i64)head_dim;
+  const int *bt = block_tables + (i64)seq_id * (i64)max_blocks_per_seq;
+
+  for (int t = start_pos; t <= q_pos; ++t) {
+    int lb = t / block_size;
+    int off = t - lb * block_size;
+    int pb = bt[lb];
+    if (pb < 0) continue;
+
+    i64 kv_base = (i64)pb * block_floats +
+                  ((i64)kvh * (i64)block_size + (i64)off) * (i64)head_dim;
+    const float *k_tok = K_slab + kv_base;
+    const float *v_tok = V_slab + kv_base;
+
+    float part = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) {
+        part += q_reg[k] * k_tok[d];
+      }
+    }
+    float score = ptx_warp_reduce_sum(part) * scale;
+
+    float m_new = (score > m_i) ? score : m_i;
+    float alpha = ptx_exp_f32(m_i - m_new);
+    float p = ptx_exp_f32(score - m_new);
+    l_i = l_i * alpha + p;
+    m_i = m_new;
+
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) {
+        o_reg[k] = o_reg[k] * alpha + p * v_tok[d];
+      }
+    }
+  }
+
+  float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int d = lane + k * 32;
+    if (d < head_dim) {
+      o_ptr[d] = o_reg[k] * inv_l;
+    }
+  }
+}
+
+
+// ============================================================================
+// Kernel 11: Coalesced (32 x 4) Decode GEMV (`M <= 4`)
+//
+// Grid:  ((N + 31) / 32, 1, 1)  -- saturates all 188 SMs on Blackwell!
+// Block: (32, 4, 1)             -- tx=0..31 coalesced along N (128B HBM loads),
+//                                  ty=0..3 split-K parallel reduction in shared mem.
+// Zero atomics, 100% deterministic, zero spills!
+// ============================================================================
+__attribute__((address_space(3))) static float g_gemvRed[4][4][32];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_gemv_f32(const float *A, i64 lda,
+                         const float *B, i64 ldb,
+                         float *C, i64 ldc,
+                         i64 M, i64 N, i64 K, int beta_zero) {
+  int tx = __nvvm_read_ptx_sreg_tid_x(); // 0..31 along N
+  int ty = __nvvm_read_ptx_sreg_tid_y(); // 0..3 along K
+  i64 col = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 32 + (i64)tx;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  if (col < N) {
+    for (i64 k = (i64)ty; k < K; k += 4) {
+      float b = B[k * ldb + col];
+      acc0 += A[0 * lda + k] * b;
+      if (M > 1) acc1 += A[1 * lda + k] * b;
+      if (M > 2) acc2 += A[2 * lda + k] * b;
+      if (M > 3) acc3 += A[3 * lda + k] * b;
+    }
+  }
+  g_gemvRed[0][ty][tx] = acc0;
+  if (M > 1) g_gemvRed[1][ty][tx] = acc1;
+  if (M > 2) g_gemvRed[2][ty][tx] = acc2;
+  if (M > 3) g_gemvRed[3][ty][tx] = acc3;
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  if (ty == 0 && col < N) {
+    float s0 = g_gemvRed[0][0][tx] + g_gemvRed[0][1][tx] + g_gemvRed[0][2][tx] + g_gemvRed[0][3][tx];
+    C[0 * ldc + col] = beta_zero ? s0 : (C[0 * ldc + col] + s0);
+    if (M > 1) {
+      float s1 = g_gemvRed[1][0][tx] + g_gemvRed[1][1][tx] + g_gemvRed[1][2][tx] + g_gemvRed[1][3][tx];
+      C[1 * ldc + col] = beta_zero ? s1 : (C[1 * ldc + col] + s1);
+    }
+    if (M > 2) {
+      float s2 = g_gemvRed[2][0][tx] + g_gemvRed[2][1][tx] + g_gemvRed[2][2][tx] + g_gemvRed[2][3][tx];
+      C[2 * ldc + col] = beta_zero ? s2 : (C[2 * ldc + col] + s2);
+    }
+    if (M > 3) {
+      float s3 = g_gemvRed[3][0][tx] + g_gemvRed[3][1][tx] + g_gemvRed[3][2][tx] + g_gemvRed[3][3][tx];
+      C[3 * ldc + col] = beta_zero ? s3 : (C[3 * ldc + col] + s3);
+    }
+  }
+}

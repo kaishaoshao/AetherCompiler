@@ -65,6 +65,12 @@ struct aether_session {
   /* x86_cpu backend state */
   void *dl_handle;
   void *fn_ptr;
+  int32_t cuda_full_graph;
+  void (*cuda_begin_step)(const void *const *, const size_t *, int32_t,
+                          void *const *, const size_t *, int32_t,
+                          const void *const *, const size_t *, int32_t);
+  int32_t (*cuda_try_replay_graph)(void);
+  void (*cuda_end_step)(void);
 };
 
 /* --- Public Helpers --- */
@@ -342,6 +348,21 @@ static aether_status_t x86_init(aether_session_t *s) {
     s->dl_handle = NULL;
     return AETHER_ERR_DLOPEN;
   }
+  if (s->backend == AETHER_BACKEND_CUDA && s->cuda_full_graph) {
+    union { void *p; void (*fn)(const void *const *, const size_t *, int32_t,
+                                void *const *, const size_t *, int32_t,
+                                const void *const *, const size_t *, int32_t); } u1;
+    union { void *p; int32_t (*fn)(void); } u2;
+    union { void *p; void (*fn)(void); } u3;
+    u1.p = dlsym(s->dl_handle, "aether_cuda_begin_step");
+    u2.p = dlsym(s->dl_handle, "aether_cuda_try_replay_graph");
+    u3.p = dlsym(s->dl_handle, "aether_cuda_end_step");
+    if (u1.p && u2.p && u3.p) {
+      s->cuda_begin_step = u1.fn;
+      s->cuda_try_replay_graph = u2.fn;
+      s->cuda_end_step = u3.fn;
+    }
+  }
   if (s->sram_workspace_bytes > 0) {
     if (posix_memalign(&s->sram_ws_ptr, 64, (size_t)s->sram_workspace_bytes) != 0) return AETHER_ERR_OOM;
     memset(s->sram_ws_ptr, 0, (size_t)s->sram_workspace_bytes);
@@ -386,6 +407,33 @@ static aether_status_t x86_run(aether_session_t *s,
     fill_memref_desc(&descs[idx], s->ddr_ws_ptr, 1, ws_sh);
     ptrs[idx] = &descs[idx];
     idx++;
+  }
+  if (s->cuda_begin_step && s->cuda_try_replay_graph && s->cuda_end_step) {
+    const void *in_p[AETHER_MAX_ARGS];
+    size_t in_b[AETHER_MAX_ARGS];
+    void *out_p[AETHER_MAX_ARGS];
+    size_t out_b[AETHER_MAX_ARGS];
+    const void *w_p[AETHER_MAX_ARGS];
+    size_t w_b[AETHER_MAX_ARGS];
+    for (int32_t i = 0; i < num_inputs; ++i) {
+      in_p[i] = inputs[i].data;
+      in_b[i] = (size_t)tensor_numel(&inputs[i]) * aether_dtype_size(inputs[i].dtype);
+    }
+    for (int32_t i = 0; i < num_outputs; ++i) {
+      out_p[i] = outputs[i].data;
+      out_b[i] = (size_t)tensor_numel(&outputs[i]) * aether_dtype_size(outputs[i].dtype);
+    }
+    for (int32_t i = 0; i < s->num_weights; ++i) {
+      w_p[i] = s->bound_weights[i].data;
+      w_b[i] = (size_t)tensor_numel(&s->bound_weights[i]) * aether_dtype_size(s->bound_weights[i].dtype);
+    }
+    s->cuda_begin_step(in_p, in_b, num_inputs, out_p, out_b, num_outputs, w_p, w_b, s->num_weights);
+    if (s->cuda_try_replay_graph()) {
+      return AETHER_OK;
+    }
+    aether_status_t st = invoke_ciface_ptrs(s->fn_ptr, ptrs, idx);
+    s->cuda_end_step();
+    return st;
   }
   return invoke_ciface_ptrs(s->fn_ptr, ptrs, idx);
 }
@@ -626,6 +674,7 @@ aether_status_t aether_session_create(const char *package_path,
   parse_tensor_spec_array(abi_txt, abi_end, "user_inputs", s->input_specs, &s->num_inputs);
   parse_tensor_spec_array(abi_txt, abi_end, "weight_args", s->weight_specs, &s->num_weights);
   parse_tensor_spec_array(abi_txt, abi_end, "outputs", s->output_specs, &s->num_outputs);
+  if (strstr(abi_txt, "\"cuda_full_graph\": true") != NULL) s->cuda_full_graph = 1;
   free(abi_txt);
 
   aether_status_t st = s->vtable->init(s);
@@ -688,6 +737,10 @@ aether_status_t aether_session_get_info(const aether_session_t *s, aether_sessio
   snprintf(out_info->func_name, sizeof(out_info->func_name), "%s", s->func_name);
   snprintf(out_info->target_id, sizeof(out_info->target_id), "%s", s->target_id);
   return AETHER_OK;
+}
+
+void *aether_session_get_native_handle(const aether_session_t *s) {
+  return s ? s->dl_handle : NULL;
 }
 
 void aether_session_destroy(aether_session_t *s) {

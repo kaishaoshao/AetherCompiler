@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <time.h>
 
 static double now_ms(void) {
@@ -291,6 +292,124 @@ static aether_status_t load_state_contract_json(const char *path,
   out->total_carry_bytes = sum_carry;
   free(txt);
   return AETHER_OK;
+}
+
+
+aether_status_t aether_kv_pool_ragged_paged_attention_f32(
+    const aether_kv_pool_t *pool,
+    const aether_ragged_paged_attn_desc_t *desc) {
+  if (!pool || !desc || !desc->q_ragged || !desc->seq_ids || !desc->q_positions ||
+      !desc->block_tables || !desc->out_ragged)
+    return AETHER_ERR_INVALID_ARG;
+  if (desc->total_q_tokens <= 0 || desc->num_seqs <= 0 || desc->num_q_heads <= 0 ||
+      desc->max_blocks_per_seq <= 0)
+    return AETHER_ERR_INVALID_ARG;
+
+  int32_t Hkv = pool->cfg.num_kv_heads;
+  if (desc->num_q_heads % Hkv != 0) return AETHER_ERR_INVALID_ARG;
+  int32_t group = desc->num_q_heads / Hkv;
+  int32_t B = pool->cfg.block_size;
+  int32_t D = pool->cfg.head_dim;
+
+  for (int32_t qi = 0; qi < desc->total_q_tokens; ++qi) {
+    int32_t sid = desc->seq_ids[qi];
+    int32_t qpos = desc->q_positions[qi];
+    if (sid < 0 || sid >= desc->num_seqs || qpos < 0) return AETHER_ERR_INVALID_ARG;
+    const int32_t *bt = desc->block_tables + (size_t)sid * (size_t)desc->max_blocks_per_seq;
+    int32_t start_pos = 0;
+    if (desc->window_tokens > 0 && qpos >= desc->window_tokens) {
+      start_pos = qpos - desc->window_tokens + 1;
+    }
+
+    for (int32_t qh = 0; qh < desc->num_q_heads; ++qh) {
+      int32_t kvh = qh / group;
+      size_t q_off = ((size_t)qi * (size_t)desc->num_q_heads + (size_t)qh) * (size_t)D;
+      const float *q = desc->q_ragged + q_off;
+      float *out = desc->out_ragged + q_off;
+
+      float m_i = -1.0e30f;
+      float l_i = 0.0f;
+      for (int32_t d = 0; d < D; ++d) out[d] = 0.0f;
+
+      for (int32_t t = start_pos; t <= qpos; ++t) {
+        int32_t lb = t / B;
+        int32_t off = t - lb * B;
+        if (lb >= desc->max_blocks_per_seq) return AETHER_ERR_INVALID_ARG;
+        int32_t pb = bt[lb];
+        if (pb < 0) continue; /* InferGen O(w) evicted window block */
+        if (pb >= pool->cfg.num_blocks) return AETHER_ERR_INVALID_ARG;
+
+        size_t kv_base = (size_t)pb * pool->block_floats +
+                         ((size_t)kvh * (size_t)B + (size_t)off) * (size_t)D;
+        const float *k_tok = pool->k_slab + kv_base;
+        const float *v_tok = pool->v_slab + kv_base;
+
+        float dot = 0.0f;
+        for (int32_t d = 0; d < D; ++d) dot += q[d] * k_tok[d];
+        float score = dot * desc->scale;
+
+        float m_new = score > m_i ? score : m_i;
+        float alpha = expf(m_i - m_new);
+        float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+        for (int32_t d = 0; d < D; ++d) out[d] = out[d] * alpha + p * v_tok[d];
+      }
+
+      float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+      for (int32_t d = 0; d < D; ++d) out[d] *= inv_l;
+    }
+  }
+  return AETHER_OK;
+}
+
+aether_status_t aether_kv_pool_sync_to_device(aether_kv_pool_t *pool,
+                                              const aether_session_t *session) {
+  if (!pool) return AETHER_ERR_INVALID_ARG;
+  void *h = aether_session_get_native_handle(session);
+  if (!h) return AETHER_OK;
+  union { void *p; void (*fn)(const float *, const float *, size_t); } u;
+  u.p = dlsym(h, "aether_cuda_kv_pool_sync");
+  if (!u.p) return AETHER_OK;
+  size_t slab_bytes = (size_t)pool->cfg.num_blocks * pool->block_floats * sizeof(float);
+  u.fn(pool->k_slab, pool->v_slab, slab_bytes);
+  return AETHER_OK;
+}
+
+aether_status_t aether_kv_pool_ragged_paged_attention_exec(
+    aether_kv_pool_t *pool,
+    const aether_session_t *session,
+    const aether_ragged_paged_attn_desc_t *desc,
+    int32_t kv_already_resident,
+    int32_t *out_used_gpu) {
+  if (out_used_gpu) *out_used_gpu = 0;
+  if (!pool || !desc) return AETHER_ERR_INVALID_ARG;
+
+  void *h = aether_session_get_native_handle(session);
+  if (h) {
+    union {
+      void *p;
+      int32_t (*fn)(const float *, const float *, size_t, int32_t,
+                    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+                    float, const float *, const int32_t *, const int32_t *, const int32_t *, float *);
+    } u;
+    u.p = dlsym(h, "aether_cuda_ragged_paged_attention_f32");
+    if (u.p && pool->cfg.head_dim <= 256) {
+      size_t slab_bytes = (size_t)pool->cfg.num_blocks * pool->block_floats * sizeof(float);
+      int32_t rc = u.fn(
+          pool->k_slab, pool->v_slab, slab_bytes, kv_already_resident,
+          desc->total_q_tokens, desc->num_seqs, desc->num_q_heads,
+          pool->cfg.num_kv_heads, pool->cfg.block_size, pool->cfg.head_dim,
+          desc->max_blocks_per_seq, desc->window_tokens, desc->scale,
+          desc->q_ragged, desc->seq_ids, desc->q_positions, desc->block_tables,
+          desc->out_ragged);
+      if (rc == 0) {
+        if (out_used_gpu) *out_used_gpu = 1;
+        return AETHER_OK;
+      }
+    }
+  }
+  return aether_kv_pool_ragged_paged_attention_f32(pool, desc);
 }
 
 /*===----------------------------------------------------------------------===*/
