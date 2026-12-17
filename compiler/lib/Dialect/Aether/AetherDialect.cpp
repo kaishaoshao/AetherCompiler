@@ -293,7 +293,9 @@ LogicalResult SliceOp::verify() {
   int64_t axis = getAxis();
   if (axis < 0 || axis >= rank)
     return emitOpError("aether.slice axis out of range [0, rank)");
-  if (getStart() < 0 || getEnd() <= getStart())
+  int64_t start = static_cast<int64_t>(getStart());
+  int64_t end = static_cast<int64_t>(getEnd());
+  if (start < 0 || end <= start)
     return emitOpError("aether.slice requires 0 <= start < end");
   return success();
 }

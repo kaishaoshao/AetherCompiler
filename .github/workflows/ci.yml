@@ -2,9 +2,9 @@ name: AetherCompiler Frontend CI (MLIR-19 + CTest + Native Python)
 
 on:
   push:
-    branches: ["dev/frontend", "main"]
+    branches: ["dev/frontend", "release/*", "main"]
   pull_request:
-    branches: ["dev/frontend", "main"]
+    branches: ["dev/frontend", "release/*", "main"]
 
 jobs:
   build-and-verify:
@@ -72,7 +72,7 @@ jobs:
 
       - name: Build C++ MLIR-19 Dialects & Passes with Clang-19 ASan + UBSan
         run: |
-          cmake -G Ninja -S . -B build-asan             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_C_COMPILER=clang-19             -DCMAKE_CXX_COMPILER=clang++-19             -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir             -DAETHER_BUILD_PYTHON=OFF             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake -G Ninja -S . -B build-asan             -DCMAKE_BUILD_TYPE=RelWithDebInfo             -DCMAKE_C_COMPILER=clang-19             -DCMAKE_CXX_COMPILER=clang++-19             -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir             -DAETHER_BUILD_PYTHON=OFF             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan -j"$(nproc)"
 
       - name: Run 26/26 CTest under ASan + UBSan (zero UAF/leak/UB)

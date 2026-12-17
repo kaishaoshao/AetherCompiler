@@ -4,6 +4,16 @@
 
 ---
 
+## [v0.1.0-maintenance] (`release/v0.1.0-frontend` Bugfix Update) - 2026-12-17
+
+> **说明**：`v0.1.0` 历史 Tag 与 `main` 分支保持永久冻结；本次维护修复仅提交在 `release/v0.1.0-frontend` 分支。
+
+### Fixed
+- **修复 `aether.slice` Verifier 无符号比较漏洞** (`compiler/lib/Dialect/Aether/AetherDialect.cpp`)：`I64Attr` 默认生成无符号 `uint64_t getStart()/getEnd()`，原 `getStart() < 0` 恒为 `false`（触发 `-Wtype-limits` 告警且会放行负数切片区间如 `[-5, -1)`）。现显式转换为 `int64_t` 严格校验 `0 <= start < end`。
+- **修复 GitHub Actions CI 分支触发与 C ASan 标志** (`.github/workflows/ci.yml`)：补齐 `release/*` 分支触发与 `CMAKE_C_FLAGS` ASan+UBSan 编译标志。
+
+---
+
 ## [v0.1.0]（仅前端部分 / Frontend-Only） - 2026-12-14
 
 > **版本范围说明**：`v0.1.0` 仅包含 **AetherCompiler 编译器前端（Frontend）全栈能力** 以及严格隔离的 **中后端交接契约样板（`Conversion/AetherToLinalg` & `midend-demo/`）**，**不包含**特定自研 NPU 的中后端 Tiling、片上 SRAM 调度、DMA 异步双缓冲或硬件指令集 Codegen。前后端唯一交接边界为冻结的 **`.aetherbc`（ABI v1.0）** 与 **`weights_plan.json`**。
