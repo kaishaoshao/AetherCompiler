@@ -80,8 +80,26 @@ aether_status_t aether_kv_pool_paged_attention_f32(const aether_kv_pool_t *pool,
 /* Continuous Batching Serving Engine                                         */
 /*===----------------------------------------------------------------------===*/
 
+
+typedef enum aether_recoverability {
+  AETHER_RECOV_ARBITRARY_TRUNCATE = 0,
+  AETHER_RECOV_SNAPSHOT_ONLY = 1,
+  AETHER_RECOV_BLOCK_BOUNDARY = 2
+} aether_recoverability_t;
+
+typedef struct aether_state_contract_info {
+  int32_t loaded;
+  aether_recoverability_t joint_recoverability;
+  int32_t physical_state_count;
+  int32_t logical_consumer_count;
+  int32_t shared_producer_count;
+  int32_t kv_window_tokens;   /* >0 if all KV consumers are bounded O(w); 0 = full prefix */
+  size_t total_carry_bytes;   /* Sum of fixed-size recurrent / summary carry bytes */
+} aether_state_contract_info_t;
+
 typedef struct aether_serving_config {
   const char *package_path;           /* Path to aether_package.json or package dir */
+  const char *state_contract_path;    /* Optional aether.state_contract.v1 JSON path */
   aether_session_options_t sess_opts; /* Threads, qemu_bin, etc. */
   aether_kv_pool_config_t kv_cfg;     /* Preallocated physical Paged KV Pool */
   int32_t max_active_seqs;            /* Max concurrent active sequences */
@@ -116,6 +134,11 @@ typedef struct aether_serving_stats {
   int32_t total_decode_tokens;
   int32_t kv_blocks_used;
   int32_t kv_blocks_total;
+  int32_t evicted_window_blocks;
+  int32_t active_snapshots;
+  int32_t rejected_unsafe_rollbacks;
+  aether_recoverability_t joint_recoverability;
+  int32_t kv_window_tokens;
   double total_compute_ms;
 } aether_serving_stats_t;
 
@@ -162,6 +185,28 @@ aether_status_t aether_engine_get_req_output(const aether_serving_engine_t *engi
                                              float *out_buf,
                                              size_t max_floats,
                                              size_t *out_floats);
+
+
+/* O(1) Zero-Copy COW Snapshot of KV blocks (refcount++) + compact recurrent carry */
+aether_status_t aether_engine_snapshot(aether_serving_engine_t *engine,
+                                       int32_t req_id,
+                                       int32_t *out_snapshot_id);
+aether_status_t aether_engine_release_snapshot(aether_serving_engine_t *engine,
+                                               int32_t snapshot_id);
+
+/* Joint Prefix Recoverability R(S) restore:
+ * - Pure KV (`arbitrary_truncate`): directly shares/truncates blocks (`out_replay_tokens = 0`).
+ * - Hybrid/Carry (`snapshot_only`): restores latest COW snapshot r <= target_len and sets
+ *   `out_replay_tokens = target_len - r` (never performs illegal carry truncation!). */
+aether_status_t aether_engine_restore_prefix(aether_serving_engine_t *engine,
+                                             int32_t dst_req_id,
+                                             int32_t src_req_id,
+                                             int32_t target_len,
+                                             int32_t *out_restored_pos,
+                                             int32_t *out_replay_tokens);
+
+void aether_engine_get_state_contract(const aether_serving_engine_t *engine,
+                                      aether_state_contract_info_t *out_info);
 
 void aether_engine_get_stats(const aether_serving_engine_t *engine,
                              aether_serving_stats_t *out_stats);

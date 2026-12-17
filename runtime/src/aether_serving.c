@@ -213,6 +213,86 @@ aether_status_t aether_kv_pool_paged_attention_f32(const aether_kv_pool_t *pool,
   return AETHER_OK;
 }
 
+
+/*===----------------------------------------------------------------------===*/
+/* Part 1.5: Minimal Zero-Dep Parser for `aether.state_contract.v1`           */
+/*===----------------------------------------------------------------------===*/
+static char *read_text_file(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long sz = ftell(f);
+  if (sz < 0) { fclose(f); return NULL; }
+  rewind(f);
+  char *buf = (char *)malloc((size_t)sz + 1u);
+  if (!buf) { fclose(f); return NULL; }
+  size_t n = fread(buf, 1, (size_t)sz, f);
+  buf[n] = '\0';
+  fclose(f);
+  return buf;
+}
+
+static int parse_json_int_after(const char *txt, const char *key, int32_t *out_val) {
+  const char *p = strstr(txt, key);
+  if (!p) return 0;
+  p = strchr(p + strlen(key), ':');
+  if (!p) return 0;
+  p++;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+  *out_val = (int32_t)strtol(p, NULL, 10);
+  return 1;
+}
+
+static aether_status_t load_state_contract_json(const char *path,
+                                                aether_state_contract_info_t *out) {
+  memset(out, 0, sizeof(*out));
+  if (!path || !path[0]) {
+    out->loaded = 0;
+    out->joint_recoverability = AETHER_RECOV_ARBITRARY_TRUNCATE;
+    return AETHER_OK;
+  }
+  char *txt = read_text_file(path);
+  if (!txt) return AETHER_ERR_IO;
+  if (!strstr(txt, "aether.state_contract.v1")) {
+    free(txt);
+    return AETHER_ERR_PARSE;
+  }
+  out->loaded = 1;
+  if (strstr(txt, "\"snapshot_only\""))
+    out->joint_recoverability = AETHER_RECOV_SNAPSHOT_ONLY;
+  else if (strstr(txt, "\"block_boundary\""))
+    out->joint_recoverability = AETHER_RECOV_BLOCK_BOUNDARY;
+  else
+    out->joint_recoverability = AETHER_RECOV_ARBITRARY_TRUNCATE;
+
+  parse_json_int_after(txt, "\"physical_state_count\"", &out->physical_state_count);
+  parse_json_int_after(txt, "\"logical_consumer_count\"", &out->logical_consumer_count);
+  parse_json_int_after(txt, "\"shared_producer_count\"", &out->shared_producer_count);
+
+  /* Scan all states: if NO state has "retention": "full" and at least one has window_size > 0,
+   * enforce O(w) window eviction with max(window_size); sum all carry_bytes. */
+  int has_full = (strstr(txt, "\"retention\": \"full\"") != NULL);
+  int32_t max_win = 0;
+  const char *cur = txt;
+  while ((cur = strstr(cur, "\"window_size\"")) != NULL) {
+    int32_t w = 0;
+    if (parse_json_int_after(cur, "\"window_size\"", &w) && w > max_win) max_win = w;
+    cur += 13;
+  }
+  if (!has_full && max_win > 0) out->kv_window_tokens = max_win;
+
+  size_t sum_carry = 0;
+  cur = txt;
+  while ((cur = strstr(cur, "\"carry_bytes\"")) != NULL) {
+    int32_t cb = 0;
+    if (parse_json_int_after(cur, "\"carry_bytes\"", &cb) && cb > 0) sum_carry += (size_t)cb;
+    cur += 13;
+  }
+  out->total_carry_bytes = sum_carry;
+  free(txt);
+  return AETHER_OK;
+}
+
 /*===----------------------------------------------------------------------===*/
 /* Part 2: Continuous Batching Iteration-Level Serving Engine                 */
 /*===----------------------------------------------------------------------===*/
@@ -230,7 +310,21 @@ typedef struct aether_req_slot {
   int32_t num_blocks;
   float *input_buf;       /* Model input buffer (sized to compiled input_0) */
   float *output_buf;      /* Latest model output buffer (sized to compiled output_0) */
+  uint8_t *carry_buf;     /* Fixed-size recurrent/summary carry state (if hybrid contract) */
+  int32_t evicted_blocks; /* Leading logical blocks evicted by O(w) window policy */
 } aether_req_slot_t;
+
+#define AETHER_MAX_SNAPSHOTS 128
+
+typedef struct aether_cow_snapshot {
+  int32_t in_use;
+  int32_t snapshot_id;
+  int32_t src_req_id;
+  int32_t seq_len;
+  int32_t num_blocks;
+  int32_t *block_table;   /* Shared physical KV block IDs (refcount incremented!) */
+  uint8_t *carry_copy;    /* Immutable copy of compact carry state at seq_len */
+} aether_cow_snapshot_t;
 
 struct aether_serving_engine {
   aether_serving_config_t cfg;
@@ -254,7 +348,13 @@ struct aether_serving_engine {
   int32_t total_rollbacks;
   int32_t total_prefill_tokens;
   int32_t total_decode_tokens;
+  int32_t evicted_window_blocks;
+  int32_t rejected_unsafe_rollbacks;
   double total_compute_ms;
+
+  aether_state_contract_info_t contract;
+  aether_cow_snapshot_t snapshots[AETHER_MAX_SNAPSHOTS];
+  int32_t num_snapshots;
 };
 
 static int32_t blocks_needed_for(int32_t seq_len, int32_t block_size) {
@@ -264,10 +364,31 @@ static int32_t blocks_needed_for(int32_t seq_len, int32_t block_size) {
 
 static void release_all_req_blocks(aether_serving_engine_t *eng, aether_req_slot_t *r) {
   for (int32_t i = 0; i < r->num_blocks; ++i) {
-    aether_kv_pool_release_block(eng->kv_pool, r->block_table[i]);
-    r->block_table[i] = -1;
+    if (r->block_table[i] >= 0) {
+      aether_kv_pool_release_block(eng->kv_pool, r->block_table[i]);
+      r->block_table[i] = -1;
+    }
   }
   r->num_blocks = 0;
+  r->evicted_blocks = 0;
+}
+
+/* Producer-keyed O(w) window auto-eviction: release physical blocks strictly older than seq_len - w */
+static void evict_expired_window_blocks(aether_serving_engine_t *eng, aether_req_slot_t *r) {
+  int32_t w = eng->contract.kv_window_tokens;
+  if (w <= 0) return;
+  int32_t B = eng->cfg.kv_cfg.block_size;
+  int32_t oldest_needed = r->seq_len - w;
+  if (oldest_needed <= 0) return;
+  int32_t evict_upto_blk = oldest_needed / B;
+  for (int32_t lb = r->evicted_blocks; lb < evict_upto_blk && lb < r->num_blocks; ++lb) {
+    if (r->block_table[lb] >= 0) {
+      aether_kv_pool_release_block(eng->kv_pool, r->block_table[lb]);
+      r->block_table[lb] = -1;
+      eng->evicted_window_blocks++;
+    }
+    r->evicted_blocks = lb + 1;
+  }
 }
 
 static aether_status_t ensure_req_blocks(aether_serving_engine_t *eng,
@@ -330,12 +451,28 @@ aether_status_t aether_engine_create(const aether_serving_config_t *cfg,
     return AETHER_ERR_OOM;
   }
 
+  st = load_state_contract_json(cfg->state_contract_path, &eng->contract);
+  if (st != AETHER_OK) {
+    aether_engine_destroy(eng);
+    return st;
+  }
   *out_engine = eng;
   return AETHER_OK;
 }
 
 void aether_engine_destroy(aether_serving_engine_t *engine) {
   if (!engine) return;
+  for (int32_t i = 0; i < engine->num_snapshots; ++i) {
+    aether_cow_snapshot_t *sn = &engine->snapshots[i];
+    if (sn->in_use && sn->block_table) {
+      for (int32_t b = 0; b < sn->num_blocks; ++b) {
+        if (sn->block_table[b] >= 0)
+          aether_kv_pool_release_block(engine->kv_pool, sn->block_table[b]);
+      }
+    }
+    free(sn->block_table);
+    free(sn->carry_copy);
+  }
   for (int32_t i = 0; i < engine->num_reqs; ++i) {
     if (engine->reqs[i].block_table) {
       release_all_req_blocks(engine, &engine->reqs[i]);
@@ -343,6 +480,7 @@ void aether_engine_destroy(aether_serving_engine_t *engine) {
     }
     free(engine->reqs[i].input_buf);
     free(engine->reqs[i].output_buf);
+    free(engine->reqs[i].carry_buf);
   }
   free(engine->kv_tmp_k);
   free(engine->kv_tmp_v);
@@ -399,6 +537,15 @@ aether_status_t aether_engine_submit(aether_serving_engine_t *engine,
     return AETHER_ERR_OOM;
   }
   for (int32_t i = 0; i < engine->cfg.max_blocks_per_seq; ++i) r->block_table[i] = -1;
+  if (engine->contract.total_carry_bytes > 0) {
+    r->carry_buf = (uint8_t *)aligned_alloc_64(engine->contract.total_carry_bytes);
+    if (!r->carry_buf) {
+      free(r->block_table); r->block_table = NULL;
+      free(r->input_buf); r->input_buf = NULL;
+      free(r->output_buf); r->output_buf = NULL;
+      return AETHER_ERR_OOM;
+    }
+  }
   if (prompt_features) {
     memcpy(r->input_buf, prompt_features, engine->model_in_floats * sizeof(float));
   }
@@ -438,10 +585,47 @@ aether_status_t aether_engine_rollback(aether_serving_engine_t *engine,
   if (r->state == AETHER_SEQ_FINISHED || new_seq_len > r->seq_len)
     return AETHER_ERR_INVALID_ARG;
 
+  /* Enforce Joint Prefix Recoverability R(S) = intersect_i R_i(S_i)! */
+  if (engine->contract.joint_recoverability == AETHER_RECOV_SNAPSHOT_ONLY) {
+    /* Only legal if an exact COW snapshot was saved at `new_seq_len` */
+    aether_cow_snapshot_t *match = NULL;
+    for (int32_t i = engine->num_snapshots - 1; i >= 0; --i) {
+      aether_cow_snapshot_t *sn = &engine->snapshots[i];
+      if (sn->in_use && sn->src_req_id == req_id && sn->seq_len == new_seq_len) {
+        match = sn;
+        break;
+      }
+    }
+    if (!match) {
+      engine->rejected_unsafe_rollbacks++;
+      return AETHER_ERR_UNSAFE_ROLLBACK;
+    }
+    /* Atomically restore snapshot KV blocks (COW retain) + carry_buf */
+    release_all_req_blocks(engine, r);
+    for (int32_t b = 0; b < match->num_blocks; ++b) {
+      if (match->block_table[b] >= 0) {
+        aether_kv_pool_retain_block(engine->kv_pool, match->block_table[b]);
+        r->block_table[b] = match->block_table[b];
+      } else {
+        r->block_table[b] = -1;
+      }
+    }
+    r->num_blocks = match->num_blocks;
+    if (r->carry_buf && match->carry_copy && engine->contract.total_carry_bytes > 0) {
+      memcpy(r->carry_buf, match->carry_copy, engine->contract.total_carry_bytes);
+    }
+    int32_t dropped = r->seq_len - new_seq_len;
+    r->seq_len = new_seq_len;
+    if (r->generated_len >= dropped) r->generated_len -= dropped;
+    else r->generated_len = 0;
+    engine->total_rollbacks++;
+    return AETHER_OK;
+  }
+
   int32_t keep_blocks = blocks_needed_for(new_seq_len, engine->cfg.kv_cfg.block_size);
   while (r->num_blocks > keep_blocks) {
     int32_t bid = r->block_table[--r->num_blocks];
-    aether_kv_pool_release_block(engine->kv_pool, bid);
+    if (bid >= 0) aether_kv_pool_release_block(engine->kv_pool, bid);
     r->block_table[r->num_blocks] = -1;
   }
   int32_t dropped = r->seq_len - new_seq_len;
@@ -450,6 +634,144 @@ aether_status_t aether_engine_rollback(aether_serving_engine_t *engine,
   else r->generated_len = 0;
   engine->total_rollbacks++;
   return AETHER_OK;
+}
+
+aether_status_t aether_engine_snapshot(aether_serving_engine_t *engine,
+                                       int32_t req_id,
+                                       int32_t *out_snapshot_id) {
+  if (!engine || !out_snapshot_id || req_id < 0 || req_id >= engine->num_reqs)
+    return AETHER_ERR_INVALID_ARG;
+  if (engine->num_snapshots >= AETHER_MAX_SNAPSHOTS) return AETHER_ERR_OOM;
+
+  aether_req_slot_t *r = &engine->reqs[req_id];
+  int32_t sid = engine->num_snapshots;
+  aether_cow_snapshot_t *sn = &engine->snapshots[sid];
+  memset(sn, 0, sizeof(*sn));
+  sn->in_use = 1;
+  sn->snapshot_id = sid;
+  sn->src_req_id = req_id;
+  sn->seq_len = r->seq_len;
+  sn->num_blocks = r->num_blocks;
+  if (r->num_blocks > 0) {
+    sn->block_table = (int32_t *)malloc((size_t)r->num_blocks * sizeof(int32_t));
+    if (!sn->block_table) return AETHER_ERR_OOM;
+    for (int32_t b = 0; b < r->num_blocks; ++b) {
+      sn->block_table[b] = r->block_table[b];
+      if (r->block_table[b] >= 0) {
+        aether_kv_pool_retain_block(engine->kv_pool, r->block_table[b]);
+      }
+    }
+  }
+  if (r->carry_buf && engine->contract.total_carry_bytes > 0) {
+    sn->carry_copy = (uint8_t *)aligned_alloc_64(engine->contract.total_carry_bytes);
+    if (!sn->carry_copy) {
+      for (int32_t b = 0; b < sn->num_blocks; ++b) {
+        if (sn->block_table[b] >= 0)
+          aether_kv_pool_release_block(engine->kv_pool, sn->block_table[b]);
+      }
+      free(sn->block_table);
+      sn->block_table = NULL;
+      sn->in_use = 0;
+      return AETHER_ERR_OOM;
+    }
+    memcpy(sn->carry_copy, r->carry_buf, engine->contract.total_carry_bytes);
+  }
+  engine->num_snapshots++;
+  *out_snapshot_id = sid;
+  return AETHER_OK;
+}
+
+aether_status_t aether_engine_release_snapshot(aether_serving_engine_t *engine,
+                                               int32_t snapshot_id) {
+  if (!engine || snapshot_id < 0 || snapshot_id >= engine->num_snapshots)
+    return AETHER_ERR_INVALID_ARG;
+  aether_cow_snapshot_t *sn = &engine->snapshots[snapshot_id];
+  if (!sn->in_use) return AETHER_OK;
+  if (sn->block_table) {
+    for (int32_t b = 0; b < sn->num_blocks; ++b) {
+      if (sn->block_table[b] >= 0)
+        aether_kv_pool_release_block(engine->kv_pool, sn->block_table[b]);
+    }
+    free(sn->block_table);
+    sn->block_table = NULL;
+  }
+  free(sn->carry_copy);
+  sn->carry_copy = NULL;
+  sn->in_use = 0;
+  return AETHER_OK;
+}
+
+aether_status_t aether_engine_restore_prefix(aether_serving_engine_t *engine,
+                                             int32_t dst_req_id,
+                                             int32_t src_req_id,
+                                             int32_t target_len,
+                                             int32_t *out_restored_pos,
+                                             int32_t *out_replay_tokens) {
+  if (!engine || dst_req_id < 0 || dst_req_id >= engine->num_reqs ||
+      src_req_id < 0 || src_req_id >= engine->num_reqs || target_len < 0)
+    return AETHER_ERR_INVALID_ARG;
+  aether_req_slot_t *dst = &engine->reqs[dst_req_id];
+  aether_req_slot_t *src = &engine->reqs[src_req_id];
+
+  if (engine->contract.joint_recoverability == AETHER_RECOV_ARBITRARY_TRUNCATE) {
+    int32_t avail = target_len < src->seq_len ? target_len : src->seq_len;
+    int32_t nblk = blocks_needed_for(avail, engine->cfg.kv_cfg.block_size);
+    if (nblk > src->num_blocks) nblk = src->num_blocks;
+    release_all_req_blocks(engine, dst);
+    for (int32_t b = 0; b < nblk; ++b) {
+      if (src->block_table[b] >= 0) {
+        aether_kv_pool_retain_block(engine->kv_pool, src->block_table[b]);
+        dst->block_table[b] = src->block_table[b];
+      } else {
+        dst->block_table[b] = -1;
+      }
+    }
+    dst->num_blocks = nblk;
+    dst->seq_len = avail;
+    if (out_restored_pos) *out_restored_pos = avail;
+    if (out_replay_tokens) *out_replay_tokens = target_len - avail;
+    return AETHER_OK;
+  }
+
+  /* Hybrid/Carry model: find latest COW snapshot of src_req with seq_len <= target_len */
+  aether_cow_snapshot_t *best = NULL;
+  for (int32_t i = 0; i < engine->num_snapshots; ++i) {
+    aether_cow_snapshot_t *sn = &engine->snapshots[i];
+    if (sn->in_use && sn->src_req_id == src_req_id && sn->seq_len <= target_len) {
+      if (!best || sn->seq_len > best->seq_len) best = sn;
+    }
+  }
+  release_all_req_blocks(engine, dst);
+  if (!best) {
+    dst->seq_len = 0;
+    if (dst->carry_buf && engine->contract.total_carry_bytes > 0)
+      memset(dst->carry_buf, 0, engine->contract.total_carry_bytes);
+    if (out_restored_pos) *out_restored_pos = 0;
+    if (out_replay_tokens) *out_replay_tokens = target_len;
+    return AETHER_OK;
+  }
+  for (int32_t b = 0; b < best->num_blocks; ++b) {
+    if (best->block_table[b] >= 0) {
+      aether_kv_pool_retain_block(engine->kv_pool, best->block_table[b]);
+      dst->block_table[b] = best->block_table[b];
+    } else {
+      dst->block_table[b] = -1;
+    }
+  }
+  dst->num_blocks = best->num_blocks;
+  dst->seq_len = best->seq_len;
+  if (dst->carry_buf && best->carry_copy && engine->contract.total_carry_bytes > 0) {
+    memcpy(dst->carry_buf, best->carry_copy, engine->contract.total_carry_bytes);
+  }
+  if (out_restored_pos) *out_restored_pos = best->seq_len;
+  if (out_replay_tokens) *out_replay_tokens = target_len - best->seq_len;
+  return AETHER_OK;
+}
+
+void aether_engine_get_state_contract(const aether_serving_engine_t *engine,
+                                      aether_state_contract_info_t *out_info) {
+  if (!engine || !out_info) return;
+  *out_info = engine->contract;
 }
 
 static void populate_kv_from_output(aether_serving_engine_t *eng,
@@ -540,23 +862,44 @@ aether_status_t aether_engine_step(aether_serving_engine_t *engine,
   /* 3. Execute compiled Aether backend (`x86_cpu` / `riscv_gcv` / `cuda`) for each scheduled seq */
   for (int32_t s = 0; s < n_sched; ++s) {
     aether_req_slot_t *r = &engine->reqs[scheduled[s]];
-    aether_tensor_desc_t in_desc, out_desc;
+    aether_tensor_desc_t in_desc;
+    aether_tensor_desc_t out_descs[8];
+    float *extra_outs[8];
+    int32_t n_outs = engine->sess_info.num_outputs;
+    if (n_outs <= 0) n_outs = 1;
+    if (n_outs > 8) n_outs = 8;
     memset(&in_desc, 0, sizeof(in_desc));
-    memset(&out_desc, 0, sizeof(out_desc));
+    memset(out_descs, 0, sizeof(out_descs));
+    memset(extra_outs, 0, sizeof(extra_outs));
     in_desc.data = r->input_buf;
     in_desc.dtype = engine->in0_spec.dtype;
     in_desc.rank = engine->in0_spec.rank;
     for (int32_t d = 0; d < in_desc.rank && d < AETHER_MAX_RANK; ++d) in_desc.shape[d] = engine->in0_spec.shape[d];
-    out_desc.data = r->output_buf;
-    out_desc.dtype = engine->out0_spec.dtype;
-    out_desc.rank = engine->out0_spec.rank;
-    for (int32_t d = 0; d < out_desc.rank && d < AETHER_MAX_RANK; ++d) out_desc.shape[d] = engine->out0_spec.shape[d];
-    aether_status_t st = aether_session_run(engine->session, &in_desc, 1, &out_desc, 1);
+    for (int32_t oi = 0; oi < n_outs; ++oi) {
+      aether_tensor_spec_info_t osp;
+      aether_session_get_output_spec(engine->session, oi, &osp);
+      if (oi == 0) {
+        out_descs[oi].data = r->output_buf;
+      } else {
+        extra_outs[oi] = (float *)aligned_alloc_64(osp.nbytes > 0 ? osp.nbytes : 64);
+        out_descs[oi].data = extra_outs[oi];
+      }
+      out_descs[oi].dtype = osp.dtype;
+      out_descs[oi].rank = osp.rank;
+      for (int32_t d = 0; d < osp.rank && d < AETHER_MAX_RANK; ++d) out_descs[oi].shape[d] = osp.shape[d];
+    }
+    aether_status_t st = aether_session_run(engine->session, &in_desc, 1, out_descs, n_outs);
+    for (int32_t oi = 1; oi < n_outs; ++oi) free(extra_outs[oi]);
     if (st != AETHER_OK) return st;
 
     if (r->state == AETHER_SEQ_PREFILLING) {
       populate_kv_from_output(engine, r, 0, r->prompt_len);
       r->seq_len = r->prompt_len;
+      evict_expired_window_blocks(engine, r);
+      if (r->carry_buf && engine->contract.total_carry_bytes >= sizeof(float)) {
+        float *cf = (float *)r->carry_buf;
+        cf[0] += r->output_buf[0];
+      }
       rep.tokens_processed += r->prompt_len;
       engine->total_prefill_tokens += r->prompt_len;
       if (r->max_new_tokens == 0) {
@@ -570,6 +913,11 @@ aether_status_t aether_engine_step(aether_serving_engine_t *engine,
     } else if (r->state == AETHER_SEQ_DECODING) {
       populate_kv_from_output(engine, r, r->seq_len, 1);
       r->seq_len += 1;
+      evict_expired_window_blocks(engine, r);
+      if (r->carry_buf && engine->contract.total_carry_bytes >= sizeof(float)) {
+        float *cf = (float *)r->carry_buf;
+        cf[0] += r->output_buf[0];
+      }
       r->generated_len += 1;
       rep.tokens_processed += 1;
       engine->total_decode_tokens += 1;
@@ -638,6 +986,13 @@ void aether_engine_get_stats(const aether_serving_engine_t *engine,
   out_stats->total_decode_tokens = engine->total_decode_tokens;
   out_stats->kv_blocks_used = aether_kv_pool_num_used(engine->kv_pool);
   out_stats->kv_blocks_total = engine->cfg.kv_cfg.num_blocks;
+  out_stats->evicted_window_blocks = engine->evicted_window_blocks;
+  int32_t act_sn = 0;
+  for (int32_t i = 0; i < engine->num_snapshots; ++i) if (engine->snapshots[i].in_use) act_sn++;
+  out_stats->active_snapshots = act_sn;
+  out_stats->rejected_unsafe_rollbacks = engine->rejected_unsafe_rollbacks;
+  out_stats->joint_recoverability = engine->contract.joint_recoverability;
+  out_stats->kv_window_tokens = engine->contract.kv_window_tokens;
   out_stats->total_compute_ms = engine->total_compute_ms;
 
   for (int32_t i = 0; i < engine->num_reqs; ++i) {

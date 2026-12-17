@@ -32,7 +32,8 @@ typedef enum aether_status {
   AETHER_ERR_MISSING_WEIGHT = 6,
   AETHER_ERR_SHAPE_MISMATCH = 7,
   AETHER_ERR_EXEC = 8,
-  AETHER_ERR_OOM = 9
+  AETHER_ERR_OOM = 9,
+  AETHER_ERR_UNSAFE_ROLLBACK = 10
 } aether_status_t;
 
 typedef enum aether_dtype {

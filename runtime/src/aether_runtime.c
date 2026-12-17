@@ -87,6 +87,7 @@ const char *aether_status_string(aether_status_t st) {
     case AETHER_ERR_SHAPE_MISMATCH: return "AETHER_ERR_SHAPE_MISMATCH";
     case AETHER_ERR_EXEC: return "AETHER_ERR_EXEC";
     case AETHER_ERR_OOM: return "AETHER_ERR_OOM";
+    case AETHER_ERR_UNSAFE_ROLLBACK: return "AETHER_ERR_UNSAFE_ROLLBACK";
   }
   return "AETHER_ERR_UNKNOWN";
 }

@@ -272,7 +272,8 @@ static std::optional<FlashAttnCUDAMatch> matchFlashAttnLoop(scf::ForOp loop) {
   return FlashAttnCUDAMatch{loop, inputs3[0], inputs3[1], inputs3[2], maskVal, outBuf, scale, hasMask, allocas};
 }
 
-/// Erase dead linalg.generic / linalg.fill writers targeting temporary reduction buffer `buf`
+/// Live Boundary Preservation (InferGen §7.1): erase temporary reduction writers of `buf`
+/// ONLY when no external reader outside `stopBefore` / `toErase` observes `buf`!
 static void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRRewriter &rw) {
   SmallVector<Operation *> toErase;
   for (Operation &op : *blk) {
@@ -282,6 +283,13 @@ static void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRR
       if (linalgOp.getDpsInits().size() == 1 && linalgOp.getDpsInits()[0] == buf)
         toErase.push_back(&op);
     }
+  }
+  for (Operation *user : buf.getUsers()) {
+    if (user == stopBefore || llvm::is_contained(toErase, user))
+      continue;
+    if (isa<memref::DeallocOp>(user))
+      continue;
+    return; // Live boundary read by another consumer -> preserve writers!
   }
   for (Operation *op : llvm::reverse(toErase))
     rw.eraseOp(op);

@@ -16,22 +16,25 @@ static void fill_deterministic(float *buf, size_t n, uint32_t seed, float scale)
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
-            "Usage: aether-serve <aether_package.json> [--threads N] [--requests K] [--info-only]\n");
+            "Usage: aether-serve <aether_package.json> [--state-contract FILE] [--threads N] [--requests K] [--info-only]\n");
     return 1;
   }
   const char *pkg_path = argv[1];
+  const char *sc_path = NULL;
   int threads = 1;
   int num_reqs = 4;
   int info_only = 0;
   for (int i = 2; i < argc; ++i) {
     if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     else if (strcmp(argv[i], "--requests") == 0 && i + 1 < argc) num_reqs = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--state-contract") == 0 && i + 1 < argc) sc_path = argv[++i];
     else if (strcmp(argv[i], "--info-only") == 0) info_only = 1;
   }
 
   aether_serving_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.package_path = pkg_path;
+  cfg.state_contract_path = sc_path;
   cfg.sess_opts = aether_session_options_default();
   cfg.sess_opts.num_threads = threads;
   cfg.kv_cfg.num_blocks = 32;
@@ -105,6 +108,7 @@ int main(int argc, char **argv) {
   }
 
   int did_rollback = 0;
+  int32_t saved_snap_id = -1;
   for (int step = 0; step < 32; ++step) {
     aether_step_report_t rep;
     st = aether_engine_step(eng, &rep);
@@ -116,11 +120,17 @@ int main(int argc, char **argv) {
            rep.step_id, rep.scheduled_prefills, rep.scheduled_decodes, rep.tokens_processed,
            rep.finished_this_step, rep.kv_blocks_used, rep.kv_blocks_total, rep.step_ms);
 
-    /* Demonstrate Speculative Decoding Rollback on req 0 after step 1 */
+    /* Take COW snapshot after step 0 and test Joint Recoverability R(S) rollback guard */
     if (!did_rollback && step == 0) {
       int32_t sl = 0, nb = 0;
       if (aether_engine_get_req_state(eng, req_ids[0], &sl, &nb) == AETHER_SEQ_DECODING && sl > 4) {
-        aether_engine_rollback(eng, req_ids[0], sl - 2);
+        aether_engine_snapshot(eng, req_ids[0], &saved_snap_id);
+        /* Arbitrary truncation: succeeds on pure-KV, rejected safely on hybrid snapshot_only! */
+        aether_status_t rbst = aether_engine_rollback(eng, req_ids[0], sl - 2);
+        if (rbst == AETHER_ERR_UNSAFE_ROLLBACK) {
+          /* Hybrid contract enforced! Roll back legally to saved COW snapshot instead */
+          aether_engine_rollback(eng, req_ids[0], sl);
+        }
         did_rollback = 1;
       }
     }
@@ -129,6 +139,7 @@ int main(int argc, char **argv) {
     if (stats.completed_requests == stats.total_submitted) break;
   }
 
+  if (saved_snap_id >= 0) aether_engine_release_snapshot(eng, saved_snap_id);
   aether_engine_get_stats(eng, &stats);
   float *out_buf = (float *)malloc(out_nf * sizeof(float));
   double checksum = 0.0;
@@ -137,10 +148,11 @@ int main(int argc, char **argv) {
     aether_engine_get_req_output(eng, req_ids[i], out_buf, out_nf, &got);
     for (size_t k = 0; k < got; ++k) checksum += (double)out_buf[k];
   }
-  printf("AetherServe Done: completed=%d/%d steps=%d prefill_tok=%d decode_tok=%d rollbacks=%d kv_leaked=%d checksum=%.6f\n",
+  printf("AetherServe Done: completed=%d/%d steps=%d prefill_tok=%d decode_tok=%d rollbacks=%d unsafe_rb_blocked=%d evicted_win=%d kv_leaked=%d checksum=%.6f\n",
          stats.completed_requests, stats.total_submitted, stats.total_steps,
          stats.total_prefill_tokens, stats.total_decode_tokens,
-         stats.total_rollbacks, stats.kv_blocks_used, checksum);
+         stats.total_rollbacks, stats.rejected_unsafe_rollbacks, stats.evicted_window_blocks,
+         stats.kv_blocks_used, checksum);
 
   free(out_buf);
   free(prompt_buf);
