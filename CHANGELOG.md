@@ -15,6 +15,55 @@
 
 ---
 
+## [v0.2.0]（三层解耦中端 + 四大可插拔后端 + 纯 C99 运行时 / Midend & Pluggable Backends） - 2026-12-17
+
+> **版本范围说明**：`v0.2.0` 在保持 `v0.1.0` 前端冻结契约（`.aetherbc` ABI v1.0）完全兼容的基础上，建成 **严格物理三层隔离架构（Frontend → 契约 #1 `.aetherbc` → Midend 契约 #2 `.mid.mlir` → 四大可插拔后端）**、**零依赖纯 C99 推理运行时 `libaether_rt.a`**、**双 Blackwell 实机验证的零 `nvcc` NVIDIA CUDA NVPTX64 后端**、**手写 RVV 1.0 微核 + 裸机 `clone()` 多核线程池** 与 **软硬件协同 DSE 架构师自动报告器**。`main` 分支与 `v0.1.0` 历史 Tag 保持冻结。
+
+### 新增功能（Added）
+
+#### 1. 严格物理三层架构与中端契约 #2（`aether.midend.v1`）
+- **C++ 物理拆库与独立编译开关**：
+  - `compiler/lib/Midend/`（`libAetherMidend.a`）：零后端依赖，通过 `-DAETHER_ENABLE_BACKEND_RISCV=OFF -DAETHER_ENABLE_BACKEND_NPU=OFF -DAETHER_ENABLE_BACKEND_CUDA=OFF` 可独立编译并 100% 通过 `38/38` Midend CTest。
+  - 三大后端独立库：`libAetherBackendRISCV.a`、`libAetherBackendNPU.a`、`libAetherBackendCUDA.a` 分别受 `AETHER_ENABLE_BACKEND_*` CMake 开关控制。
+- **契约 #2（`.mid.mlir` + `.midend_manifest.json`）**：`midend/run_midend.py` 自动验证零前端 `aether.*` 算子残留且零后端符号（`aether_ukernel_` / `aether_cuda_` / `aether.npu_cmdstream` / `llvm.*`）泄漏；**1 份中端产物直接喂给所有可插拔后端**。
+- **中端硬件无关核心 Pass 管线**：
+  - 全量 LLM / MoE / FP8 / 控制流（`aether.cond`/`while` → `scf`）/ `paged_attention` Lowering（`--aether-to-linalg`）。
+  - **在线 Softmax 分块 FlashAttention（`--aether-to-linalg=flash-attention=true flash-br=32 flash-bc=32`）**：消除 `O(S²)` 注意力分数矩阵物化，`H=8, S=512, D=64` 下静态工作区降低 **`88.9%–93.8%`**（`CosSim = 1.000000`, `MaxDiff = 5.96e-08`）。
+  - 零物化 FP8 E4M3FN Block-128 反量化矩阵乘融合（`fuse-dequant-matmul=true`）、Linalg 逐元素融合（`--aether-linalg-fuse`）、Sethi-Ullman 最小峰值内存调度、双层 SRAM/DDR 静态零 `malloc` 内存规划（`--aether-static-memory-plan`）与 DMA Ping-Pong 暂存分析。
+
+#### 2. 四大可插拔后端（统一消费契约 #2）
+- **后端 1 · 原生 x86_64 CPU（`backends/x86_cpu/`）**：LLVM-19 编译为**零外部 MLIR `.so` 依赖**的自包含 `lib<stem>.so`（内置 `x86_memref_rt.c`），作为全栈数值黄金对拍基准。
+- **后端 2 · RISC-V 64-bit 裸机/Linux 静态 ELF（`backends/riscv/` + `libAetherBackendRISCV.a`）**：
+  - 零 sysroot 静态 ELF（`rv64gc` & `rv64gcv` VLA RVV 1.0），通过 `--aether-outline-rvv-microkernel` 自动外提 FP32 与 FP8 E4M3FN Block-128 矩阵乘。
+  - 手写 `Mr=4 × Nr=2*VL` RVV 1.0 寄存器分块微核 + 无分支位级 FP8 向量解码 + 裸机 `clone()` 常驻多核线程池（`AETHER_RV_THREADS=1|2|4`，零 glibc / 零 libpthread / 零模型 `malloc`）。
+  - 在 QEMU 8.2.2 RVV 1.0 实机跑通 **28 层完整真实 `Qwen3-0.6B-FP8`**（`36.8 KB` ELF, `0 malloc`, `CosSim=1.000000`, `'The capital of France is Paris'`）及 64 核服务器真实 `Qwen4-35B-A3B` / `DeepSeek-V4-Flash` / `Kimi-K3.1-Pro`（`3.03×–3.69×` 4 核加速）。
+- **后端 3 · 零 `nvcc` NVIDIA GPU NVPTX64 后端（`backends/cuda/` + `libAetherBackendCUDA.a`）**：
+  - 无需本机安装 CUDA Toolkit：使用 LLVM-19 `clang-19 --target=nvptx64-nvidia-cuda -march=sm_89` 离线生成 482 行标准 **PTX 8.5**（32×33 防 Bank Conflict 共享内存 FP32 GEMM + 零物化 FP8 Block-128 GEMM），运行时 `dlopen("libcuda.so.1")` 在驱动内实时 JIT 为原生 Blackwell `sm_120` SASS。
+  - **双 Blackwell GPU 实机验证**：
+    - **RTX 5060 Ti（16 GB, `sm_120`）**：`ptxas -arch=sm_120` 确认 **36–38 寄存器、0 bytes spill**；FP32 GEMM `1024³` **`1092.08×`**（`754.9 GFLOPS`）、SwiGLU **`662.30×`**、FP8 B128 **`22.21×`（`828.1 GFLOPS`）**，`CosSim=1.0000000`。
+    - **RTX PRO 6000 Blackwell（96 GB, `sm_120`）真实 2026 前沿模型 Layer-0 权重**：`Qwen4-35B-A3B` **`656.39×`**（`1.670 ms`）、`DeepSeek-V4-Flash-0731` 真实 `F8_E4M3`+`F8_E8M0` **`50.14×`（`0.615 ms`, `1745.7 GFLOPS`）**、`Kimi-K3.1-Pro` 7168 维 KDA **`115.21×`**（`4.603 ms`），全数 **`CosSim=1.0000000`**。
+- **后端 4 · 未知 NPU 多核周期精确仿真器与 Co-Design DSE 架构师报告器（`backends/npu_sim/` + `libAetherBackendNPU.a`）**：
+  - `--aether-emit-npu-cmdstream` 下发异步 DMA / Cube / VPU / NoC（Ring & Tree）命令流与 Ping-Pong 双缓冲调度。
+  - **`codesign_dse_report.py`**：5.36 秒自动扫描 6 大模型原型 × 4 大芯片维度（SRAM `128K–2M` × DDR `64–256 GB/s` × Cube `16×16/32×32` × Cluster `1C–8C Ring/Tree`），自动锁定 **`512 KB SRAM / 128 GB/s DDR / 2× 16×16 Cube / 4C Tree`** Pareto 流片甜点并输出 Markdown 报告、JSON 数据集与 Perfetto 泳道追踪。
+
+#### 3. 统一商业 CLI 与零依赖纯 C99 推理运行时
+- **`aether-compile --bytecode ... --backend {x86_cpu,riscv_gc,riscv_gcv,cuda,npu_sim}`**：一键输出标准化部署包 `aether_package.json`（`aether.package.v1`）。
+- **纯 C99 运行时库 `runtime/libaether_rt.a` + `aether-run`**：零 Python / 零 LLVM / 零第三方依赖，通过统一 `aether_session_*` C API 透明驱动 `x86_cpu` / `riscv_gc` / `riscv_gcv` / `cuda` 产物包。
+- **全套实战教程**：新增 `Ch18`–`Ch29`（共 30 章完整教程 + 附录）。
+
+### 修复（Fixed）
+- 修复 `aether.slice` Verifier（`AetherDialect.cpp`）中 `I64Attr` 无符号比较导致负数切片区间绕过校验与 `-Wtype-limits` 告警的问题（同步回填至 `release/v0.1.0-frontend` 与 `dev/frontend`）。
+- 修复 `AetherOutlineCUDAKernels` 在 `N <= 128` 经 `--canonicalize` 折叠单次 `n0` 循环后的 FP8 融合循环匹配边界。
+- 消除 `backends/x86_cpu` 与 `backends/cuda` 动态库对宿主机 `libmlir_c_runner_utils.so` 的外部依赖，实现跨机器零依赖可移植部署。
+
+### 质量门禁（Verification Gates）
+- **Gate 1 (Release CTest, RISCV+NPU+CUDA 全开)**：`43 / 43 PASSED`
+- **Gate 2 (Midend-Only CMake, 三大后端全关)**：`38 / 38 PASSED`
+- **Gate 3 (Full `.venv` Pytest)**：`78 passed, 24 skipped`（0 failures）
+- **Gate 4 (Clang-19 ASan + UBSan CTest)**：`43 / 43 PASSED`（0 sanitizer findings）
+
+---
+
 ## [v0.1.0]（仅前端部分 / Frontend-Only） - 2026-12-14
 
 > **版本范围说明**：`v0.1.0` 仅包含 **AetherCompiler 编译器前端（Frontend）全栈能力** 以及严格隔离的 **中后端交接契约样板（`Conversion/AetherToLinalg` & `midend-demo/`）**，**不包含**特定自研 NPU 的中后端 Tiling、片上 SRAM 调度、DMA 异步双缓冲或硬件指令集 Codegen。前后端唯一交接边界为冻结的 **`.aetherbc`（ABI v1.0）** 与 **`weights_plan.json`**。
