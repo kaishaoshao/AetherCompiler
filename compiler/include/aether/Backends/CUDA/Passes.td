@@ -21,7 +21,11 @@ def AetherOutlineCUDAKernels : Pass<"aether-outline-cuda-kernels", "mlir::Module
     Option<"fp8Symbol", "fp8-symbol", "std::string", /*default=*/"\"aether_cuda_fp8_e4m3_gemm_b128\"",
            "External CUDA FP8 E4M3FN block-128 GEMM C-interface symbol name">,
     Option<"minElems", "min-elems", "int64_t", /*default=*/"0",
-           "Minimum M*N*K static volume to offload to GPU (0 = offload all eligible GEMMs)">
+           "Minimum M*N*K static volume to offload to GPU (0 = offload all eligible GEMMs)">,
+    Option<"fuseHorizontalMlp", "fuse-horizontal-mlp", "bool", /*default=*/"false",
+           "Fuse sibling Gate+Up GEMMs + SwiGLU into a single @aether_cuda_fused_gate_up_swiglu_f32 call">,
+    Option<"fuseAddRmsNorm", "fuse-add-rmsnorm", "bool", /*default=*/"false",
+           "Fuse Residual Add + RMSNorm into a single @aether_cuda_add_rmsnorm_f32 call">
   ];
   let dependentDialects = [
     "::mlir::func::FuncDialect",

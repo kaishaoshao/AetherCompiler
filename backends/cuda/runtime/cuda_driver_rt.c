@@ -143,6 +143,12 @@ typedef struct {
   CUfunction fn_gemv_f32_fp8_b128;
   CUfunction fn_rope;
   CUfunction fn_kv_append;
+  CUfunction fn_gemm_bf16_mma_m64;
+  CUfunction fn_gemm_fp8_e4m3_mma_m64;
+  CUfunction fn_add_rmsnorm_fused;
+  CUfunction fn_swiglu_concat_fused;
+  CUfunction fn_rope_kv_append_bf16;
+  CUfunction fn_ragged_paged_attn_bf16;
 
   fn_cuInit cuInit;
   fn_cuDeviceGet cuDeviceGet;
@@ -324,6 +330,12 @@ static void cuda_ensure_init(void) {
   g_cuda.fn_gemv_f32_fp8_b128 = must_get_fn("aether_ptx_gemv_f32_fp8_b128");
   g_cuda.fn_rope = must_get_fn("aether_ptx_rope_f32");
   g_cuda.fn_kv_append = must_get_fn("aether_ptx_kv_append_f32");
+  g_cuda.fn_gemm_bf16_mma_m64 = must_get_fn("aether_ptx_gemm_bf16_mma_m64");
+  g_cuda.fn_gemm_fp8_e4m3_mma_m64 = must_get_fn("aether_ptx_gemm_fp8_e4m3_mma_m64");
+  g_cuda.fn_add_rmsnorm_fused = must_get_fn("aether_ptx_add_rmsnorm_fused");
+  g_cuda.fn_swiglu_concat_fused = must_get_fn("aether_ptx_swiglu_concat_fused");
+  g_cuda.fn_rope_kv_append_bf16 = must_get_fn("aether_ptx_rope_and_kv_append_bf16");
+  g_cuda.fn_ragged_paged_attn_bf16 = must_get_fn("aether_ptx_ragged_paged_attention_bf16");
 
   const char *mma_env = getenv("AETHER_CUDA_MMA");
   g_cuda.use_mma = (mma_env && mma_env[0] == '1') ? 1 : 0;
@@ -1053,6 +1065,101 @@ void _mlir_ciface_aether_cuda_mul_f32(const MR2DF32 *A, const MR2DF32 *B, const 
   launch_binary_2d_impl(g_cuda.fn_mul, "cuLaunchKernel(mul)", A, B, Y);
 }
 
+
+void _mlir_ciface_aether_cuda_fused_gate_up_swiglu_f32(const MR2DF32 *H, const MR2DF32 *W_gate,
+                                                       const MR2DF32 *W_up, const MR2DF32 *Act) {
+  cuda_ensure_init();
+  int64_t M = H->sizes[0], K = H->sizes[1], I = W_gate->sizes[1];
+  size_t szH = (size_t)(M * K) * sizeof(float);
+  size_t szW = (size_t)(K * I) * sizeof(float);
+  size_t szI = (size_t)(M * I) * sizeof(float);
+  int64_t p_lda = K, p_ldb = I, p_ldc = I;
+  int beta_zero = 1;
+  int64_t total = M * I;
+  unsigned int gx = (unsigned int)((I + 63) / 64);
+  unsigned int gy = (unsigned int)((M + 63) / 64);
+  unsigned int swgx = (unsigned int)((total + 255) / 256);
+
+  if (g_cuda.step_active && H->strides[0] == K && W_gate->strides[0] == I &&
+      W_up->strides[0] == I && Act->strides[0] == I) {
+    CUdeviceptr dH = resident_resolve_input(H->aligned + H->offset, szH, 0, 0);
+    CUdeviceptr dWg = resident_resolve_input(W_gate->aligned + W_gate->offset, szW, 1, 1);
+    CUdeviceptr dWu = resident_resolve_input(W_up->aligned + W_up->offset, szW, 1, 2);
+    CUdeviceptr dG = alloc_act_slot(szI);
+    CUdeviceptr dU = alloc_act_slot(szI);
+    CUdeviceptr dA = resident_resolve_output(Act->aligned + Act->offset, szI, 0);
+    void *p1[10] = {&dH, &p_lda, &dWg, &p_ldb, &dG, &p_ldc, &M, &I, &K, &beta_zero};
+    void *p2[10] = {&dH, &p_lda, &dWu, &p_ldb, &dU, &p_ldc, &M, &I, &K, &beta_zero};
+    void *ps[4]  = {&dG, &dU, &dA, &total};
+    if (M <= 4) {
+      unsigned int vgx = (unsigned int)((I + 31) / 32);
+      g_cuda.cuLaunchKernel(g_cuda.fn_gemv_f32, vgx, 1, 1, 32, 4, 1, 0, g_cuda.stream, p1, NULL);
+      g_cuda.cuLaunchKernel(g_cuda.fn_gemv_f32, vgx, 1, 1, 32, 4, 1, 0, g_cuda.stream, p2, NULL);
+    } else if (g_cuda.use_mma) {
+      g_cuda.cuLaunchKernel(g_cuda.fn_gemm_tf32_mma, gx, gy, 1, 128, 1, 1, 0, g_cuda.stream, p1, NULL);
+      g_cuda.cuLaunchKernel(g_cuda.fn_gemm_tf32_mma, gx, gy, 1, 128, 1, 1, 0, g_cuda.stream, p2, NULL);
+    } else {
+      g_cuda.cuLaunchKernel(g_cuda.fn_gemm_f32, gx, gy, 1, 16, 16, 1, 0, g_cuda.stream, p1, NULL);
+      g_cuda.cuLaunchKernel(g_cuda.fn_gemm_f32, gx, gy, 1, 16, 16, 1, 0, g_cuda.stream, p2, NULL);
+    }
+    g_cuda.cuLaunchKernel(g_cuda.fn_swiglu, swgx, 1, 1, 256, 1, 1, 0, g_cuda.stream, ps, NULL);
+    g_cuda.stats.launch_count += 3;
+    return;
+  }
+  /* Standalone fallback */
+  CUdeviceptr dH = cuda_ensure_buf(0, szH);
+  CUdeviceptr dWg = cuda_get_cached_weight(W_gate->aligned + W_gate->offset, szW, 1);
+  CUdeviceptr dWu = cuda_get_cached_weight(W_up->aligned + W_up->offset, szW, 2);
+  CUdeviceptr dG = cuda_ensure_buf(3, szI);
+  CUdeviceptr dU = cuda_ensure_buf(4, szI);
+  CUdeviceptr dA = cuda_ensure_buf(5, szI);
+  g_cuda.cuMemcpyHtoD(dH, H->aligned + H->offset, szH);
+  void *p1[10] = {&dH, &p_lda, &dWg, &p_ldb, &dG, &p_ldc, &M, &I, &K, &beta_zero};
+  void *p2[10] = {&dH, &p_lda, &dWu, &p_ldb, &dU, &p_ldc, &M, &I, &K, &beta_zero};
+  void *ps[4]  = {&dG, &dU, &dA, &total};
+  g_cuda.cuLaunchKernel(g_cuda.fn_gemm_f32, gx, gy, 1, 16, 16, 1, 0, g_cuda.stream, p1, NULL);
+  g_cuda.cuLaunchKernel(g_cuda.fn_gemm_f32, gx, gy, 1, 16, 16, 1, 0, g_cuda.stream, p2, NULL);
+  g_cuda.cuLaunchKernel(g_cuda.fn_swiglu, swgx, 1, 1, 256, 1, 1, 0, g_cuda.stream, ps, NULL);
+  g_cuda.cuMemcpyDtoHAsync(Act->aligned + Act->offset, dA, szI, g_cuda.stream);
+  g_cuda.cuStreamSynchronize(g_cuda.stream);
+  g_cuda.stats.launch_count += 3;
+}
+
+void _mlir_ciface_aether_cuda_add_rmsnorm_f32(const MR2DF32 *A, const MR2DF32 *B,
+                                              const MR1DF32 *W, const MR2DF32 *Sum,
+                                              const MR2DF32 *Norm, float eps) {
+  cuda_ensure_init();
+  int64_t M = A->sizes[0], D = A->sizes[1];
+  size_t sz = (size_t)(M * D) * sizeof(float);
+  size_t szW = (size_t)D * sizeof(float);
+  int do_add = 1, out_mode = 0;
+  CUdeviceptr null_low = 0;
+  if (g_cuda.step_active && A->strides[0] == D && B->strides[0] == D &&
+      Sum->strides[0] == D && Norm->strides[0] == D) {
+    CUdeviceptr dA = resident_resolve_input(A->aligned + A->offset, sz, 0, 0);
+    CUdeviceptr dB = resident_resolve_input(B->aligned + B->offset, sz, 0, 1);
+    CUdeviceptr dW = resident_resolve_input(W->aligned + W->offset, szW, 1, 2);
+    CUdeviceptr dS = resident_resolve_output(Sum->aligned + Sum->offset, sz, 0);
+    CUdeviceptr dN = resident_resolve_output(Norm->aligned + Norm->offset, sz, 0);
+    if (dS != dA) g_cuda.cuMemcpyDtoDAsync(dS, dA, sz, g_cuda.stream);
+    void *p[10] = {&dS, &dB, &dW, &dN, &null_low, &M, &D, &eps, &do_add, &out_mode};
+    g_cuda.cuLaunchKernel(g_cuda.fn_add_rmsnorm_fused, (unsigned int)M, 1, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
+    g_cuda.stats.launch_count++;
+    return;
+  }
+  CUdeviceptr dS = cuda_ensure_buf(0, sz), dB = cuda_ensure_buf(1, sz);
+  CUdeviceptr dW = cuda_get_cached_weight(W->aligned + W->offset, szW, 2);
+  CUdeviceptr dN = cuda_ensure_buf(3, sz);
+  g_cuda.cuMemcpyHtoD(dS, A->aligned + A->offset, sz);
+  g_cuda.cuMemcpyHtoD(dB, B->aligned + B->offset, sz);
+  void *p[10] = {&dS, &dB, &dW, &dN, &null_low, &M, &D, &eps, &do_add, &out_mode};
+  g_cuda.cuLaunchKernel(g_cuda.fn_add_rmsnorm_fused, (unsigned int)M, 1, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
+  g_cuda.cuMemcpyDtoHAsync(Sum->aligned + Sum->offset, dS, sz, g_cuda.stream);
+  g_cuda.cuMemcpyDtoHAsync(Norm->aligned + Norm->offset, dN, sz, g_cuda.stream);
+  g_cuda.cuStreamSynchronize(g_cuda.stream);
+  g_cuda.stats.launch_count++;
+}
+
 void _mlir_ciface_aether_cuda_softmax_f32(const MR2DF32 *X, const MR2DF32 *Y) {
   cuda_ensure_init();
   const float *x_ptr = X->aligned + X->offset;
@@ -1510,15 +1617,14 @@ typedef struct {
 typedef struct {
   CUdeviceptr w_attn_norm;
   CUdeviceptr w_ffn_norm;
-  CUdeviceptr w_q, s_q;
-  CUdeviceptr w_k, s_k;
-  CUdeviceptr w_v, s_v;
+  /* Route G+: Horizontally Fused QKV [q_dim + 2*kv_dim, D] & Gate+Up [2*I, D]! */
+  CUdeviceptr w_qkv, s_qkv;
   CUdeviceptr w_o, s_o;
-  CUdeviceptr w_gate, s_gate;
-  CUdeviceptr w_up, s_up;
+  CUdeviceptr w_gate_up, s_gate_up;
   CUdeviceptr w_down, s_down;
-  CUdeviceptr kv_k_slab;
-  CUdeviceptr kv_v_slab;
+  /* Route G+: Native BF16 Paged KV Slabs (2x smaller VRAM & 2x less KV bandwidth!) */
+  CUdeviceptr kv_k_bf16;
+  CUdeviceptr kv_v_bf16;
 } AetherCudaLLMLayer;
 
 typedef struct {
@@ -1529,18 +1635,15 @@ typedef struct {
   size_t total_weight_bytes;
   size_t total_kv_bytes;
 
-  /* Shared GPU-resident activation & RoPE buffers */
-  CUdeviceptr d_x;          /* [B, D] f32 */
-  CUdeviceptr d_h;          /* [B, D] f32 */
-  CUdeviceptr d_h_low;      /* [B, max(D, I)] bf16/fp8 cast buffer for MMA */
-  CUdeviceptr d_q;          /* [B, nqh*hd] f32 */
-  CUdeviceptr d_k;          /* [B, nkvh*hd] f32 */
-  CUdeviceptr d_v;          /* [B, nkvh*hd] f32 */
-  CUdeviceptr d_attn_out;   /* [B, nqh*hd] f32 */
+  CUdeviceptr d_x;          /* [B, D] f32 residual stream */
+  CUdeviceptr d_h_f32;      /* [B, D] f32 norm output (for M <= 8 GEMV) */
+  CUdeviceptr d_h_low;      /* [B, max(D, I, qd)] bf16/fp8 fused norm/act output (for M > 8 MMA!) */
+  CUdeviceptr d_qkv;        /* [B, q_dim + 2*kv_dim] f32 concatenated QKV */
+  CUdeviceptr d_q;          /* [B, q_dim] f32 rotated Q */
+  CUdeviceptr d_attn_f32;   /* [B, q_dim] f32 attn out (for M <= 8 GEMV) */
   CUdeviceptr d_oproj;      /* [B, D] f32 */
-  CUdeviceptr d_gate;       /* [B, I] f32 */
-  CUdeviceptr d_up;         /* [B, I] f32 */
-  CUdeviceptr d_act;        /* [B, I] f32 */
+  CUdeviceptr d_gate_up;    /* [B, 2*I] f32 concatenated Gate+Up */
+  CUdeviceptr d_act_f32;    /* [B, I] f32 SwiGLU out (for M <= 8 GEMV) */
   CUdeviceptr d_down;       /* [B, D] f32 */
   CUdeviceptr d_cos;        /* [max_seq_len, hd/2] f32 */
   CUdeviceptr d_sin;        /* [max_seq_len, hd/2] f32 */
@@ -1560,7 +1663,6 @@ static CUdeviceptr alloc_and_fill_gpu(const void *host_src, size_t bytes, uint8_
   if (host_src) {
     g_cuda.cuMemcpyHtoD(d, host_src, bytes);
   } else {
-    /* Deterministic non-zero initialization on host chunk-wise (avoids huge host RAM for 70B!) */
     size_t chunk = bytes < (16u << 20) ? bytes : (16u << 20);
     uint8_t *buf = (uint8_t *)malloc(chunk);
     memset(buf, fill_byte, chunk);
@@ -1575,8 +1677,13 @@ static CUdeviceptr alloc_and_fill_gpu(const void *host_src, size_t bytes, uint8_
   return d;
 }
 
-static void launch_llm_linear(AetherCudaLLMEngine *e, int64_t M, int64_t N, int64_t K,
-                              CUdeviceptr dA_f32, CUdeviceptr dW, CUdeviceptr dS, CUdeviceptr dC_f32) {
+/* Route G+ Linear Dispatcher:
+ *   - M <= 8:        Vectorized 128-bit `uint4` HBM3e GEMV (reads dA_f32)
+ *   - 8 < M <= 64:   Zero-padding 64x128 BF16 MMA or 64x64 FP8 MMA (reads dA_low directly — 0 cast!)
+ *   - M > 64:        128x128 BF16 MMA or 128x64 FP8 MMA (reads dA_low directly — 0 cast!) */
+static void launch_llm_linear_gplus(AetherCudaLLMEngine *e, int64_t M, int64_t N, int64_t K,
+                                    CUdeviceptr dA_f32, CUdeviceptr dA_low,
+                                    CUdeviceptr dW, CUdeviceptr dS, CUdeviceptr dC_f32) {
   int64_t lda = K, ldw = K, ldc = N;
   int beta_zero = 1;
   if (!e->cfg.is_fp8) {
@@ -1585,11 +1692,14 @@ static void launch_llm_linear(AetherCudaLLMEngine *e, int64_t M, int64_t N, int6
       unsigned int gx = (unsigned int)((N + 3) / 4);
       CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemv_f32_bf16, gx, 1, 1, 32, 4, 1, 0, g_cuda.stream, p, NULL);
       if (rc != 0) cuda_die("llm_bf16_gemv", rc);
+    } else if (M <= 64) {
+      void *p[10] = {&dA_low, &lda, &dW, &ldw, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
+      unsigned int gx = (unsigned int)((N + 127) / 128);
+      unsigned int gy = (unsigned int)((M + 63) / 64);
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_bf16_mma_m64, gx, gy, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
+      if (rc != 0) cuda_die("llm_bf16_mma_m64", rc);
     } else {
-      int64_t tot = M * K;
-      void *pc[3] = {&dA_f32, &e->d_h_low, &tot};
-      g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_bf16, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
-      void *p[10] = {&e->d_h_low, &lda, &dW, &ldw, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
+      void *p[10] = {&dA_low, &lda, &dW, &ldw, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
       unsigned int gx = (unsigned int)((N + 127) / 128);
       unsigned int gy = (unsigned int)((M + 127) / 128);
       CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_bf16_mma, gx, gy, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
@@ -1598,17 +1708,20 @@ static void launch_llm_linear(AetherCudaLLMEngine *e, int64_t M, int64_t N, int6
   } else {
     int64_t lds = (K + 127) / 128;
     int p_ue = e->cfg.is_ue8m0;
+    float sc_a = 1.0f;
     if (M <= 8) {
       void *p[13] = {&dA_f32, &lda, &dW, &ldw, &dS, &lds, &p_ue, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
       unsigned int gx = (unsigned int)((N + 3) / 4);
       CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemv_f32_fp8_b128, gx, 1, 1, 32, 4, 1, 0, g_cuda.stream, p, NULL);
       if (rc != 0) cuda_die("llm_fp8_gemv", rc);
+    } else if (M <= 64) {
+      void *p[14] = {&dA_low, &lda, &sc_a, &dW, &ldw, &dS, &lds, &p_ue, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
+      unsigned int gx = (unsigned int)((N + 63) / 64);
+      unsigned int gy = (unsigned int)((M + 63) / 64);
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_e4m3_mma_m64, gx, gy, 1, 128, 1, 1, 0, g_cuda.stream, p, NULL);
+      if (rc != 0) cuda_die("llm_fp8_mma_m64", rc);
     } else {
-      int64_t tot = M * K;
-      float inv_sc = 1.0f, sc_a = 1.0f;
-      void *pc[4] = {&dA_f32, &e->d_h_low, &inv_sc, &tot};
-      g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
-      void *p[14] = {&e->d_h_low, &lda, &sc_a, &dW, &ldw, &dS, &lds, &p_ue, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
+      void *p[14] = {&dA_low, &lda, &sc_a, &dW, &ldw, &dS, &lds, &p_ue, &dC_f32, &ldc, &M, &N, &K, &beta_zero};
       unsigned int gx = (unsigned int)((N + 63) / 64);
       unsigned int gy = (unsigned int)((M + 127) / 128);
       CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_e4m3_mma, gx, gy, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
@@ -1617,12 +1730,24 @@ static void launch_llm_linear(AetherCudaLLMEngine *e, int64_t M, int64_t N, int6
   }
 }
 
+/* Route G+ 8-Kernel-Per-Layer Fused Transformer Pipeline:
+ *   1. Fused (Add +) Attn RMSNorm -> direct F32/BF16/FP8 (0 cast!)
+ *   2. 1x Horizontally Fused QKV Projection (`m64` MMA or `uint4` GEMV)
+ *   3. 1x Fused QKV-Slice NeoX RoPE + BF16 Paged KV Append
+ *   4. 1x 8-Warp FlashDecoding Ragged PagedAttention on BF16 KV -> direct F32/BF16/FP8 (0 cast!)
+ *   5. O Projection
+ *   6. 1x Fused Residual-Add + FFN RMSNorm -> direct F32/BF16/FP8 (0 cast!)
+ *   7. 1x Horizontally Fused Gate+Up Projection (`m64` MMA or `uint4` GEMV)
+ *   8. 1x Fused SwiGLU-Concat -> direct F32/BF16/FP8 (0 cast!)
+ *   9. Down Projection (residual add folded into next layer's step 1!) */
 static void launch_all_llm_layers(AetherCudaLLMEngine *e, int32_t B) {
   int64_t M = (int64_t)B;
   int64_t D = (int64_t)e->cfg.hidden_size;
   int64_t I = (int64_t)e->cfg.intermediate_size;
   int64_t q_dim = (int64_t)e->cfg.num_q_heads * (int64_t)e->cfg.head_dim;
   int64_t kv_dim = (int64_t)e->cfg.num_kv_heads * (int64_t)e->cfg.head_dim;
+  int64_t qkv_dim = q_dim + 2 * kv_dim;
+  int64_t gu_dim = 2 * I;
   int64_t tot_d = M * D;
   int64_t tot_i = M * I;
   float eps = e->cfg.rms_eps;
@@ -1630,59 +1755,61 @@ static void launch_all_llm_layers(AetherCudaLLMEngine *e, int32_t B) {
   int p_nqh = e->cfg.num_q_heads, p_nkvh = e->cfg.num_kv_heads;
   int p_hd = e->cfg.head_dim, p_bs = e->cfg.block_size;
   int p_mb = e->blocks_per_seq, p_win = e->cfg.window_tokens;
+  int out_mode = (B <= 8) ? 0 : (e->cfg.is_fp8 ? 2 : 1);
+  int do_add_yes = 1, do_add_no = 0;
+  CUdeviceptr null_ptr = 0;
 
   for (int l = 0; l < e->cfg.num_layers; ++l) {
     AetherCudaLLMLayer *ly = &e->layers[l];
 
-    /* 1. Attention RMSNorm */
-    void *p_rms1[8] = {&e->d_x, &D, &ly->w_attn_norm, &e->d_h, &D, &M, &D, &eps};
-    g_cuda.cuLaunchKernel(g_cuda.fn_rmsnorm, (unsigned int)B, 1, 1, 256, 1, 1, 0, g_cuda.stream, p_rms1, NULL);
+    /* 1. Fused (Prev Down Residual Add +) Attn RMSNorm -> direct F32/BF16/FP8 */
+    CUdeviceptr prev_res = (l == 0) ? null_ptr : e->d_down;
+    int do_add1 = (l == 0) ? do_add_no : do_add_yes;
+    void *p_rms1[10] = {&e->d_x, &prev_res, &ly->w_attn_norm, &e->d_h_f32, &e->d_h_low,
+                        &M, &D, &eps, &do_add1, &out_mode};
+    g_cuda.cuLaunchKernel(g_cuda.fn_add_rmsnorm_fused, (unsigned int)B, 1, 1, 256, 1, 1, 0, g_cuda.stream, p_rms1, NULL);
 
-    /* 2. Q / K / V Projections (BF16 or FP8 Block-128) */
-    launch_llm_linear(e, M, q_dim, D, e->d_h, ly->w_q, ly->s_q, e->d_q);
-    launch_llm_linear(e, M, kv_dim, D, e->d_h, ly->w_k, ly->s_k, e->d_k);
-    launch_llm_linear(e, M, kv_dim, D, e->d_h, ly->w_v, ly->s_v, e->d_v);
+    /* 2. 1x Horizontally Fused QKV Projection */
+    launch_llm_linear_gplus(e, M, qkv_dim, D, e->d_h_f32, e->d_h_low, ly->w_qkv, ly->s_qkv, e->d_qkv);
 
-    /* 3. GPU In-Place NeoX RoPE on Q & K */
-    void *p_rope[8] = {&e->d_q, &e->d_k, &e->d_cos, &e->d_sin, &e->d_q_pos, &p_nqh, &p_nkvh, &p_hd};
+    /* 3. 1x Fused QKV-Slice NeoX RoPE + BF16 Paged KV Append */
+    void *p_rkv[14] = {&e->d_qkv, &e->d_q, &ly->kv_k_bf16, &ly->kv_v_bf16,
+                       &e->d_cos, &e->d_sin, &e->d_bt, &e->d_seq_ids, &e->d_q_pos,
+                       &p_nqh, &p_nkvh, &p_bs, &p_hd, &p_mb};
     unsigned int rope_t = (unsigned int)(p_hd / 2);
     if (rope_t > 256) rope_t = 256;
-    g_cuda.cuLaunchKernel(g_cuda.fn_rope, (unsigned int)B, (unsigned int)(p_nqh + p_nkvh), 1,
-                          rope_t, 1, 1, 0, g_cuda.stream, p_rope, NULL);
+    g_cuda.cuLaunchKernel(g_cuda.fn_rope_kv_append_bf16, (unsigned int)B, (unsigned int)(p_nqh + p_nkvh), 1,
+                          rope_t, 1, 1, 0, g_cuda.stream, p_rkv, NULL);
 
-    /* 4. GPU Direct Scatter of K/V into GPU-Resident Paged KV Pool */
-    void *p_kva[11] = {&e->d_k, &e->d_v, &ly->kv_k_slab, &ly->kv_v_slab,
-                       &e->d_bt, &e->d_seq_ids, &e->d_q_pos, &p_nkvh, &p_bs, &p_hd, &p_mb};
-    unsigned int kva_t = (unsigned int)(p_hd < 256 ? p_hd : 256);
-    g_cuda.cuLaunchKernel(g_cuda.fn_kv_append, (unsigned int)B, (unsigned int)p_nkvh, 1,
-                          kva_t, 1, 1, 0, g_cuda.stream, p_kva, NULL);
-
-    /* 5. Single-Launch Ragged GPU PagedAttention (with GQA + optional InferGen O(w)) */
-    void *p_pa[14] = {&e->d_q, &ly->kv_k_slab, &ly->kv_v_slab, &e->d_bt, &e->d_seq_ids, &e->d_q_pos,
-                      &e->d_attn_out, &p_nqh, &p_nkvh, &p_bs, &p_hd, &p_mb, &p_win, &attn_scale};
-    g_cuda.cuLaunchKernel(g_cuda.fn_ragged_paged_attn, (unsigned int)B, (unsigned int)p_nqh, 1,
+    /* 4. 1x 8-Warp FlashDecoding on Native BF16 KV -> direct F32/BF16/FP8 */
+    void *p_pa[16] = {&e->d_q, &ly->kv_k_bf16, &ly->kv_v_bf16, &e->d_bt, &e->d_seq_ids, &e->d_q_pos,
+                      &e->d_attn_f32, &e->d_h_low, &p_nqh, &p_nkvh, &p_bs, &p_hd, &p_mb,
+                      &p_win, &attn_scale, &out_mode};
+    g_cuda.cuLaunchKernel(g_cuda.fn_ragged_paged_attn_bf16, (unsigned int)B, (unsigned int)p_nqh, 1,
                           32, 8, 1, 0, g_cuda.stream, p_pa, NULL);
 
-    /* 6. O Projection + Residual Add */
-    launch_llm_linear(e, M, D, q_dim, e->d_attn_out, ly->w_o, ly->s_o, e->d_oproj);
-    void *p_add1[4] = {&e->d_x, &e->d_oproj, &e->d_x, &tot_d};
-    g_cuda.cuLaunchKernel(g_cuda.fn_add, (unsigned int)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, p_add1, NULL);
+    /* 5. O Projection */
+    launch_llm_linear_gplus(e, M, D, q_dim, e->d_attn_f32, e->d_h_low, ly->w_o, ly->s_o, e->d_oproj);
 
-    /* 7. FFN RMSNorm */
-    void *p_rms2[8] = {&e->d_x, &D, &ly->w_ffn_norm, &e->d_h, &D, &M, &D, &eps};
-    g_cuda.cuLaunchKernel(g_cuda.fn_rmsnorm, (unsigned int)B, 1, 1, 256, 1, 1, 0, g_cuda.stream, p_rms2, NULL);
+    /* 6. 1x Fused O-Proj Residual Add + FFN RMSNorm -> direct F32/BF16/FP8 */
+    void *p_rms2[10] = {&e->d_x, &e->d_oproj, &ly->w_ffn_norm, &e->d_h_f32, &e->d_h_low,
+                        &M, &D, &eps, &do_add_yes, &out_mode};
+    g_cuda.cuLaunchKernel(g_cuda.fn_add_rmsnorm_fused, (unsigned int)B, 1, 1, 256, 1, 1, 0, g_cuda.stream, p_rms2, NULL);
 
-    /* 8. Gate + Up Projections + Fused SwiGLU */
-    launch_llm_linear(e, M, I, D, e->d_h, ly->w_gate, ly->s_gate, e->d_gate);
-    launch_llm_linear(e, M, I, D, e->d_h, ly->w_up, ly->s_up, e->d_up);
-    void *p_swi[4] = {&e->d_gate, &e->d_up, &e->d_act, &tot_i};
-    g_cuda.cuLaunchKernel(g_cuda.fn_swiglu, (unsigned int)((tot_i + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, p_swi, NULL);
+    /* 7. 1x Horizontally Fused Gate+Up Projection */
+    launch_llm_linear_gplus(e, M, gu_dim, D, e->d_h_f32, e->d_h_low, ly->w_gate_up, ly->s_gate_up, e->d_gate_up);
 
-    /* 9. Down Projection + Residual Add */
-    launch_llm_linear(e, M, D, I, e->d_act, ly->w_down, ly->s_down, e->d_down);
-    void *p_add2[4] = {&e->d_x, &e->d_down, &e->d_x, &tot_d};
-    g_cuda.cuLaunchKernel(g_cuda.fn_add, (unsigned int)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, p_add2, NULL);
+    /* 8. 1x Fused SwiGLU-Concat -> direct F32/BF16/FP8 */
+    void *p_swi[6] = {&e->d_gate_up, &e->d_act_f32, &e->d_h_low, &M, &I, &out_mode};
+    g_cuda.cuLaunchKernel(g_cuda.fn_swiglu_concat_fused, (unsigned int)((tot_i + 255) / 256), 1, 1,
+                          256, 1, 1, 0, g_cuda.stream, p_swi, NULL);
+
+    /* 9. Down Projection (residual add folded into next layer's step 1!) */
+    launch_llm_linear_gplus(e, M, D, I, e->d_act_f32, e->d_h_low, ly->w_down, ly->s_down, e->d_down);
   }
+  /* Final layer residual add */
+  void *p_add_end[4] = {&e->d_x, &e->d_down, &e->d_x, &tot_d};
+  g_cuda.cuLaunchKernel(g_cuda.fn_add, (unsigned int)((tot_d + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, p_add_end, NULL);
 }
 
 void *aether_cuda_llm_create(const AetherCudaLLMConfig *cfg) {
@@ -1702,40 +1829,36 @@ void *aether_cuda_llm_create(const AetherCudaLLMConfig *cfg) {
   int64_t D = cfg->hidden_size, I = cfg->intermediate_size;
   int64_t qd = (int64_t)cfg->num_q_heads * cfg->head_dim;
   int64_t kvd = (int64_t)cfg->num_kv_heads * cfg->head_dim;
+  int64_t qkvd = qd + 2 * kvd;
+  int64_t gud = 2 * I;
 
-  /* Fill byte: BF16 0x3b80 (~0.0039), FP8 E4M3 0x20 (~0.0625), UE8M0 0x7a (2^-5) */
   uint8_t wfill = cfg->is_fp8 ? 0x20u : 0x3bu;
   float norm_one[16384];
   for (int i = 0; i < D && i < 16384; ++i) norm_one[i] = 1.0f;
 
+  /* Native BF16 KV Slabs: 2 bytes/elem (HALF the VRAM of FP32 KV!) */
   size_t kv_slab_bytes = (size_t)e->total_kv_blocks * (size_t)cfg->num_kv_heads *
-                         (size_t)cfg->block_size * (size_t)cfg->head_dim * sizeof(float);
+                         (size_t)cfg->block_size * (size_t)cfg->head_dim * sizeof(uint16_t);
 
   for (int l = 0; l < cfg->num_layers; ++l) {
     AetherCudaLLMLayer *ly = &e->layers[l];
     ly->w_attn_norm = alloc_and_fill_gpu(norm_one, (size_t)D * sizeof(float), 0);
     ly->w_ffn_norm  = alloc_and_fill_gpu(norm_one, (size_t)D * sizeof(float), 0);
-    ly->w_q    = alloc_and_fill_gpu(NULL, (size_t)(qd * D) * elem_b, wfill);
-    ly->w_k    = alloc_and_fill_gpu(NULL, (size_t)(kvd * D) * elem_b, wfill);
-    ly->w_v    = alloc_and_fill_gpu(NULL, (size_t)(kvd * D) * elem_b, wfill);
-    ly->w_o    = alloc_and_fill_gpu(NULL, (size_t)(D * qd) * elem_b, wfill);
-    ly->w_gate = alloc_and_fill_gpu(NULL, (size_t)(I * D) * elem_b, wfill);
-    ly->w_up   = alloc_and_fill_gpu(NULL, (size_t)(I * D) * elem_b, wfill);
-    ly->w_down = alloc_and_fill_gpu(NULL, (size_t)(D * I) * elem_b, wfill);
-    e->total_weight_bytes += ((size_t)(qd * D + 2 * kvd * D + D * qd + 3 * I * D) * elem_b) + 2u * (size_t)D * sizeof(float);
+    ly->w_qkv       = alloc_and_fill_gpu(NULL, (size_t)(qkvd * D) * elem_b, wfill);
+    ly->w_o         = alloc_and_fill_gpu(NULL, (size_t)(D * qd) * elem_b, wfill);
+    ly->w_gate_up   = alloc_and_fill_gpu(NULL, (size_t)(gud * D) * elem_b, wfill);
+    ly->w_down      = alloc_and_fill_gpu(NULL, (size_t)(D * I) * elem_b, wfill);
+    e->total_weight_bytes += ((size_t)(qkvd * D + D * qd + gud * D + D * I) * elem_b) + 2u * (size_t)D * sizeof(float);
 
     if (cfg->is_fp8) {
       uint8_t sfill = cfg->is_ue8m0 ? 0x7au : 0x3cu;
-      ly->s_q    = alloc_and_fill_gpu(NULL, (size_t)(((qd + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
-      ly->s_k    = alloc_and_fill_gpu(NULL, (size_t)(((kvd + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
-      ly->s_v    = alloc_and_fill_gpu(NULL, (size_t)(((kvd + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
-      ly->s_o    = alloc_and_fill_gpu(NULL, (size_t)(((D + 127) / 128) * ((qd + 127) / 128)) * sc_b, sfill);
-      ly->s_gate = alloc_and_fill_gpu(NULL, (size_t)(((I + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
-      ly->s_up   = alloc_and_fill_gpu(NULL, (size_t)(((I + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
-      ly->s_down = alloc_and_fill_gpu(NULL, (size_t)(((D + 127) / 128) * ((I + 127) / 128)) * sc_b, sfill);
+      ly->s_qkv     = alloc_and_fill_gpu(NULL, (size_t)(((qkvd + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
+      ly->s_o       = alloc_and_fill_gpu(NULL, (size_t)(((D + 127) / 128) * ((qd + 127) / 128)) * sc_b, sfill);
+      ly->s_gate_up = alloc_and_fill_gpu(NULL, (size_t)(((gud + 127) / 128) * ((D + 127) / 128)) * sc_b, sfill);
+      ly->s_down    = alloc_and_fill_gpu(NULL, (size_t)(((D + 127) / 128) * ((I + 127) / 128)) * sc_b, sfill);
     }
-    ly->kv_k_slab = alloc_and_fill_gpu(NULL, kv_slab_bytes, 0);
-    ly->kv_v_slab = alloc_and_fill_gpu(NULL, kv_slab_bytes, 0);
+    ly->kv_k_bf16 = alloc_and_fill_gpu(NULL, kv_slab_bytes, 0);
+    ly->kv_v_bf16 = alloc_and_fill_gpu(NULL, kv_slab_bytes, 0);
     e->total_kv_bytes += 2u * kv_slab_bytes;
   }
 
@@ -1743,19 +1866,16 @@ void *aether_cuda_llm_create(const AetherCudaLLMConfig *cfg) {
   int64_t maxDI = D > I ? D : I;
   if (qd > maxDI) maxDI = qd;
   e->d_x        = alloc_and_fill_gpu(NULL, (size_t)(B * D) * sizeof(float), 0);
-  e->d_h        = alloc_and_fill_gpu(NULL, (size_t)(B * D) * sizeof(float), 0);
+  e->d_h_f32    = alloc_and_fill_gpu(NULL, (size_t)(B * D) * sizeof(float), 0);
   e->d_h_low    = alloc_and_fill_gpu(NULL, (size_t)(B * maxDI) * 2u, 0);
+  e->d_qkv      = alloc_and_fill_gpu(NULL, (size_t)(B * qkvd) * sizeof(float), 0);
   e->d_q        = alloc_and_fill_gpu(NULL, (size_t)(B * qd) * sizeof(float), 0);
-  e->d_k        = alloc_and_fill_gpu(NULL, (size_t)(B * kvd) * sizeof(float), 0);
-  e->d_v        = alloc_and_fill_gpu(NULL, (size_t)(B * kvd) * sizeof(float), 0);
-  e->d_attn_out = alloc_and_fill_gpu(NULL, (size_t)(B * qd) * sizeof(float), 0);
+  e->d_attn_f32 = alloc_and_fill_gpu(NULL, (size_t)(B * qd) * sizeof(float), 0);
   e->d_oproj    = alloc_and_fill_gpu(NULL, (size_t)(B * D) * sizeof(float), 0);
-  e->d_gate     = alloc_and_fill_gpu(NULL, (size_t)(B * I) * sizeof(float), 0);
-  e->d_up       = alloc_and_fill_gpu(NULL, (size_t)(B * I) * sizeof(float), 0);
-  e->d_act      = alloc_and_fill_gpu(NULL, (size_t)(B * I) * sizeof(float), 0);
+  e->d_gate_up  = alloc_and_fill_gpu(NULL, (size_t)(B * gud) * sizeof(float), 0);
+  e->d_act_f32  = alloc_and_fill_gpu(NULL, (size_t)(B * I) * sizeof(float), 0);
   e->d_down     = alloc_and_fill_gpu(NULL, (size_t)(B * D) * sizeof(float), 0);
 
-  /* Precompute NeoX RoPE cos/sin tables [max_seq_len, head_dim/2] */
   int half = cfg->head_dim / 2;
   float *h_cos = (float *)malloc((size_t)(cfg->max_seq_len * half) * sizeof(float));
   float *h_sin = (float *)malloc((size_t)(cfg->max_seq_len * half) * sizeof(float));
@@ -1772,7 +1892,6 @@ void *aether_cuda_llm_create(const AetherCudaLLMConfig *cfg) {
   e->d_sin = alloc_and_fill_gpu(h_sin, (size_t)(cfg->max_seq_len * half) * sizeof(float), 0);
   free(h_cos); free(h_sin);
 
-  /* Build valid paged block tables + seq_ids + q_positions on GPU */
   int32_t *h_bt = (int32_t *)malloc((size_t)(cfg->max_batch * e->blocks_per_seq) * sizeof(int32_t));
   int32_t *h_seq = (int32_t *)malloc((size_t)cfg->max_batch * sizeof(int32_t));
   int32_t *h_pos = (int32_t *)malloc((size_t)cfg->max_batch * sizeof(int32_t));
@@ -1807,29 +1926,20 @@ int32_t aether_cuda_llm_load_layer_weights(void *handle, int32_t layer,
   if (!e || layer < 0 || layer >= e->cfg.num_layers) return -1;
   AetherCudaLLMLayer *ly = &e->layers[layer];
   size_t elem_b = e->cfg.is_fp8 ? 1u : 2u;
-  size_t sc_b = e->cfg.is_ue8m0 ? 1u : sizeof(float);
   int64_t D = e->cfg.hidden_size, I = e->cfg.intermediate_size;
   int64_t qd = (int64_t)e->cfg.num_q_heads * e->cfg.head_dim;
   int64_t kvd = (int64_t)e->cfg.num_kv_heads * e->cfg.head_dim;
+  (void)s_q; (void)s_k; (void)s_v; (void)s_o; (void)s_gate; (void)s_up; (void)s_down;
 
   if (w_attn_norm) g_cuda.cuMemcpyHtoD(ly->w_attn_norm, w_attn_norm, (size_t)D * sizeof(float));
   if (w_ffn_norm)  g_cuda.cuMemcpyHtoD(ly->w_ffn_norm,  w_ffn_norm,  (size_t)D * sizeof(float));
-  if (w_q)    g_cuda.cuMemcpyHtoD(ly->w_q,    w_q,    (size_t)(qd * D) * elem_b);
-  if (w_k)    g_cuda.cuMemcpyHtoD(ly->w_k,    w_k,    (size_t)(kvd * D) * elem_b);
-  if (w_v)    g_cuda.cuMemcpyHtoD(ly->w_v,    w_v,    (size_t)(kvd * D) * elem_b);
-  if (w_o)    g_cuda.cuMemcpyHtoD(ly->w_o,    w_o,    (size_t)(D * qd) * elem_b);
-  if (w_gate) g_cuda.cuMemcpyHtoD(ly->w_gate, w_gate, (size_t)(I * D) * elem_b);
-  if (w_up)   g_cuda.cuMemcpyHtoD(ly->w_up,   w_up,   (size_t)(I * D) * elem_b);
+  if (w_q) g_cuda.cuMemcpyHtoD(ly->w_qkv, w_q, (size_t)(qd * D) * elem_b);
+  if (w_k) g_cuda.cuMemcpyHtoD(ly->w_qkv + (size_t)(qd * D) * elem_b, w_k, (size_t)(kvd * D) * elem_b);
+  if (w_v) g_cuda.cuMemcpyHtoD(ly->w_qkv + (size_t)((qd + kvd) * D) * elem_b, w_v, (size_t)(kvd * D) * elem_b);
+  if (w_o) g_cuda.cuMemcpyHtoD(ly->w_o, w_o, (size_t)(D * qd) * elem_b);
+  if (w_gate) g_cuda.cuMemcpyHtoD(ly->w_gate_up, w_gate, (size_t)(I * D) * elem_b);
+  if (w_up)   g_cuda.cuMemcpyHtoD(ly->w_gate_up + (size_t)(I * D) * elem_b, w_up, (size_t)(I * D) * elem_b);
   if (w_down) g_cuda.cuMemcpyHtoD(ly->w_down, w_down, (size_t)(D * I) * elem_b);
-  if (e->cfg.is_fp8) {
-    if (s_q)    g_cuda.cuMemcpyHtoD(ly->s_q,    s_q,    (size_t)(((qd + 127) / 128) * ((D + 127) / 128)) * sc_b);
-    if (s_k)    g_cuda.cuMemcpyHtoD(ly->s_k,    s_k,    (size_t)(((kvd + 127) / 128) * ((D + 127) / 128)) * sc_b);
-    if (s_v)    g_cuda.cuMemcpyHtoD(ly->s_v,    s_v,    (size_t)(((kvd + 127) / 128) * ((D + 127) / 128)) * sc_b);
-    if (s_o)    g_cuda.cuMemcpyHtoD(ly->s_o,    s_o,    (size_t)(((D + 127) / 128) * ((qd + 127) / 128)) * sc_b);
-    if (s_gate) g_cuda.cuMemcpyHtoD(ly->s_gate, s_gate, (size_t)(((I + 127) / 128) * ((D + 127) / 128)) * sc_b);
-    if (s_up)   g_cuda.cuMemcpyHtoD(ly->s_up,   s_up,   (size_t)(((I + 127) / 128) * ((D + 127) / 128)) * sc_b);
-    if (s_down) g_cuda.cuMemcpyHtoD(ly->s_down, s_down, (size_t)(((D + 127) / 128) * ((I + 127) / 128)) * sc_b);
-  }
   return 0;
 }
 
@@ -1846,7 +1956,6 @@ int32_t aether_cuda_llm_bench_decode(void *handle, int32_t batch, int32_t use_cu
   if (use_cuda_graph && g_cuda.has_graph_api) {
     if (!e->graph_exec || e->graph_batch != batch) {
       if (e->graph_exec) { g_cuda.cuGraphExecDestroy(e->graph_exec); e->graph_exec = NULL; }
-      /* Warmup 1 eager pass before capture */
       launch_all_llm_layers(e, batch);
       g_cuda.cuStreamSynchronize(g_cuda.stream);
 
@@ -1864,7 +1973,6 @@ int32_t aether_cuda_llm_bench_decode(void *handle, int32_t batch, int32_t use_cu
       if (rc != 0) cuda_die("llm_graph_instantiate", rc);
       e->graph_batch = batch;
     }
-    /* Warmup 2 graph replays */
     for (int w = 0; w < 2; ++w) g_cuda.cuGraphLaunch(e->graph_exec, g_cuda.stream);
     g_cuda.cuStreamSynchronize(g_cuda.stream);
 
@@ -1889,9 +1997,7 @@ int32_t aether_cuda_llm_bench_decode(void *handle, int32_t batch, int32_t use_cu
     if (out_avg_ms) *out_avg_ms = (rt_now_ms() - t0) / (double)(iters > 0 ? iters : 1);
   }
 
-  if (x_out) {
-    g_cuda.cuMemcpyDtoH(x_out, e->d_x, xbytes);
-  }
+  if (x_out) g_cuda.cuMemcpyDtoH(x_out, e->d_x, xbytes);
   if (out_weight_gb) *out_weight_gb = (double)e->total_weight_bytes / (1024.0 * 1024.0 * 1024.0);
   if (out_kv_gb) *out_kv_gb = (double)e->total_kv_bytes / (1024.0 * 1024.0 * 1024.0);
   return 0;
@@ -1905,19 +2011,16 @@ void aether_cuda_llm_destroy(void *handle) {
     AetherCudaLLMLayer *ly = &e->layers[l];
     if (ly->w_attn_norm) g_cuda.cuMemFree(ly->w_attn_norm);
     if (ly->w_ffn_norm)  g_cuda.cuMemFree(ly->w_ffn_norm);
-    if (ly->w_q)    g_cuda.cuMemFree(ly->w_q);    if (ly->s_q)    g_cuda.cuMemFree(ly->s_q);
-    if (ly->w_k)    g_cuda.cuMemFree(ly->w_k);    if (ly->s_k)    g_cuda.cuMemFree(ly->s_k);
-    if (ly->w_v)    g_cuda.cuMemFree(ly->w_v);    if (ly->s_v)    g_cuda.cuMemFree(ly->s_v);
-    if (ly->w_o)    g_cuda.cuMemFree(ly->w_o);    if (ly->s_o)    g_cuda.cuMemFree(ly->s_o);
-    if (ly->w_gate) g_cuda.cuMemFree(ly->w_gate); if (ly->s_gate) g_cuda.cuMemFree(ly->s_gate);
-    if (ly->w_up)   g_cuda.cuMemFree(ly->w_up);   if (ly->s_up)   g_cuda.cuMemFree(ly->s_up);
-    if (ly->w_down) g_cuda.cuMemFree(ly->w_down); if (ly->s_down) g_cuda.cuMemFree(ly->s_down);
-    if (ly->kv_k_slab) g_cuda.cuMemFree(ly->kv_k_slab);
-    if (ly->kv_v_slab) g_cuda.cuMemFree(ly->kv_v_slab);
+    if (ly->w_qkv)       g_cuda.cuMemFree(ly->w_qkv);       if (ly->s_qkv)     g_cuda.cuMemFree(ly->s_qkv);
+    if (ly->w_o)         g_cuda.cuMemFree(ly->w_o);         if (ly->s_o)       g_cuda.cuMemFree(ly->s_o);
+    if (ly->w_gate_up)   g_cuda.cuMemFree(ly->w_gate_up);   if (ly->s_gate_up) g_cuda.cuMemFree(ly->s_gate_up);
+    if (ly->w_down)      g_cuda.cuMemFree(ly->w_down);      if (ly->s_down)    g_cuda.cuMemFree(ly->s_down);
+    if (ly->kv_k_bf16)   g_cuda.cuMemFree(ly->kv_k_bf16);
+    if (ly->kv_v_bf16)   g_cuda.cuMemFree(ly->kv_v_bf16);
   }
   free(e->layers);
-  CUdeviceptr ptrs[] = {e->d_x, e->d_h, e->d_h_low, e->d_q, e->d_k, e->d_v, e->d_attn_out,
-                        e->d_oproj, e->d_gate, e->d_up, e->d_act, e->d_down,
+  CUdeviceptr ptrs[] = {e->d_x, e->d_h_f32, e->d_h_low, e->d_qkv, e->d_q, e->d_attn_f32,
+                        e->d_oproj, e->d_gate_up, e->d_act_f32, e->d_down,
                         e->d_cos, e->d_sin, e->d_bt, e->d_seq_ids, e->d_q_pos};
   for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); ++i) {
     if (ptrs[i]) g_cuda.cuMemFree(ptrs[i]);

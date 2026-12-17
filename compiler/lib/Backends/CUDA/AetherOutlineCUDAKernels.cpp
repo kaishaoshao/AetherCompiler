@@ -336,6 +336,9 @@ static void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRR
     if (auto linalgOp = dyn_cast<linalg::LinalgOp>(&op)) {
       if (linalgOp.getDpsInits().size() == 1 && linalgOp.getDpsInits()[0] == buf)
         toErase.push_back(&op);
+    } else if (auto cp = dyn_cast<memref::CopyOp>(&op)) {
+      if (cp.getTarget() == buf)
+        toErase.push_back(&op);
     }
   }
   for (Operation *user : buf.getUsers()) {
@@ -598,6 +601,7 @@ struct AetherOutlineCUDAKernelsPass
         n8++;
       }
 
+      SmallVector<std::pair<Block *, Value>, 4> rmsTmpBufs;
       for (linalg::GenericOp gen : w.rmsOps) {
         Location loc = gen.getLoc();
         Block *blk = gen->getBlock();
@@ -615,8 +619,12 @@ struct AetherOutlineCUDAKernelsPass
         Value epsC = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(eps));
         rewriter.create<func::CallOp>(loc, "aether_cuda_rmsnorm_f32", TypeRange{}, ValueRange{xC, wC, yC, epsC});
         eraseDeadWritersOf(blk, sumSqBuf, gen, rewriter);
+        rmsTmpBufs.push_back({blk, sumSqBuf});
         rewriter.eraseOp(gen);
         nRms++;
+      }
+      for (auto &[blk, tmpBuf] : rmsTmpBufs) {
+        eraseDeadWritersOf(blk, tmpBuf, nullptr, rewriter);
       }
 
       for (linalg::GenericOp gen : w.softmaxOps) {
@@ -707,8 +715,141 @@ struct AetherOutlineCUDAKernelsPass
         }
       }
 
-      int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash;
+      int64_t nFusedGateUp = 0;
+      int64_t nFusedAddRms = 0;
+      auto stripCast = [](Value v) -> Value {
+        if (auto c = v.getDefiningOp<memref::CastOp>())
+          return c.getSource();
+        return v;
+      };
+
+      // Compiler-Driven Horizontal Fusion (`fuse-horizontal-mlp=true`):
+      //   Gate = H @ W_gate, Up = H @ W_up, Act = SwiGLU(Gate, Up)
+      //   -> @aether_cuda_fused_gate_up_swiglu_f32(H, W_gate, W_up, Act)
+      if (fuseHorizontalMlp) {
+        SmallVector<func::CallOp, 4> swiCalls;
+        w.funcOp.walk([&](func::CallOp c) {
+          if (c.getCallee() == "aether_cuda_swiglu_f32" && c.getNumOperands() == 3)
+            swiCalls.push_back(c);
+        });
+        for (func::CallOp swi : swiCalls) {
+          if (!swi->getBlock()) continue;
+          Value gateBuf = stripCast(swi.getOperand(0));
+          Value upBuf = stripCast(swi.getOperand(1));
+          Value actBuf = stripCast(swi.getOperand(2));
+          if (gateBuf == upBuf) continue;
+
+          func::CallOp gateGemm = nullptr, upGemm = nullptr;
+          bool safe = true;
+          for (Operation *cur = swi->getPrevNode(); cur; cur = cur->getPrevNode()) {
+            if (auto call = dyn_cast<func::CallOp>(cur)) {
+              if (call.getCallee() == s32z && call.getNumOperands() == 3) {
+                Value outB = stripCast(call.getOperand(2));
+                if (!gateGemm && outB == gateBuf) { gateGemm = call; continue; }
+                if (!upGemm && outB == upBuf) { upGemm = call; continue; }
+              }
+            }
+            if (gateGemm && upGemm) break;
+            if (!isa<memref::CastOp>(cur)) {
+              for (Value opnd : cur->getOperands()) {
+                Value b = stripCast(opnd);
+                if ((b == gateBuf && !gateGemm) || (b == upBuf && !upGemm)) {
+                  safe = false;
+                  break;
+                }
+              }
+              if (!safe) break;
+            }
+          }
+          if (!safe || !gateGemm || !upGemm) continue;
+          Value hGate = stripCast(gateGemm.getOperand(0));
+          Value hUp = stripCast(upGemm.getOperand(0));
+          if (hGate != hUp) continue;
+
+          // Live Boundary Preservation check (InferGen §7.1)
+          bool hasExtReader = false;
+          for (Operation *after = swi->getNextNode(); after; after = after->getNextNode()) {
+            if (isa<memref::CastOp>(after)) continue;
+            for (Value opnd : after->getOperands()) {
+              Value b = stripCast(opnd);
+              if ((b == gateBuf && gateBuf != actBuf) || (b == upBuf && upBuf != actBuf)) {
+                hasExtReader = true;
+                break;
+              }
+            }
+            if (hasExtReader) break;
+          }
+          if (hasExtReader) continue;
+
+          ensureDecl("aether_cuda_fused_gate_up_swiglu_f32",
+                     {dynF32_2D, dynF32_2D, dynF32_2D, dynF32_2D});
+          Location loc = swi.getLoc();
+          rewriter.setInsertionPoint(swi);
+          Value hC = castIf(rewriter, loc, hGate, dynF32_2D);
+          Value wgC = castIf(rewriter, loc, stripCast(gateGemm.getOperand(1)), dynF32_2D);
+          Value wuC = castIf(rewriter, loc, stripCast(upGemm.getOperand(1)), dynF32_2D);
+          Value actC = castIf(rewriter, loc, actBuf, dynF32_2D);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_fused_gate_up_swiglu_f32",
+                                        TypeRange{}, ValueRange{hC, wgC, wuC, actC});
+          rewriter.eraseOp(gateGemm);
+          rewriter.eraseOp(upGemm);
+          rewriter.eraseOp(swi);
+          n32 -= 2;
+          nSwi -= 1;
+          nFusedGateUp++;
+        }
+      }
+
+      // Compiler-Driven Residual Add + RMSNorm Fusion (`fuse-add-rmsnorm=true`):
+      //   Sum = Add(A, B); Norm = RMSNorm(Sum, W, eps)
+      //   -> @aether_cuda_add_rmsnorm_f32(A, B, W, Sum, Norm, eps)
+      if (fuseAddRmsNorm) {
+        SmallVector<func::CallOp, 4> rmsCalls;
+        w.funcOp.walk([&](func::CallOp c) {
+          if (c.getCallee() == "aether_cuda_rmsnorm_f32" && c.getNumOperands() == 4)
+            rmsCalls.push_back(c);
+        });
+        for (func::CallOp rms : rmsCalls) {
+          if (!rms->getBlock()) continue;
+          Value inBuf = stripCast(rms.getOperand(0));
+          func::CallOp addCall = nullptr;
+          for (Operation *cur = rms->getPrevNode(); cur; cur = cur->getPrevNode()) {
+            if (isa<memref::CastOp>(cur) || isa<arith::ConstantOp>(cur) || isa<memref::ViewOp>(cur)) continue;
+            if (auto c = dyn_cast<func::CallOp>(cur)) {
+              if (c.getCallee() == "aether_cuda_add_f32" && c.getNumOperands() == 3 &&
+                  stripCast(c.getOperand(2)) == inBuf) {
+                addCall = c;
+              }
+            }
+            break;
+          }
+          if (!addCall) continue;
+          ensureDecl("aether_cuda_add_rmsnorm_f32",
+                     {dynF32_2D, dynF32_2D, dynF32_1D, dynF32_2D, dynF32_2D, f32Ty});
+          Location loc = rms.getLoc();
+          rewriter.setInsertionPoint(rms);
+          Value aC = castIf(rewriter, loc, stripCast(addCall.getOperand(0)), dynF32_2D);
+          Value bC = castIf(rewriter, loc, stripCast(addCall.getOperand(1)), dynF32_2D);
+          Value wC = castIf(rewriter, loc, stripCast(rms.getOperand(1)), dynF32_1D);
+          Value sumC = castIf(rewriter, loc, inBuf, dynF32_2D);
+          Value normC = castIf(rewriter, loc, stripCast(rms.getOperand(2)), dynF32_2D);
+          Value epsC = rms.getOperand(3);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_add_rmsnorm_f32",
+                                        TypeRange{}, ValueRange{aC, bC, wC, sumC, normC, epsC});
+          rewriter.eraseOp(addCall);
+          rewriter.eraseOp(rms);
+          nSwi -= 1;
+          nRms -= 1;
+          nFusedAddRms++;
+        }
+      }
+
+      int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash + nFusedGateUp + nFusedAddRms;
       w.funcOp->setAttr("aether.outlined_cuda_calls", rewriter.getI64IntegerAttr(total));
+      w.funcOp->setAttr("aether.outlined_cuda_fused_gate_up_swiglu_calls",
+                        rewriter.getI64IntegerAttr(nFusedGateUp));
+      w.funcOp->setAttr("aether.outlined_cuda_fused_add_rmsnorm_calls",
+                        rewriter.getI64IntegerAttr(nFusedAddRms));
       w.funcOp->setAttr("aether.outlined_cuda_fp32_calls", rewriter.getI64IntegerAttr(n32));
       w.funcOp->setAttr("aether.outlined_cuda_fp8_calls", rewriter.getI64IntegerAttr(n8));
       w.funcOp->setAttr("aether.outlined_cuda_rmsnorm_calls", rewriter.getI64IntegerAttr(nRms));

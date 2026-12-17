@@ -101,6 +101,12 @@ def test_cuda_v3_full_graph_cse_zerofill_and_12_ptx_kernels(tmp_path: Path):
         "aether_ptx_gemv_f32_fp8_b128",
         "aether_ptx_rope_f32",
         "aether_ptx_kv_append_f32",
+        "aether_ptx_gemm_bf16_mma_m64",
+        "aether_ptx_gemm_fp8_e4m3_mma_m64",
+        "aether_ptx_add_rmsnorm_fused",
+        "aether_ptx_swiglu_concat_fused",
+        "aether_ptx_rope_and_kv_append_bf16",
+        "aether_ptx_ragged_paged_attention_bf16",
     ]:
         assert f".visible .entry {kernel}(" in ptx
 
@@ -139,8 +145,55 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
         check=True,
     )
     ptx = ptx_out.read_text(encoding="utf-8")
-    assert ptx.count(".visible .entry ") == 20
+    assert ptx.count(".visible .entry ") == 26
     assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ptx
     assert "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" in ptx
     assert "cp.async.cg.shared.global" in ptx
     assert "cvt.rn.satfinite.e4m3x2.f32" in ptx
+
+
+
+@pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT), reason="Requires LLVM-19 and aether-opt")
+def test_mlir_compiler_horizontal_mlp_and_add_rmsnorm_fusion(tmp_path: Path):
+    """Prove MLIR compiler pass `--aether-outline-cuda-kernels` genuinely fuses
+    Gate+Up+SwiGLU and Add+RMSNorm directly from `.mid.mlir` IR (no hardcoded models!)."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    from midend.run_midend import compile_aetherbc_to_midend
+
+    dev = DeviceRef.CPU(0)
+    with Graph("compiler_fusion_2layer", [TensorType(DType.f32, [16, 128], device=dev)]) as g:
+        x = g.inputs[0]
+        wn1 = g.add_weight(Weight("wn1", DType.f32, [128], device=dev))
+        wg1 = g.add_weight(Weight("wg1", DType.f32, [128, 256], device=dev))
+        wu1 = g.add_weight(Weight("wu1", DType.f32, [128, 256], device=dev))
+        wd1 = g.add_weight(Weight("wd1", DType.f32, [256, 128], device=dev))
+        wn2 = g.add_weight(Weight("wn2", DType.f32, [128], device=dev))
+        h1 = ops.rms_norm(x, wn1, eps=1e-6)
+        act1 = ops.mul(ops.silu(ops.matmul(h1, wg1)), ops.matmul(h1, wu1))
+        res1 = ops.add(x, ops.matmul(act1, wd1))
+        h2 = ops.rms_norm(res1, wn2, eps=1e-6)
+        g.output(h2)
+
+    bc = tmp_path / "fusion2l.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc, opt_pipeline=False)
+    manifest = compile_aetherbc_to_midend(bc, tmp_path / "mid", fuse=True, static_plan=True)
+
+    aether_opt = str(REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt")
+    res = subprocess.run(
+        [
+            aether_opt,
+            manifest["mid_mlir_path"],
+            "--aether-outline-cuda-kernels=fuse-horizontal-mlp=true fuse-add-rmsnorm=true",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ir = res.stdout
+    assert "aether.outlined_cuda_fused_gate_up_swiglu_calls = 1 : i64" in ir
+    assert "aether.outlined_cuda_fused_add_rmsnorm_calls = 1 : i64" in ir
+    assert "call @aether_cuda_fused_gate_up_swiglu_f32(" in ir
+    assert "call @aether_cuda_add_rmsnorm_f32(" in ir
+    assert "aether.cuda_full_graph = true" in ir
