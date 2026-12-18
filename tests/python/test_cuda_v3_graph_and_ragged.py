@@ -123,16 +123,15 @@ def test_cuda_v3_full_graph_cse_zerofill_and_12_ptx_kernels(tmp_path: Path):
         "aether_cuda_kv_pool_sync",
         "aether_cuda_ragged_paged_attention_f32",
         "aether_cuda_get_stats",
-        "aether_cuda_bench_bf16_gemm",
-        "aether_cuda_bench_fp8_gemm",
-        "aether_cuda_bench_bf16_gemv",
-        "aether_cuda_bench_fp8_gemv",
-        "aether_cuda_llm_create",
-        "aether_cuda_llm_load_layer_weights",
-        "aether_cuda_llm_bench_decode",
-        "aether_cuda_llm_destroy",
     ]:
         assert sym in nm_out
+    # Route I purity check: legacy Route G/G+ benchmark harness MUST NOT bloat compiled `.so`!
+    for legacy_sym in [
+        "aether_cuda_bench_bf16_gemm",
+        "aether_cuda_llm_create",
+        "aether_cuda_llm_bench_decode",
+    ]:
+        assert legacy_sym not in nm_out
 
 
 @pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT), reason="Requires LLVM-19 and aether-opt")

@@ -19,6 +19,11 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from pathlib import Path as _AetherBootPath
+_AETHER_REPO = _AetherBootPath(__file__).resolve().parents[2]
+for _p in (_AETHER_REPO, _AETHER_REPO / 'python', _AETHER_REPO / 'backends/riscv', _AETHER_REPO / 'examples' / 'riscv', _AETHER_REPO / 'benchmarks' / 'npu_sim', _AETHER_REPO / 'benchmarks' / 'riscv'):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 import tempfile
 import time
 
@@ -194,7 +199,7 @@ int aether_rv_main(void) {{
             [
                 clang_bin, "--target=riscv64-unknown-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
                 "-O3", "-ffreestanding", "-nostdlib", "-static", "-fuse-ld=lld-19",
-                str(dc), str(RV_DIR / "runtime/rvv_microkernel.c"), str(RV_DIR / "runtime/riscv_freestanding_rt.c"),
+                str(dc), str(REPO_ROOT / "backends/riscv/runtime/rvv_microkernel.c"), str(REPO_ROOT / "backends/riscv/runtime/riscv_freestanding_rt.c"),
                 "-o", str(elf),
             ],
             check=True,

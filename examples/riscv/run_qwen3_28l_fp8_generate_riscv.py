@@ -19,6 +19,11 @@ import re
 import struct
 import subprocess
 import sys
+from pathlib import Path as _AetherBootPath
+_AETHER_REPO = _AetherBootPath(__file__).resolve().parents[2]
+for _p in (_AETHER_REPO, _AETHER_REPO / 'python', _AETHER_REPO / 'backends/riscv', _AETHER_REPO / 'examples' / 'riscv', _AETHER_REPO / 'benchmarks' / 'npu_sim', _AETHER_REPO / 'benchmarks' / 'riscv'):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 import tempfile
 import time
 
@@ -517,8 +522,8 @@ def run_qwen3_28l_fp8_riscv_generate(
         driver_c.write_text(_emit_fp8_driver_c(layer_abi, norm_abi), encoding="utf-8")
         elf_path = wd / f"qwen3_28l_fp8_generate.{arch}.elf"
         clang_bin = _find_tool("clang-19")
-        rt_c = RV_DIR / "runtime" / "riscv_freestanding_rt.c"
-        uk_c = RV_DIR / "runtime" / "rvv_microkernel.c"
+        rt_c = REPO_ROOT / "backends" / "riscv" / "runtime" / "riscv_freestanding_rt.c"
+        uk_c = REPO_ROOT / "backends" / "riscv" / "runtime" / "rvv_microkernel.c"
         link_cmd = [
             clang_bin,
             "--target=riscv64-unknown-linux-gnu",

@@ -343,15 +343,14 @@ def compile_bytecode_to_package(
     num_cores: int = 1,
 ) -> dict:
     """Unified Midend + Pluggable Backend Driver -> `aether_package.json` (`aether.package.v1`)."""
-    if backend not in ("x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim"):
-        raise ValueError(f"Unsupported backend '{backend}'")
-
     repo_root = Path(__file__).resolve().parents[2]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
 
+    from backends.registry import compile_midend_for_backend, get_backend
     from midend.run_midend import compile_aetherbc_to_midend
 
+    be_spec = get_backend(backend)
     bc_path = Path(bytecode_path).resolve()
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -370,7 +369,7 @@ def compile_bytecode_to_package(
         target_profile=target_profile,
         target_json=target_json,
         static_plan=static_plan,
-        dma_staging=dma_staging or (backend == "npu_sim"),
+        dma_staging=dma_staging or be_spec.default_dma_staging,
         dma_materialize_copies=False,
     )
     mid_manifest_path = Path(manifest["midend_manifest_path"])
@@ -385,59 +384,20 @@ def compile_bytecode_to_package(
         "flash_attention": manifest.get("flash_attention", {}),
         "memory_plan": manifest.get("memory_plan", {}),
     }
-
-    if backend == "x86_cpu":
-        from backends.x86_cpu.compile_x86 import compile_midend_to_so
-
-        abi = compile_midend_to_so(mid_manifest_path, be_dir, opt_level=opt_level)
-        pkg["artifact_path"] = str(Path(abi["shared_library"]).relative_to(out_root))
-        pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
-    elif backend == "cuda":
-        from backends.cuda.compile_cuda import compile_midend_to_cuda
-
-        abi = compile_midend_to_cuda(mid_manifest_path, be_dir, opt_level=opt_level)
-        pkg["artifact_path"] = str(Path(abi["shared_library"]).relative_to(out_root))
-        pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
-        pkg["ptx_path"] = str(Path(abi["ptx_path"]).relative_to(out_root))
-        pkg["outlined_cuda_calls"] = abi.get("outlined_cuda_calls", 0)
-        pkg["outlined_cuda_fp8_calls"] = abi.get("outlined_cuda_fp8_calls", 0)
-    elif backend in ("riscv_gc", "riscv_gcv"):
-        from backends.riscv.compile_riscv import compile_midend_to_riscv
-
-        rv_arch = "rv64gcv" if backend == "riscv_gcv" else "rv64gc"
-        abi = compile_midend_to_riscv(
+    pkg.update(
+        compile_midend_for_backend(
+            backend,
             mid_manifest_path,
             be_dir,
-            arch=rv_arch,
-            vlen_bits=vlen_bits,
+            out_root,
             opt_level=opt_level,
+            vlen_bits=vlen_bits,
             outline_ukernel=outline_ukernel,
-        )
-        pkg["artifact_path"] = str(Path(abi["elf_path"]).relative_to(out_root))
-        pkg["runtime_abi_path"] = str(Path(abi["runtime_abi_path"]).relative_to(out_root))
-        pkg["outlined_ukernel_calls"] = abi.get("outlined_ukernel_calls", 0)
-        pkg["outlined_fp8_ukernel_calls"] = abi.get("outlined_fp8_ukernel_calls", 0)
-        pkg["rvv_vector_insn_count"] = abi.get("rvv_vector_insn_count", 0)
-    else:
-        from backends.npu_sim.npu_sim import compile_midend_to_npu_cmdstream, simulate_npu_cmdstream
-
-        cs = compile_midend_to_npu_cmdstream(
-            mid_manifest_path,
-            be_dir,
             target_profile=target_profile,
             target_json=target_json,
-            enable_pingpong=True,
             num_cores=num_cores,
         )
-        sim = simulate_npu_cmdstream(cs)
-        pkg["artifact_path"] = str(Path(cs["cmdstream_path"]).relative_to(out_root))
-        pkg["runtime_abi_path"] = str(mid_manifest_path.relative_to(out_root))
-        pkg["npu_sim_summary"] = {
-            "total_cycles": sim["total_cycles"],
-            "latency_ms": sim["latency_ms"],
-            "cube_util_pct": sim["cube_util_pct"],
-            "dma_util_pct": sim["dma_util_pct"],
-        }
+    )
 
     pkg_path = out_root / "aether_package.json"
     pkg_path.write_text(json.dumps(pkg, indent=2), encoding="utf-8")

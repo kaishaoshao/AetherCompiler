@@ -11,7 +11,10 @@ import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEMO_SCRIPT = REPO_ROOT / "backends" / "riscv" / "demo_riscv_e2e.py"
+DEMO_SCRIPT = REPO_ROOT / "examples" / "riscv" / "demo_riscv_e2e.py"
+for _rel in ("examples/riscv", "benchmarks/riscv", "benchmarks/npu_sim"):
+    if str(REPO_ROOT / _rel) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT / _rel))
 
 
 def _has_riscv_tools() -> bool:

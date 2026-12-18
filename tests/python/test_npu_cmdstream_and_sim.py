@@ -11,6 +11,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NPU_DIR = REPO_ROOT / "backends" / "npu_sim"
+NPU_BENCH_DIR = REPO_ROOT / "benchmarks" / "npu_sim"
 TARGETS_DIR = REPO_ROOT / "targets"
 
 
@@ -86,6 +87,8 @@ def test_npu_3chip_dse_scaling_and_bottleneck_shift(tmp_path: Path):
     """Run full 4-model x 3-chip DSE (Edge-128K vs Mid-256K vs DC-2MB) on frozen .aetherbc."""
     if str(NPU_DIR) not in sys.path:
         sys.path.insert(0, str(NPU_DIR))
+    if str(NPU_BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(NPU_BENCH_DIR))
     from benchmark_npu_dse import run_npu_dse_suite
 
     res = run_npu_dse_suite(trace_dir=tmp_path / "traces")
@@ -113,6 +116,8 @@ def test_npu_cluster_noc_collectives_and_8core_scaling(tmp_path: Path):
     """Verify explicit AllReduce/AllToAll -> NOC engine, 05_NOC_COLLECTIVE Chrome Trace, and 1C->8C scaling."""
     if str(NPU_DIR) not in sys.path:
         sys.path.insert(0, str(NPU_DIR))
+    if str(NPU_BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(NPU_BENCH_DIR))
     from benchmark_npu_cluster_noc import run_npu_cluster_noc_suite
 
     res = run_npu_cluster_noc_suite(trace_dir=tmp_path / "cluster_traces")

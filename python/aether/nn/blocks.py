@@ -67,7 +67,7 @@ class BidirectionalMHA(Module):
         dtype: DType = DType.f32,
         device: DeviceRef | None = None,
     ):
-        import aether.models.whisper.custom_ops  # noqa: F401 - ensures aether.whisper_mha registered
+        import aether.nn.custom_ops  # noqa: F401 - ensures aether.whisper_mha registered without models cycle
 
         dev = device or DeviceRef.NPU(0)
         self.num_heads = num_heads

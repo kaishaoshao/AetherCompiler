@@ -1,5 +1,7 @@
 add_mlir_library(AetherBackendCUDA
   AetherOutlineCUDAKernels.cpp
+  CUDAPatternMatchers.cpp
+  CUDAHorizontalFusion.cpp
 
   DEPENDS
   AetherBackendCUDAPassIncGen

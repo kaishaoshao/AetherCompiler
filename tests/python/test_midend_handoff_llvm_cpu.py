@@ -11,7 +11,7 @@ import shutil
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEMO_SCRIPT = REPO_ROOT / "backends" / "x86_cpu" / "demo_e2e_handoff.py"
+DEMO_SCRIPT = REPO_ROOT / "examples" / "x86_cpu" / "demo_e2e_handoff.py"
 
 
 def _has_llvm19_backend_tools() -> bool:

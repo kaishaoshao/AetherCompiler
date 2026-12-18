@@ -1,6 +1,10 @@
 add_mlir_library(AetherMidend
   TargetSpec.cpp
   AetherToLinalg.cpp
+  AetherToLinalgElementwise.cpp
+  AetherToLinalgMatmulQuant.cpp
+  AetherToLinalgAttentionNorm.cpp
+  AetherToLinalgControlFlow.cpp
   AetherLinalgFuse.cpp
   AetherScheduleMinPeak.cpp
   AetherLinalgTile.cpp

@@ -18,7 +18,7 @@ HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "a
 
 @pytest.mark.skipif(not HAS_AETHER_OPT, reason="Requires built aether-opt")
 def test_codesign_dse_quick_sweep_and_monotonicity(tmp_path: Path):
-    from backends.npu_sim.codesign_dse_report import DSE_SCHEMA_VERSION, run_codesign_dse
+    from benchmarks.npu_sim.codesign_dse_report import DSE_SCHEMA_VERSION, run_codesign_dse
 
     out_dir = tmp_path / "dse_report"
     res = run_codesign_dse(out_dir, quick=True)

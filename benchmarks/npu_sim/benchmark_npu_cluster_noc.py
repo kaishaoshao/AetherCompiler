@@ -14,6 +14,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+from pathlib import Path as _AetherBootPath
+_AETHER_REPO = _AetherBootPath(__file__).resolve().parents[2]
+for _p in (_AETHER_REPO, _AETHER_REPO / 'python', _AETHER_REPO / 'backends/npu_sim', _AETHER_REPO / 'examples' / 'riscv', _AETHER_REPO / 'benchmarks' / 'npu_sim', _AETHER_REPO / 'benchmarks' / 'riscv'):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 import tempfile
 
 RV_DIR = Path(__file__).resolve().parent
