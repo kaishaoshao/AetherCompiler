@@ -64,16 +64,17 @@ struct AetherOutlineCUDAKernelsPass
       SmallVector<linalg::GenericOp> rms3DOps;
       SmallVector<EmbedCUDAMatch> embedOps;
       SmallVector<NeoXRoPECUDAMatch> ropeOps;
+      SmallVector<ArgmaxCUDAMatch> argmaxOps;
     };
     SmallVector<FuncWork, 4> workList;
     bool anyFp32 = false, anyFp32Zero = false, anyFp8 = false, anyFp8Zero = false, anyPagedKv = false, anyPagedAttn = false;
     bool anyRms = false, anyRms3D = false, anySilu = false, anySwiglu = false, anyAdd = false, anyMul = false, anySm = false, anyFlash = false;
-    bool anyEmbedI32 = false, anyEmbedI64 = false, anyRopeI32 = false, anyRopeI64 = false;
+    bool anyEmbedI32 = false, anyEmbedI64 = false, anyRopeI32 = false, anyRopeI64 = false, anyArgmax = false;
 
     mod.walk([&](func::FuncOp funcOp) {
       if (funcOp.isExternal() || funcOp.getBody().empty())
         return;
-      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
       funcOp.walk([&](linalg::LinalgOp op) {
         // 1. FP32 GEMM
         bool isGemm = isa<linalg::MatmulOp>(op.getOperation());
@@ -156,6 +157,11 @@ struct AetherOutlineCUDAKernelsPass
           w.ropeOps.push_back(*rp);
           return;
         }
+        if (auto am = matchArgmaxLoop(loop)) {
+          anyArgmax = true;
+          w.argmaxOps.push_back(*am);
+          return;
+        }
       });
       funcOp.walk([&](scf::IfOp ifOp) {
         if (auto kv = matchPagedKVWriteOp(ifOp.getOperation())) {
@@ -166,7 +172,7 @@ struct AetherOutlineCUDAKernelsPass
 
       if (!w.fp32Ops.empty() || !w.fp8Ops.empty() || !w.rmsOps.empty() || !w.rms3DOps.empty() ||
           !w.softmaxOps.empty() || !w.ewiseOps.empty() || !w.flashOps.empty() ||
-          !w.pagedKvOps.empty() || !w.pagedAttnOps.empty() || !w.embedOps.empty() || !w.ropeOps.empty()) {
+          !w.pagedKvOps.empty() || !w.pagedAttnOps.empty() || !w.embedOps.empty() || !w.ropeOps.empty() || !w.argmaxOps.empty()) {
         for (linalg::LinalgOp op : w.fp32Ops) {
           if (findDominantZeroInitBefore(op, op.getDpsInits()[0]) != nullptr)
             anyFp32Zero = true;
@@ -228,6 +234,7 @@ struct AetherOutlineCUDAKernelsPass
     if (anyEmbedI64) ensureDecl("aether_cuda_embed_i64_f32", {dynI64_1D, dynF32_2D, dynF32_2D});
     if (anyRopeI32) ensureDecl("aether_cuda_neox_rope_i32_f32", {dynF32_3D, dynI32_1D, dynF32_3D, f32Ty});
     if (anyRopeI64) ensureDecl("aether_cuda_neox_rope_i64_f32", {dynF32_3D, dynI64_1D, dynF32_3D, f32Ty});
+    if (anyArgmax) ensureDecl("aether_cuda_argmax_f32_i32", {dynF32_2D, dynI32_1D});
     if (anySilu) ensureDecl("aether_cuda_silu_f32", {dynF32_2D, dynF32_2D});
     if (anySwiglu) ensureDecl("aether_cuda_swiglu_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
     if (anyAdd) ensureDecl("aether_cuda_add_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
@@ -378,7 +385,7 @@ struct AetherOutlineCUDAKernelsPass
       for (auto &[blk, tmpBuf] : rmsTmpBufs) {
         eraseDeadWritersOf(blk, tmpBuf, nullptr, rewriter);
       }
-      int64_t nEmbed = 0, nRope = 0;
+      int64_t nEmbed = 0, nRope = 0, nArgmax = 0;
       for (auto &em : w.embedOps) {
         Location loc = em.op.getLoc();
         rewriter.setInsertionPoint(em.op);
@@ -544,6 +551,29 @@ struct AetherOutlineCUDAKernelsPass
         }
       }
 
+      for (ArgmaxCUDAMatch &am : w.argmaxOps) {
+        Location loc = am.loop.getLoc();
+        Value dstBuf = am.outBuf;
+        memref::CopyOp copyToErase = nullptr;
+        for (Operation *u : am.outBuf.getUsers()) {
+          if (auto cp = dyn_cast<memref::CopyOp>(u)) {
+            if (cp.getSource() == am.outBuf) {
+              dstBuf = cp.getTarget();
+              copyToErase = cp;
+              break;
+            }
+          }
+        }
+        rewriter.setInsertionPoint(am.loop);
+        Value xC = castIf(rewriter, loc, am.xBuf, dynF32_2D);
+        Value outC = castIf(rewriter, loc, dstBuf, dynI32_1D);
+        rewriter.create<func::CallOp>(loc, "aether_cuda_argmax_f32_i32", TypeRange{}, ValueRange{xC, outC});
+        if (copyToErase) rewriter.eraseOp(copyToErase);
+        if (am.trailingStore) rewriter.eraseOp(am.trailingStore);
+        rewriter.eraseOp(am.loop);
+        nArgmax++;
+      }
+
       CUDAFusionCounts fCounts{n32, n8, nRms, nSwi};
       runCUDAHorizontalFusions(
           w.funcOp, rewriter, fuseHorizontalMlp, fuseHorizontalQkv,
@@ -554,9 +584,10 @@ struct AetherOutlineCUDAKernelsPass
       int64_t nFusedFp8GateUp = fCounts.nFusedFp8GateUp;
       int64_t nFusedFp8Qkv = fCounts.nFusedFp8Qkv;
       int64_t total = n32 + n8 + nRms + nSwi + nSm + nFlash + nPagedKv + nPagedAttn +
-                      nEmbed + nRope + nFusedGateUp + nFusedAddRms + nFusedFp8GateUp + nFusedFp8Qkv;
+                      nEmbed + nRope + nArgmax + nFusedGateUp + nFusedAddRms + nFusedFp8GateUp + nFusedFp8Qkv;
       w.funcOp->setAttr("aether.outlined_cuda_embed_calls", rewriter.getI64IntegerAttr(nEmbed));
       w.funcOp->setAttr("aether.outlined_cuda_rope_calls", rewriter.getI64IntegerAttr(nRope));
+      w.funcOp->setAttr("aether.outlined_cuda_argmax_calls", rewriter.getI64IntegerAttr(nArgmax));
       w.funcOp->setAttr("aether.outlined_cuda_fused_fp8_gate_up_swiglu_calls",
                         rewriter.getI64IntegerAttr(nFusedFp8GateUp));
       w.funcOp->setAttr("aether.outlined_cuda_fused_fp8_qkv_calls",

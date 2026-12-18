@@ -160,8 +160,10 @@ typedef struct {
   CUfunction fn_mlir_paged_attn_bf16;
   CUfunction fn_mlir_embed;
   CUfunction fn_mlir_neox_rope;
+  CUfunction fn_argmax_f32_i32;
   int use_splitk;
   int use_kv_bf16;
+  int use_lmhead_bf16;
   CUdeviceptr d_splitk_scratch;
   size_t d_splitk_scratch_cap;
 
@@ -367,6 +369,7 @@ static void cuda_ensure_init(void) {
   g_cuda.fn_mlir_paged_attn_bf16 = must_get_fn("aether_ptx_mlir_paged_attention_bf16");
   g_cuda.fn_mlir_embed = must_get_fn("aether_ptx_mlir_embed_f32");
   g_cuda.fn_mlir_neox_rope = must_get_fn("aether_ptx_mlir_neox_rope_f32");
+  g_cuda.fn_argmax_f32_i32 = must_get_fn("aether_ptx_argmax_f32_i32");
   const char *sk_env = getenv("AETHER_CUDA_SPLITK");
   g_cuda.use_splitk = (sk_env && sk_env[0] == '0') ? 0 : 1;
   const char *kvb_env = getenv("AETHER_CUDA_KV_BF16");
@@ -376,6 +379,8 @@ static void cuda_ensure_init(void) {
 
   const char *mma_env = getenv("AETHER_CUDA_MMA");
   g_cuda.use_mma = (mma_env && mma_env[0] == '1') ? 1 : 0;
+  const char *lmbf_env = getenv("AETHER_CUDA_LMHEAD_BF16");
+  g_cuda.use_lmhead_bf16 = lmbf_env ? (lmbf_env[0] == '1' ? 1 : 0) : g_cuda.use_mma;
   const char *wc_env = getenv("AETHER_CUDA_WEIGHT_CACHE");
   g_cuda.cache_weights = (wc_env && wc_env[0] == '0') ? 0 : 1;
   const char *res_env = getenv("AETHER_CUDA_RESIDENT");
@@ -392,13 +397,29 @@ static void cuda_ensure_init(void) {
   g_cuda.initialized = 1;
 }
 
+static void invalidate_other_graphs(int keep_slot) {
+  for (int i = 0; i < AETHER_GRAPH_SLOTS; ++i) {
+    if (i == keep_slot) continue;
+    if (g_cuda.gcache[i].exec) {
+      g_cuda.cuGraphExecDestroy(g_cuda.gcache[i].exec);
+      g_cuda.gcache[i].exec = NULL;
+    }
+    g_cuda.gcache[i].ready = 0;
+  }
+}
+
 static CUdeviceptr cuda_ensure_raw(CUdeviceptr *slot, size_t *cap, size_t bytes) {
   if (bytes == 0) bytes = 64;
   if (*cap < bytes) {
+    int grew_existing = (*slot != 0);
     if (*slot) g_cuda.cuMemFree(*slot);
     CUresult rc = g_cuda.cuMemAlloc(slot, bytes);
     if (rc != 0) cuda_die("cuMemAlloc", rc);
     *cap = bytes;
+    if (grew_existing) {
+      invalidate_other_graphs(g_cuda.cur_gslot);
+      if (g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
+    }
   }
   return *slot;
 }

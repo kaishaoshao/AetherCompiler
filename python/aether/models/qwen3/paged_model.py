@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from aether.dtype import DType, DeviceRef
-from aether.graph import BufferValue, TensorValue, ops
+from aether.graph import BufferValue, TensorType, TensorValue, ops
 from aether.models.qwen3.config import Qwen3Config
 from aether.nn import Embedding, FP8BlockLinear, Linear, Module, PagedGQAAttention, RMSNorm, SwiGLUMLP
 
@@ -99,9 +99,11 @@ class PagedQwen3ForCausalLM(Module):
         *,
         dtype: DType = DType.f32,
         device: DeviceRef | None = None,
+        return_argmax: bool = False,
     ):
         dev = device or DeviceRef.NPU(0)
         self.cfg = cfg
+        self.return_argmax = return_argmax
         self.embed_tokens = Embedding(cfg.vocab_size, cfg.hidden_size, "model.embed_tokens.weight", dtype=dtype, device=dev)
         self.layers = [
             PagedQwen3DecoderLayer(cfg, i, dtype=dtype, device=dev)
@@ -132,4 +134,11 @@ class PagedQwen3ForCausalLM(Module):
                 cu_seqlens_q,
                 positions,
             )
-        return self.lm_head(self.norm(x))
+        logits = self.lm_head(self.norm(x))
+        if self.return_argmax:
+            return ops.custom(
+                "aether.argmax_last_dim",
+                values=[logits],
+                out_types=[TensorType(DType.i32, [logits.type.shape[0]], device=logits.type.device)],
+            )[0]
+        return logits

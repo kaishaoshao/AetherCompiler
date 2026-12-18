@@ -503,7 +503,7 @@ void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRRewriter
   for (Operation *user : buf.getUsers()) {
     if (user == stopBefore || llvm::is_contained(toErase, user))
       continue;
-    if (isa<memref::DeallocOp>(user))
+    if (isa<memref::DeallocOp, memref::DimOp>(user))
       continue;
     return; // Live boundary read by another consumer -> preserve writers!
   }
@@ -511,6 +511,52 @@ void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRRewriter
     rw.eraseOp(op);
 }
 
+
+
+std::optional<ArgmaxCUDAMatch> matchArgmaxLoop(scf::ForOp loop) {
+  auto sem = loop->getAttrOfType<StringAttr>("aether.semantic_op");
+  if (!sem) return std::nullopt;
+  bool isOuter = (sem.getValue() == "argmax_last_dim");
+  bool isInner = (sem.getValue() == "argmax_last_dim_inner");
+  if (!isOuter && !isInner) return std::nullopt;
+
+  Value xBuf, outBuf;
+  Operation *trailingStore = nullptr;
+  loop.walk([&](memref::LoadOp ld) {
+    if (!xBuf) {
+      if (auto mt = dyn_cast<MemRefType>(ld.getMemRef().getType()))
+        if (mt.getRank() == 2 && mt.getElementType().isF32())
+          xBuf = ld.getMemRef();
+    }
+  });
+  if (isOuter) {
+    loop.walk([&](memref::StoreOp st) {
+      if (!outBuf) {
+        if (auto mt = dyn_cast<MemRefType>(st.getMemRef().getType()))
+          if (mt.getRank() == 1 && mt.getElementType().isInteger(32))
+            outBuf = st.getMemRef();
+      }
+    });
+  } else {
+    if (loop->getParentOfType<scf::ForOp>()) return std::nullopt;
+    // T==1 canonicalize folded outer tLoop; find the single memref.store user of vLoop.getResult(1)
+    if (loop.getNumResults() < 2) return std::nullopt;
+    for (Operation *u : loop.getResult(1).getUsers()) {
+      if (auto st = dyn_cast<memref::StoreOp>(u)) {
+        if (auto mt = dyn_cast<MemRefType>(st.getMemRef().getType())) {
+          if (mt.getRank() == 1 && mt.getElementType().isInteger(32)) {
+            outBuf = st.getMemRef();
+            trailingStore = st;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!xBuf || !outBuf)
+    return std::nullopt;
+  return ArgmaxCUDAMatch{loop, xBuf, outBuf, trailingStore};
+}
 
 } // namespace detail
 } // namespace cuda

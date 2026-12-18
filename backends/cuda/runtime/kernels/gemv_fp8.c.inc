@@ -67,63 +67,32 @@ void aether_ptx_gemv_f32_bf16(const float *A, i64 lda,
                               i64 M, i64 N, i64 K, int beta_zero) {
   int lane = __nvvm_read_ptx_sreg_tid_x();
   int wy = __nvvm_read_ptx_sreg_tid_y();
-  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 4 + (i64)wy;
+  int bdy = __nvvm_read_ptx_sreg_ntid_y();
+  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * (i64)bdy + (i64)wy;
   if (row_n >= N) return;
 
   const u16 *w_row = W_nk + row_n * ldw;
-  i64 k_vec_end = (K & ~(i64)7);
-  if (M == 1) {
-    float acc0 = 0.0f;
-    for (i64 k = (i64)lane * 8; k < k_vec_end; k += 256) {
-      u32x4 wv = *(const u32x4 *)(w_row + k);
-      const float *a = A + k;
-      acc0 += a[0] * ptx_bf16_to_f32((u16)(wv.x & 0xFFFFu))
-            + a[1] * ptx_bf16_to_f32((u16)(wv.x >> 16))
-            + a[2] * ptx_bf16_to_f32((u16)(wv.y & 0xFFFFu))
-            + a[3] * ptx_bf16_to_f32((u16)(wv.y >> 16))
-            + a[4] * ptx_bf16_to_f32((u16)(wv.z & 0xFFFFu))
-            + a[5] * ptx_bf16_to_f32((u16)(wv.z >> 16))
-            + a[6] * ptx_bf16_to_f32((u16)(wv.w & 0xFFFFu))
-            + a[7] * ptx_bf16_to_f32((u16)(wv.w >> 16));
-    }
-    for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
-      acc0 += A[k] * ptx_bf16_to_f32(w_row[k]);
-    }
-    float s = ptx_warp_reduce_sum(acc0);
-    if (lane == 0) C[row_n] = beta_zero ? s : (C[row_n] + s);
-    return;
-  }
-
-  float acc[8];
-  #pragma unroll
-  for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
-  for (i64 k = (i64)lane * 8; k < k_vec_end; k += 256) {
-    u32x4 wv = *(const u32x4 *)(w_row + k);
-    float w0 = ptx_bf16_to_f32((u16)(wv.x & 0xFFFFu));
-    float w1 = ptx_bf16_to_f32((u16)(wv.x >> 16));
-    float w2 = ptx_bf16_to_f32((u16)(wv.y & 0xFFFFu));
-    float w3 = ptx_bf16_to_f32((u16)(wv.y >> 16));
-    float w4 = ptx_bf16_to_f32((u16)(wv.z & 0xFFFFu));
-    float w5 = ptx_bf16_to_f32((u16)(wv.z >> 16));
-    float w6 = ptx_bf16_to_f32((u16)(wv.w & 0xFFFFu));
-    float w7 = ptx_bf16_to_f32((u16)(wv.w >> 16));
-
-    for (i64 m = 0; m < M; ++m) {
-      const float *a = A + m * lda + k;
-      acc[m] += a[0] * w0 + a[1] * w1 + a[2] * w2 + a[3] * w3
-              + a[4] * w4 + a[5] * w5 + a[6] * w6 + a[7] * w7;
-    }
-  }
-  for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
-    float w = ptx_bf16_to_f32(w_row[k]);
-    for (i64 m = 0; m < M; ++m) acc[m] += A[m * lda + k] * w;
-  }
+  i64 k_blk_end = (K & ~(i64)127);
 
   for (i64 m = 0; m < M; ++m) {
-    float s = ptx_warp_reduce_sum(acc[m]);
-    if (lane == 0) {
-      C[m * ldc + row_n] = beta_zero ? s : (C[m * ldc + row_n] + s);
+    const float *a_row = A + m * lda;
+    float acc = 0.0f;
+    for (i64 kb = 0; kb < k_blk_end; kb += 128) {
+      i64 k = kb + (i64)lane * 4;
+      u64 w4 = *(const u64 *)(w_row + k);
+      f32x4 a4 = *(const f32x4 *)(a_row + k);
+      u32 lo = (u32)(w4 & 0xFFFFFFFFu);
+      u32 hi = (u32)(w4 >> 32);
+      acc += a4.x * ptx_bf16_to_f32((u16)(lo & 0xFFFFu))
+           + a4.y * ptx_bf16_to_f32((u16)(lo >> 16))
+           + a4.z * ptx_bf16_to_f32((u16)(hi & 0xFFFFu))
+           + a4.w * ptx_bf16_to_f32((u16)(hi >> 16));
     }
+    for (i64 k = k_blk_end + (i64)lane; k < K; k += 32) {
+      acc += a_row[k] * ptx_bf16_to_f32(w_row[k]);
+    }
+    float s = ptx_warp_reduce_sum(acc);
+    if (lane == 0) C[m * ldc + row_n] = beta_zero ? s : (C[m * ldc + row_n] + s);
   }
 }
 

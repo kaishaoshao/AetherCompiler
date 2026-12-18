@@ -133,7 +133,7 @@ void _mlir_ciface_aether_cuda_fused_fp8_gate_up_swiglu(
       g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
       int64_t N2 = 2 * N;
       unsigned int gx64 = (unsigned int)((N2 + 63) / 64), gy64 = (unsigned int)((M + 63) / 64);
-      int split_k = (g_cuda.use_splitk && M <= 64 && gx64 * gy64 < 160 && K >= 2048) ? 2 : 1;
+      int split_k = (g_cuda.use_splitk && M <= 64 && gx64 * gy64 < 160 && K >= 1024) ? ((gx64 * gy64 <= 48) ? 4 : 2) : 1;
       size_t need_sk = (size_t)split_k * (size_t)M * (size_t)N2 * sizeof(float);
       if (g_cuda.d_splitk_scratch_cap < need_sk && g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
       CUdeviceptr dSk = cuda_ensure_raw(&g_cuda.d_splitk_scratch, &g_cuda.d_splitk_scratch_cap, need_sk);
@@ -215,7 +215,7 @@ void _mlir_ciface_aether_cuda_fused_fp8_qkv(
       g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
       int64_t Ntot = Nq + Nk + Nv;
       unsigned int gx64 = (unsigned int)((Ntot + 63) / 64), gy64 = (unsigned int)((M + 63) / 64);
-      int split_k = (g_cuda.use_splitk && M <= 64 && gx64 * gy64 < 160 && K >= 2048) ? 2 : 1;
+      int split_k = (g_cuda.use_splitk && M <= 64 && gx64 * gy64 < 160 && K >= 1024) ? ((gx64 * gy64 <= 48) ? 4 : 2) : 1;
       size_t need_sk = (size_t)split_k * (size_t)M * (size_t)Ntot * sizeof(float);
       if (g_cuda.d_splitk_scratch_cap < need_sk && g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
       CUdeviceptr dSk = cuda_ensure_raw(&g_cuda.d_splitk_scratch, &g_cuda.d_splitk_scratch_cap, need_sk);
@@ -332,4 +332,32 @@ void _mlir_ciface_aether_cuda_neox_rope_i32_f32(const MR3DF32 *X, const MR1DI32 
 void _mlir_ciface_aether_cuda_neox_rope_i64_f32(const MR3DF32 *X, const MR1DI64 *Pos,
                                                 const MR3DF32 *Y, float rope_theta) {
   launch_neox_rope_impl(X, Pos->aligned + Pos->offset, Pos->sizes[0], 1, Y, rope_theta);
+}
+
+void _mlir_ciface_aether_cuda_argmax_f32_i32(const MR2DF32 *X, const MR1DI32 *Out) {
+  cuda_ensure_init();
+  const float *x_ptr = X->aligned + X->offset;
+  int32_t *o_ptr = Out->aligned + Out->offset;
+  int64_t M = X->sizes[0], V = X->sizes[1], ldx = X->strides[0];
+  size_t szX = (size_t)(M * V) * sizeof(float);
+  size_t szO = (size_t)M * sizeof(int32_t);
+  if (g_cuda.step_active && ldx == V) {
+    CUdeviceptr dX = resident_resolve_input(x_ptr, szX, 0, 0);
+    CUdeviceptr dO = resident_resolve_output(o_ptr, szO, 0);
+    void *p[5] = {&dX, &ldx, &dO, &M, &V};
+    CUresult rc = g_cuda.cuLaunchKernel(
+        g_cuda.fn_argmax_f32_i32, (unsigned int)M, 1, 1, 256, 1, 1, 0, g_cuda.stream, p, NULL);
+    if (rc != 0) cuda_die("cuLaunchKernel(argmax_f32_i32)", rc);
+    g_cuda.stats.launch_count++;
+    return;
+  }
+  for (int64_t m = 0; m < M; ++m) {
+    const float *row = x_ptr + m * ldx;
+    int32_t best = 0;
+    float bv = row[0];
+    for (int64_t v = 1; v < V; ++v) {
+      if (row[v] > bv) { bv = row[v]; best = (int32_t)v; }
+    }
+    o_ptr[m] = best;
+  }
 }

@@ -1045,6 +1045,78 @@ struct LowerPagedAttentionOp : public OpConversionPattern<aether::PagedAttention
   }
 };
 
+
+/// Route H++: Lower `aether.custom "aether.argmax_last_dim"(logits[T, V]) -> tensor<[T], i32>`
+/// into an `scf.for` loop with B=1 canonicalize immunity (`memref.dim(x, 0)`) tagged
+/// `aether.semantic_op = "argmax_last_dim"` so CPU/RVV execute natively and CUDA outlines
+/// directly to `@aether_cuda_argmax_f32_i32` (eliminating multi-MB logits DtoH!).
+struct LowerArgmaxLastDimCustomOp : public OpConversionPattern<aether::CustomOp> {
+  using OpConversionPattern::OpConversionPattern;
+  LogicalResult matchAndRewrite(aether::CustomOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (op.getSymbol() != "aether.argmax_last_dim")
+      return failure();
+    if (adaptor.getOperands().size() != 1 || op.getNumResults() != 1)
+      return failure();
+
+    Location loc = op.getLoc();
+    Value x = adaptor.getOperands()[0];
+    auto xTy = dyn_cast<RankedTensorType>(x.getType());
+    auto outTy = dyn_cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult(0).getType()));
+    if (!xTy || !outTy || xTy.getRank() != 2 || outTy.getRank() != 1 ||
+        !xTy.getElementType().isF32() || !outTy.getElementType().isInteger(32))
+      return failure();
+
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    auto xMemTy = MemRefType::get(xTy.getShape(), xTy.getElementType());
+    Value xMem = rewriter.create<bufferization::ToMemrefOp>(loc, xMemTy, x);
+    auto outMemTy = MemRefType::get(outTy.getShape(), outTy.getElementType());
+    SmallVector<Value> dynOut;
+    if (outTy.isDynamicDim(0))
+      dynOut.push_back(rewriter.create<tensor::DimOp>(loc, x, c0));
+    Value outBuf = rewriter.create<memref::AllocOp>(loc, outMemTy, dynOut);
+
+    // Use memref.dim on dynamic/static T with an opaque runtime upper bound via memref.dim
+    // (for static T==1, canonicalize could fold scf.for if upper bound is arith.constant 1;
+    // casting xMem to dynamic dim-0 memref keeps memref.dim opaque to canonicalize!).
+    auto dynXMemTy = MemRefType::get({ShapedType::kDynamic, xTy.getDimSize(1)}, xTy.getElementType());
+    Value xDyn = rewriter.create<memref::CastOp>(loc, dynXMemTy, xMem);
+    Value dimT = rewriter.create<memref::DimOp>(loc, xDyn, c0);
+    Value dimV = rewriter.create<memref::DimOp>(loc, xDyn, c1);
+
+    auto tLoop = rewriter.create<scf::ForOp>(loc, c0, dimT, c1);
+    tLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("argmax_last_dim"));
+    {
+      OpBuilder::InsertionGuard gT(rewriter);
+      rewriter.setInsertionPointToStart(tLoop.getBody());
+      Value t = tLoop.getInductionVar();
+      Value initVal = rewriter.create<memref::LoadOp>(loc, xMem, ValueRange{t, c0});
+      Value initIdx = rewriter.create<arith::ConstantIntOp>(loc, 0, 32);
+      auto vLoop = rewriter.create<scf::ForOp>(loc, c1, dimV, c1, ValueRange{initVal, initIdx});
+      vLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("argmax_last_dim_inner"));
+      {
+        OpBuilder::InsertionGuard gV(rewriter);
+        rewriter.setInsertionPointToStart(vLoop.getBody());
+        Value v = vLoop.getInductionVar();
+        Value curBestVal = vLoop.getRegionIterArg(0);
+        Value curBestIdx = vLoop.getRegionIterArg(1);
+        Value val = rewriter.create<memref::LoadOp>(loc, xMem, ValueRange{t, v});
+        Value gt = rewriter.create<arith::CmpFOp>(loc, arith::CmpFPredicate::OGT, val, curBestVal);
+        Value vI32 = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI32Type(), v);
+        Value nextVal = rewriter.create<arith::SelectOp>(loc, gt, val, curBestVal);
+        Value nextIdx = rewriter.create<arith::SelectOp>(loc, gt, vI32, curBestIdx);
+        rewriter.create<scf::YieldOp>(loc, ValueRange{nextVal, nextIdx});
+      }
+      rewriter.create<memref::StoreOp>(loc, vLoop.getResult(1), outBuf, ValueRange{t});
+    }
+    Value outTensor = rewriter.create<bufferization::ToTensorOp>(
+        loc, outBuf, rewriter.getUnitAttr(), rewriter.getUnitAttr());
+    rewriter.replaceOp(op, outTensor);
+    return success();
+  }
+};
+
 } // namespace
 
 namespace aether {
@@ -1059,7 +1131,7 @@ void populateAetherAttentionNormPatterns(TypeConverter &converter,
   MLIRContext *ctx = patterns.getContext();
   patterns.add<LowerRMSNormOp, LowerEmbeddingOp, LowerRaggedNeoXRoPECustomOp,
                LowerSoftmaxOp, LowerLayerNormOp, LowerPagedKVWriteOp,
-               LowerPagedAttentionOp>(converter, ctx);
+               LowerPagedAttentionOp, LowerArgmaxLastDimCustomOp>(converter, ctx);
   if (flashAttention)
     patterns.add<LowerFlashAttentionOp>(converter, ctx, flashBr, flashBc,
                                         flashTel);

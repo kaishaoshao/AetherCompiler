@@ -29,6 +29,46 @@ void runCUDAHorizontalFusions(
         return v;
       };
 
+
+      // Route J: Fuse separate `silu(Gate) -> Tmp` + `mul(Tmp, Up) -> Act` into
+      // `@aether_cuda_swiglu_f32(Gate, Up, Act)` (unlocks horizontal FP8 Gate+Up+SwiGLU
+      // fusion for dynamic-shape graphs where linalg-fuse keeps silu/mul distinct!).
+      if (fuseHorizontalMlp) {
+        SmallVector<func::CallOp, 8> mulCalls;
+        funcOp.walk([&](func::CallOp c) {
+          if (c.getCallee() == "aether_cuda_mul_f32" && c.getNumOperands() == 3)
+            mulCalls.push_back(c);
+        });
+        for (func::CallOp mulC : mulCalls) {
+          if (!mulC->getBlock()) continue;
+          Value lhs = stripCast(mulC.getOperand(0));
+          Value rhs = stripCast(mulC.getOperand(1));
+          Value act = stripCast(mulC.getOperand(2));
+          func::CallOp siluC = nullptr;
+          Value gateBuf, upBuf;
+          for (Operation *cur = mulC->getPrevNode(); cur; cur = cur->getPrevNode()) {
+            if (auto call = dyn_cast<func::CallOp>(cur)) {
+              if (call.getCallee() == "aether_cuda_silu_f32" && call.getNumOperands() == 2) {
+                Value sOut = stripCast(call.getOperand(1));
+                if (sOut == lhs) { siluC = call; gateBuf = stripCast(call.getOperand(0)); upBuf = rhs; break; }
+                if (sOut == rhs) { siluC = call; gateBuf = stripCast(call.getOperand(0)); upBuf = lhs; break; }
+              }
+            }
+          }
+          if (!siluC) continue;
+          ensureDecl("aether_cuda_swiglu_f32", {dynF32_2D, dynF32_2D, dynF32_2D});
+          Location loc = mulC.getLoc();
+          rewriter.setInsertionPoint(mulC);
+          Value gC = castIf(rewriter, loc, gateBuf, dynF32_2D);
+          Value uC = castIf(rewriter, loc, upBuf, dynF32_2D);
+          Value aC = castIf(rewriter, loc, act, dynF32_2D);
+          rewriter.create<func::CallOp>(loc, "aether_cuda_swiglu_f32", TypeRange{}, ValueRange{gC, uC, aC});
+          rewriter.eraseOp(mulC);
+          rewriter.eraseOp(siluC);
+          counts.nSwi -= 1;
+        }
+      }
+
       // Compiler-Driven Horizontal Fusion (`fuse-horizontal-mlp=true`):
       //   Gate = H @ W_gate, Up = H @ W_up, Act = SwiGLU(Gate, Up)
       //   -> @aether_cuda_fused_gate_up_swiglu_f32(H, W_gate, W_up, Act)

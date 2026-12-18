@@ -590,3 +590,178 @@ int main(int argc, char **argv) {
     subprocess.run([str(runner), str(m_pkg), str(aetherw_path), str(x_bin), str(y_bin)], check=True)
     y_got = np.fromfile(y_bin, dtype=np.float32).reshape(2, 4)
     np.testing.assert_allclose(y_got, y_ref, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT and HAS_AETHER_RT), reason="Requires LLVM-19, aether-opt, libaether_rt.a")
+def test_route_hpp_and_route_j_dynamic_qwen3_single_so_e2e(tmp_path: Path):
+    """Route H++ + Route J E2E test:
+    ONE SINGLE dynamic-shape (`T = SymbolicDim('T'), B = SymbolicDim('B')`) 2-layer FP8
+    `PagedQwen3ForCausalLM(..., return_argmax=True)`:
+      1. Compiles to CUDA with `cuda_full_graph=True, cuda_remaining_cpu_ops=0,
+         fused_fp8_qkv=2, fused_fp8_gate_up_swiglu=2, argmax=1` and dynamic `dims=[-1]`.
+      2. Compiles to ONE SINGLE x86 `.so` and executes 3 DIFFERENT dynamic shapes in ONE
+         pure-C99 `libaether_rt.a` session (`T=4,B=1` Prefill -> `T=1,B=1` Decode ->
+         `T=3,B=3` Batched Decode), verifying valid token IDs in `[0, vocab_size)`!
+    """
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import BufferType, Graph, SymbolicDim, TensorType, ops
+    from aether.models.qwen3.config import Qwen3Config
+    from aether.models.qwen3.paged_model import PagedQwen3ForCausalLM
+    from aether.nn import CompiledModel
+    from midend.run_midend import compile_aetherbc_to_midend
+    from backends.cuda.compile_cuda import compile_midend_to_cuda
+    from backends.x86_cpu.compile_x86 import compile_midend_to_so
+
+    dev = DeviceRef.CPU(0)
+    cfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0,
+        tie_word_embeddings=True,
+        quant_method="fp8",
+        weight_block_size=(128, 128),
+    )
+    T, B = SymbolicDim("T"), SymbolicDim("B")
+    model = PagedQwen3ForCausalLM(cfg, dtype=DType.f32, device=dev, return_argmax=True)
+    inputs = [
+        TensorType(DType.i32, [T], device=dev),
+        TensorType(DType.i32, [T], device=dev),
+        TensorType(DType.i32, [T], device=dev),
+        TensorType(DType.i32, [B, 4], device=dev),
+        TensorType(DType.i32, [B], device=dev),
+        TensorType(DType.i32, [B + 1], device=dev),
+    ]
+    for _ in range(cfg.num_hidden_layers):
+        inputs.append(BufferType(DType.f32, [16, 16, cfg.num_key_value_heads, cfg.head_dim], device=dev))
+        inputs.append(BufferType(DType.f32, [16, 16, cfg.num_key_value_heads, cfg.head_dim], device=dev))
+
+    with Graph("qwen3_2l_dyn_j_test", inputs) as g:
+        ops.assume(T, "le", 16)
+        ops.assume(B, "le", 16)
+        g.output(model(*g.inputs))
+    bc = tmp_path / "qwen3_dyn_j.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc, opt_pipeline=True)
+
+    mid = compile_aetherbc_to_midend(bc, tmp_path / "mid", fuse=True, fuse_dequant_matmul=True, static_plan=True)
+    cu = compile_midend_to_cuda(
+        mid["midend_manifest_path"], tmp_path / "cu",
+        fuse_horizontal_mlp=True, fuse_horizontal_qkv=True, fuse_add_rmsnorm=True,
+    )
+    assert cu["cuda_full_graph"] is True
+    assert cu["cuda_remaining_cpu_ops"] == 0
+    assert cu["outlined_cuda_fused_fp8_qkv_calls"] == 2
+    assert cu["outlined_cuda_fused_fp8_gate_up_swiglu_calls"] == 2
+    assert cu["outlined_cuda_argmax_calls"] == 1
+    assert cu["user_inputs"][0]["dims"] == [-1]
+
+    # Compile ONE SINGLE x86 `.so` and run T=4 Prefill -> T=1 Decode -> T=3,B=3 Batched Decode in C99!
+    x86 = compile_midend_to_so(mid["midend_manifest_path"], tmp_path / "x86")
+    pkg = _write_pkg_json(Path(x86["shared_library"]).parent, "qwen3_dyn_x86", "x86_cpu", x86)
+
+    c_src = tmp_path / "run_dyn_j.c"
+    c_src.write_text(
+        r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "aether/runtime.h"
+
+static size_t dt_sz(aether_dtype_t dt) { return (dt == AETHER_DTYPE_I8 || dt == AETHER_DTYPE_U8) ? 1 : 4; }
+
+int main(int argc, char **argv) {
+  aether_session_t *s = NULL;
+  if (aether_session_create(argv[1], NULL, &s) != AETHER_OK) return 1;
+  aether_session_info_t info;
+  aether_session_get_info(s, &info);
+
+  void **wbufs = (void **)calloc((size_t)info.num_weights, sizeof(void *));
+  for (int32_t i = 0; i < info.num_weights; ++i) {
+    aether_tensor_spec_info_t sp;
+    aether_session_get_weight_spec(s, i, &sp);
+    size_t b = sp.numel * dt_sz(sp.dtype);
+    wbufs[i] = aligned_alloc(64, ((b + 63) / 64) * 64);
+    if (sp.dtype == AETHER_DTYPE_I8) {
+      int8_t *p = (int8_t *)wbufs[i];
+      for (size_t k = 0; k < sp.numel; ++k) p[k] = (int8_t)(0x30 + (k % 7));
+    } else {
+      float *p = (float *)wbufs[i];
+      float val = strstr(sp.name, "norm") ? 1.0f : 0.02f;
+      for (size_t k = 0; k < sp.numel; ++k) p[k] = val * (float)(1 + (int)(k % 3));
+    }
+    aether_tensor_desc_t wd = {wbufs[i], sp.dtype, sp.rank, {0}};
+    for (int32_t d = 0; d < sp.rank; ++d) wd.shape[d] = sp.shape[d];
+    if (aether_session_set_weight(s, sp.name, &wd) != AETHER_OK) return 2;
+  }
+
+  int32_t tok[16] = {1, 2, 3, 4}, pos[16] = {0, 1, 2, 3}, slot[16] = {0, 1, 2, 3};
+  int32_t bt[16 * 4] = {0}, ctx[16] = {0}, cu[17] = {0}, out[16] = {-1};
+  for (int i = 0; i < 64; ++i) bt[i] = i % 16;
+
+  aether_tensor_desc_t ins[10];
+  void *kv[4];
+  for (int i = 0; i < 4; ++i) {
+    aether_tensor_spec_info_t sp;
+    aether_session_get_input_spec(s, 6 + i, &sp);
+    size_t b = sp.numel * 4;
+    kv[i] = aligned_alloc(64, ((b + 63) / 64) * 64);
+    memset(kv[i], 0, b);
+    ins[6 + i] = (aether_tensor_desc_t){kv[i], AETHER_DTYPE_F32, 4, {sp.shape[0], sp.shape[1], sp.shape[2], sp.shape[3]}};
+  }
+  aether_tensor_desc_t outs[1];
+
+  /* Run 1: Single-pass Prefill T=4, B=1 */
+  ctx[0] = 4; cu[0] = 0; cu[1] = 4;
+  ins[0] = (aether_tensor_desc_t){tok,  AETHER_DTYPE_I32, 1, {4}};
+  ins[1] = (aether_tensor_desc_t){pos,  AETHER_DTYPE_I32, 1, {4}};
+  ins[2] = (aether_tensor_desc_t){slot, AETHER_DTYPE_I32, 1, {4}};
+  ins[3] = (aether_tensor_desc_t){bt,   AETHER_DTYPE_I32, 2, {1, 4}};
+  ins[4] = (aether_tensor_desc_t){ctx,  AETHER_DTYPE_I32, 1, {1}};
+  ins[5] = (aether_tensor_desc_t){cu,   AETHER_DTYPE_I32, 1, {2}};
+  outs[0] = (aether_tensor_desc_t){out, AETHER_DTYPE_I32, 1, {4}};
+  if (aether_session_run(s, ins, 10, outs, 1) != AETHER_OK) return 3;
+  int r1 = out[3];
+
+  /* Run 2: Decode T=1, B=1 on SAME .so */
+  tok[0] = r1; pos[0] = 4; slot[0] = 4; ctx[0] = 5; cu[0] = 0; cu[1] = 1;
+  ins[0].shape[0] = 1; ins[1].shape[0] = 1; ins[2].shape[0] = 1; outs[0].shape[0] = 1;
+  if (aether_session_run(s, ins, 10, outs, 1) != AETHER_OK) return 4;
+  int r2 = out[0];
+
+  /* Run 3: Batched Decode T=3, B=3 on SAME .so */
+  for (int b = 0; b < 3; ++b) { tok[b] = 10 + b; pos[b] = 2; slot[b] = b * 16 + 2; ctx[b] = 3; cu[b] = b; }
+  cu[3] = 3;
+  ins[0].shape[0] = 3; ins[1].shape[0] = 3; ins[2].shape[0] = 3;
+  ins[3].shape[0] = 3; ins[4].shape[0] = 3; ins[5].shape[0] = 4; outs[0].shape[0] = 3;
+  if (aether_session_run(s, ins, 10, outs, 1) != AETHER_OK) return 5;
+  printf("DYN_X86_OK %d %d %d %d %d\n", r1, r2, out[0], out[1], out[2]);
+
+  aether_session_destroy(s);
+  for (int i = 0; i < 4; ++i) free(kv[i]);
+  for (int32_t i = 0; i < info.num_weights; ++i) free(wbufs[i]);
+  free(wbufs);
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    runner = tmp_path / "run_dyn_j"
+    clang_bin = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
+    subprocess.run(
+        [
+            clang_bin, "-O2", f"-I{REPO_ROOT / 'runtime' / 'include'}",
+            str(c_src), str(REPO_ROOT / "build" / "runtime" / "libaether_rt.a"),
+            "-ldl", "-lm", "-pthread", "-o", str(runner),
+        ],
+        check=True,
+    )
+    res = subprocess.run([str(runner), str(pkg)], capture_output=True, text=True, check=True)
+    assert "DYN_X86_OK " in res.stdout
+    toks = [int(x) for x in res.stdout.strip().split()[1:]]
+    assert len(toks) == 5 and all(0 <= t < cfg.vocab_size for t in toks)

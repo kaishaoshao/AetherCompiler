@@ -314,3 +314,72 @@ void aether_ptx_mlir_neox_rope_f32(
   ys[i]        = x0 * c - x1 * s;
   ys[i + half] = x1 * c + x0 * s;
 }
+
+// ============================================================================
+// #37: Route H++ GPU Top-1 Argmax (`X[M, V]` FP32 -> `Out[M]` I32)
+// Grid: (M, 1, 1), Block: (256, 1, 1) — 8 warps/row, coalesced f32x4 loads.
+// Eliminates copying [M, 151936] FP32 logits (38.9 MB at B=64) over PCIe!
+// ============================================================================
+static __attribute__((address_space(3))) float g_argmax_vals[8];
+static __attribute__((address_space(3))) int g_argmax_idxs[8];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_argmax_f32_i32(const float *X, i64 ldx, int *Out, i64 M, i64 V) {
+  i64 row = (i64)__nvvm_read_ptx_sreg_ctaid_x();
+  if (row >= M) return;
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int warp = tid >> 5;
+  int lane = tid & 31;
+
+  const float *x_row = X + row * ldx;
+  float best_v = -3.402823466e+38f;
+  int best_i = 0;
+
+  i64 v_vec = (V & ~(i64)3);
+  for (i64 v = (i64)tid * 4; v < v_vec; v += 1024) {
+    f32x4 x4 = *(const f32x4 *)(x_row + v);
+    if (x4.x > best_v) { best_v = x4.x; best_i = (int)(v); }
+    if (x4.y > best_v) { best_v = x4.y; best_i = (int)(v + 1); }
+    if (x4.z > best_v) { best_v = x4.z; best_i = (int)(v + 2); }
+    if (x4.w > best_v) { best_v = x4.w; best_i = (int)(v + 3); }
+  }
+  for (i64 v = v_vec + (i64)tid; v < V; v += 256) {
+    float xv = x_row[v];
+    if (xv > best_v) { best_v = xv; best_i = (int)v; }
+  }
+
+  // Warp-level butterfly argmax reduction (ties broken by smaller index!)
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = ptx_shfl_bfly_f32(best_v, off);
+    int oi;
+    __asm__ volatile("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;"
+                     : "=r"(oi) : "r"(best_i), "r"(off));
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  if (lane == 0) {
+    g_argmax_vals[warp] = best_v;
+    g_argmax_idxs[warp] = best_i;
+  }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  if (warp == 0) {
+    float wv = (lane < 8) ? g_argmax_vals[lane] : -3.402823466e+38f;
+    int wi = (lane < 8) ? g_argmax_idxs[lane] : 0;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      float ov = ptx_shfl_bfly_f32(wv, off);
+      int oi;
+      __asm__ volatile("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;"
+                       : "=r"(oi) : "r"(wi), "r"(off));
+      if (ov > wv || (ov == wv && oi < wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (lane == 0) Out[row] = wi;
+  }
+}

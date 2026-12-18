@@ -211,6 +211,8 @@ def compile_midend_to_cuda(
     m_f8q = re.search(r"aether\.outlined_cuda_fused_fp8_qkv_calls\s*=\s*(\d+)", res_cuda.stdout)
     abi["outlined_cuda_embed_calls"] = int(m_emb.group(1)) if m_emb else 0
     abi["outlined_cuda_rope_calls"] = int(m_rop.group(1)) if m_rop else 0
+    m_arg = re.search(r"aether\.outlined_cuda_argmax_calls\s*=\s*(\d+)", res_cuda.stdout)
+    abi["outlined_cuda_argmax_calls"] = int(m_arg.group(1)) if m_arg else 0
     abi["outlined_cuda_fused_fp8_gate_up_swiglu_calls"] = int(m_f8m.group(1)) if m_f8m else 0
     abi["outlined_cuda_fused_fp8_qkv_calls"] = int(m_f8q.group(1)) if m_f8q else 0
     abi["cuda_full_graph"] = cuda_full_graph
