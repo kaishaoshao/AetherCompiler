@@ -144,15 +144,21 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
         check=True,
     )
     ptx = ptx_out.read_text(encoding="utf-8")
-    assert ptx.count(".visible .entry ") == 42
+    assert ptx.count(".visible .entry ") == 48
     for sym in (
         "aether_ptx_mlir_paged_attention_bf16_gqa128",
         "aether_ptx_gemm_fp8_mma_m64n32_f32in",
         "aether_ptx_gemm_fp8_mma_m64n16_swiglu_f32in",
         "aether_ptx_rmsnorm_d128_warp_f32",
         "aether_ptx_add_rmsnorm_out_f32_fp8",
+        "aether_ptx_fused_qk_norm_rope_kv_write",
+        "aether_ptx_reduce_splitk_add_rmsnorm_out_f32_fp8",
+        "aether_ptx_gemm_bf16_mma_m64_argmax",
+        "aether_ptx_reduce_argmax_f32_i32",
+        "aether_ptx_grouped_gemm_f32",
+        "aether_ptx_grouped_gemv_bf16_f32",
     ):
-        assert sym in ptx, f"Missing Blackwell B=64 optimized kernel {sym}"
+        assert sym in ptx, f"Missing Blackwell B=64 / MoE optimized kernel {sym}"
     # Verify ZERO local stack frame spills across all 42 PTX 8.5 kernels
     spills = [
         seg.splitlines()[0].split("(")[0].strip()
@@ -224,3 +230,46 @@ def test_mlir_compiler_horizontal_mlp_and_add_rmsnorm_fusion(tmp_path: Path):
     assert "call @aether_cuda_fused_gate_up_swiglu_f32(" in ir
     assert "call @aether_cuda_add_rmsnorm_f32(" in ir
     assert "aether.cuda_full_graph = true" in ir
+
+
+@pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT), reason="Requires LLVM-19 and aether-opt")
+def test_mlir_compiler_moe_grouped_matmul_cuda_outlining(tmp_path: Path):
+    """Prove 3-layer compilation of sparse 3D MoE `aether.grouped_matmul` lowers cleanly
+    to 100% GPU-outlined `@aether_cuda_grouped_matmul_i32_f32` calls with zero CPU fallback."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, SymbolicDim, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    from midend.run_midend import compile_aetherbc_to_midend
+    from backends.cuda.compile_cuda import compile_midend_to_cuda
+
+    dev = DeviceRef.CPU(0)
+    M = SymbolicDim("M")
+    wg = Weight("moe.w_gate", DType.f32, [8, 64, 32], device=dev)
+    wu = Weight("moe.w_up", DType.f32, [8, 64, 32], device=dev)
+    wd = Weight("moe.w_down", DType.f32, [8, 32, 64], device=dev)
+    with Graph(
+        "moe_cuda_unit",
+        [TensorType(DType.f32, [M, 64], device=dev), TensorType(DType.i32, [9], device=dev)],
+    ) as g:
+        ops.assume(M, "le", 32)
+        x, off = g.inputs
+        gate = ops.grouped_matmul(x, g.add_weight(wg), off)
+        up = ops.grouped_matmul(x, g.add_weight(wu), off)
+        act = ops.silu(gate) * up
+        out = ops.grouped_matmul(act, g.add_weight(wd), off)
+        g.output(out)
+
+    bc = tmp_path / "moe_unit.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc, opt_pipeline=True)
+    mid = compile_aetherbc_to_midend(bc, tmp_path / "mid", fuse=True, static_plan=True)
+    abi = compile_midend_to_cuda(
+        mid["midend_manifest_path"], tmp_path / "cu",
+        fuse_horizontal_mlp=True, fuse_horizontal_qkv=True, fuse_add_rmsnorm=True,
+    )
+    assert abi["cuda_full_graph"] is True
+    assert abi["cuda_remaining_cpu_ops"] == 0
+    assert abi["outlined_cuda_grouped_matmul_calls"] == 3
+    ir = (tmp_path / "cu" / "moe_unit.cuda.mlir").read_text(encoding="utf-8")
+    assert ir.count("call @aether_cuda_grouped_matmul_i32_f32(") == 3
+    assert "call @aether_cuda_swiglu_f32(" in ir
+    assert "linalg.fill" not in ir

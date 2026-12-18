@@ -368,6 +368,7 @@ struct LowerGroupedMatmulOp : public OpConversionPattern<aether::GroupedMatmulOp
               });
           lb.create<scf::YieldOp>(lloc, ifOp.getResults());
         });
+    loop->setAttr("aether.semantic_op", rewriter.getStringAttr("grouped_matmul"));
 
     rewriter.replaceOp(op, loop.getResults());
     return success();

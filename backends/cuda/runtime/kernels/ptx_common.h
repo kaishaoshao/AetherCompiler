@@ -19,6 +19,7 @@ typedef long long i64;
 typedef unsigned long long u64;
 typedef unsigned int u32;
 typedef unsigned char u8;
+typedef float f32x2 __attribute__((ext_vector_type(2)));
 
 static inline float ptx_ex2_f32(float x) {
   float r;

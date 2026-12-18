@@ -72,6 +72,12 @@ struct ArgmaxCUDAMatch {
   Operation *trailingStore = nullptr;
 };
 
+struct GroupedMatmulCUDAMatch {
+  scf::ForOp loop;
+  Value lhs, rhs, offsets, outBuf;
+  bool isI64Offsets = false;
+};
+
 struct NeoXRoPECUDAMatch {
   scf::ForOp rootLoop;
   Value xVal, posVal, outBuf;
@@ -101,6 +107,7 @@ std::optional<PagedAttnCUDAMatch> matchPagedAttnLoop(scf::ForOp loop);
 std::optional<EmbedCUDAMatch> matchEmbeddingOp(linalg::GenericOp gen);
 std::optional<NeoXRoPECUDAMatch> matchNeoXRoPELoop(scf::ForOp loop);
 std::optional<ArgmaxCUDAMatch> matchArgmaxLoop(scf::ForOp loop);
+std::optional<GroupedMatmulCUDAMatch> matchGroupedMatmulLoop(scf::ForOp loop);
 void eraseDeadWritersOf(Block *blk, Value buf, Operation *stopBefore, IRRewriter &rw);
 
 struct CUDAFusionCounts {

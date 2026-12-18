@@ -293,7 +293,9 @@ static void launch_fp8_b128_impl(const MR2DF32 *A, const MR2DI8 *QW,
                                             128, 1, 1, 0, g_cuda.stream, ps, NULL);
         if (rc != 0) cuda_die("cuLaunchKernel(fp8_mma_64_sk)", rc);
         void *pr[11] = {&dSk, &dC, &dNull, &dNull, &M, &N, &n0, &n1, &split_k, &mode, &beta_zero};
-        rc = g_cuda.cuLaunchKernel(g_cuda.fn_reduce_splitk, (unsigned int)((M * N + 255) / 256), 1, 1,
+        unsigned int rgx = (((M * N) & 3) == 0) ? (unsigned int)(((M * N) / 4 + 255) / 256)
+                                                : (unsigned int)((M * N + 255) / 256);
+        rc = g_cuda.cuLaunchKernel(g_cuda.fn_reduce_splitk, rgx, 1, 1,
                                    256, 1, 1, 0, g_cuda.stream, pr, NULL);
         if (rc != 0) cuda_die("cuLaunchKernel(reduce_splitk)", rc);
       } else {
@@ -810,7 +812,7 @@ void _mlir_ciface_aether_cuda_paged_attention_f32(const MR3DF32 *Q, const MR4DF3
                       &bs, &scale, &is_causal};
       rc = g_cuda.cuLaunchKernel(g_cuda.fn_mlir_paged_attn_bf16_gqa128,
                                  (unsigned int)num_tok, (unsigned int)n_kv, 1,
-                                 32, 8, 1, 0, g_cuda.stream, pg, NULL);
+                                 32, 4, 1, 0, g_cuda.stream, pg, NULL);
     } else {
       CUfunction fn_a = (g_cuda.keep_kv_resident && g_cuda.use_kv_bf16)
                             ? g_cuda.fn_mlir_paged_attn_bf16
@@ -1075,3 +1077,126 @@ void memrefCopy(int64_t elemSize, AetherUnrankedMemRef *src, AetherUnrankedMemRe
 }
 
 
+
+
+/* ============================================================================
+ * Sparse 3D MoE Grouped Matmul Runtime ABI (`aether.grouped_matmul`)
+ *   Supports both resident BF16 (`AETHER_CUDA_MOE_BF16=1`, [E,N,K] coalesced)
+ *   and general FP32 ([E,K,N]) with O(1) empty-expert skip on GPU!
+ * ============================================================================ */
+static CUdeviceptr get_or_pack_bf16_enk(const float *W_ekn, int64_t E, int64_t K, int64_t N) {
+  int64_t EN = E * N;
+  for (int i = 0; i < 64; ++i) {
+    if (g_bf16_packed[i].host_w == W_ekn && g_bf16_packed[i].K == K &&
+        g_bf16_packed[i].N == EN && g_bf16_packed[i].dW_bf16_nk) {
+      return g_bf16_packed[i].dW_bf16_nk;
+    }
+  }
+  size_t szW = (size_t)E * (size_t)N * (size_t)K * sizeof(uint16_t);
+  uint16_t *w_enk = (uint16_t *)malloc(szW);
+  if (!w_enk) cuda_die("malloc(bf16_enk_pack)", -1);
+  for (int64_t e = 0; e < E; ++e) {
+    const float *src_e = W_ekn + e * K * N;
+    uint16_t *dst_e = w_enk + e * N * K;
+    for (int64_t k = 0; k < K; ++k) {
+      const float *sr = src_e + k * N;
+      for (int64_t n = 0; n < N; ++n) {
+        dst_e[n * K + k] = host_f32_to_bf16_rn(sr[n]);
+      }
+    }
+  }
+  CUdeviceptr dW = 0;
+  CUresult rc = g_cuda.cuMemAlloc(&dW, szW);
+  if (rc != 0) cuda_die("cuMemAlloc(bf16_enk)", rc);
+  g_cuda.cuMemcpyHtoD(dW, w_enk, szW);
+  g_cuda.stats.htod_ops++;
+  g_cuda.stats.htod_bytes += szW;
+  free(w_enk);
+  int slot = g_bf16_packed_next++ % 64;
+  if (g_bf16_packed[slot].dW_bf16_nk) g_cuda.cuMemFree(g_bf16_packed[slot].dW_bf16_nk);
+  g_bf16_packed[slot].host_w = W_ekn;
+  g_bf16_packed[slot].K = K;
+  g_bf16_packed[slot].N = EN;
+  g_bf16_packed[slot].dW_bf16_nk = dW;
+  return dW;
+}
+
+static void launch_grouped_matmul_impl(
+    const MR2DF32 *X, const MR3DF32 *W,
+    const void *off_ptr, int64_t off_len, int is_i64,
+    const MR2DF32 *Y) {
+  cuda_ensure_init();
+  const float *x_ptr = X->aligned + X->offset;
+  const float *w_ptr = W->aligned + W->offset;
+  float *y_ptr = Y->aligned + Y->offset;
+
+  int64_t M = X->sizes[0], K = X->sizes[1];
+  int64_t E = W->sizes[0], N = W->sizes[2];
+  int64_t ldx = X->strides[0], ldy = Y->strides[0];
+  int64_t w_se = W->strides[0], w_sk = W->strides[1];
+  size_t szX = (size_t)(M * K) * sizeof(float);
+  size_t szW = (size_t)E * (size_t)K * (size_t)N * sizeof(float);
+  size_t szO = (size_t)off_len * (is_i64 ? sizeof(int64_t) : sizeof(int32_t));
+  size_t szY = (size_t)(M * N) * sizeof(float);
+
+  const char *env_bf16 = getenv("AETHER_CUDA_MOE_BF16");
+  int use_bf16 = (env_bf16 && env_bf16[0] == '1' && (K % 8 == 0) &&
+                  ldx == K && ldy == N && w_se == K * N && w_sk == N);
+  unsigned int gx = (unsigned int)((N + 7) / 8);
+  unsigned int gy = (unsigned int)E;
+
+  if (g_cuda.step_active) {
+    CUdeviceptr dX = resident_resolve_input(x_ptr, szX, 0, 0);
+    CUdeviceptr dOff = resident_resolve_input(off_ptr, szO, 0, 0);
+    CUdeviceptr dY = resident_resolve_output(y_ptr, szY, 0);
+    CUresult rc;
+    if (use_bf16) {
+      CUdeviceptr dW_bf16 = get_or_pack_bf16_enk(w_ptr, E, K, N);
+      void *p[10] = {&dX, &ldx, &dW_bf16, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
+      rc = g_cuda.cuLaunchKernel(g_cuda.fn_grouped_gemv_bf16_f32, gx, gy, 1, 32, 8, 1, 0, g_cuda.stream, p, NULL);
+    } else {
+      CUdeviceptr dW = resident_resolve_input(w_ptr, szW, 1, 0);
+      void *p[12] = {&dX, &ldx, &dW, &w_se, &w_sk, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
+      rc = g_cuda.cuLaunchKernel(g_cuda.fn_grouped_gemm_f32, gx, gy, 1, 32, 8, 1, 0, g_cuda.stream, p, NULL);
+    }
+    if (rc != 0) cuda_die("cuLaunchKernel(grouped_matmul_res)", rc);
+    g_cuda.stats.launch_count++;
+    return;
+  }
+
+  CUdeviceptr dX = 0, dOff = 0, dY = 0;
+  g_cuda.cuMemAlloc(&dX, szX);
+  g_cuda.cuMemAlloc(&dOff, szO);
+  g_cuda.cuMemAlloc(&dY, szY);
+  g_cuda.cuMemcpyHtoD(dX, x_ptr, szX);
+  g_cuda.cuMemcpyHtoD(dOff, off_ptr, szO);
+  CUresult rc;
+  if (use_bf16) {
+    CUdeviceptr dW_bf16 = get_or_pack_bf16_enk(w_ptr, E, K, N);
+    void *p[10] = {&dX, &ldx, &dW_bf16, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
+    rc = g_cuda.cuLaunchKernel(g_cuda.fn_grouped_gemv_bf16_f32, gx, gy, 1, 32, 8, 1, 0, g_cuda.stream, p, NULL);
+  } else {
+    CUdeviceptr dW = 0;
+    g_cuda.cuMemAlloc(&dW, szW);
+    g_cuda.cuMemcpyHtoD(dW, w_ptr, szW);
+    void *p[12] = {&dX, &ldx, &dW, &w_se, &w_sk, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
+    rc = g_cuda.cuLaunchKernel(g_cuda.fn_grouped_gemm_f32, gx, gy, 1, 32, 8, 1, 0, g_cuda.stream, p, NULL);
+    g_cuda.cuCtxSynchronize();
+    g_cuda.cuMemFree(dW);
+  }
+  if (rc != 0) cuda_die("cuLaunchKernel(grouped_matmul)", rc);
+  g_cuda.cuCtxSynchronize();
+  g_cuda.cuMemcpyDtoH(y_ptr, dY, szY);
+  g_cuda.cuMemFree(dX); g_cuda.cuMemFree(dOff); g_cuda.cuMemFree(dY);
+  g_cuda.stats.launch_count++;
+}
+
+void _mlir_ciface_aether_cuda_grouped_matmul_i32_f32(
+    const MR2DF32 *X, const MR3DF32 *W, const MR1DI32 *Off, const MR2DF32 *Y) {
+  launch_grouped_matmul_impl(X, W, Off->aligned + Off->offset, Off->sizes[0], 0, Y);
+}
+
+void _mlir_ciface_aether_cuda_grouped_matmul_i64_f32(
+    const MR2DF32 *X, const MR3DF32 *W, const MR1DI64 *Off, const MR2DF32 *Y) {
+  launch_grouped_matmul_impl(X, W, Off->aligned + Off->offset, Off->sizes[0], 1, Y);
+}

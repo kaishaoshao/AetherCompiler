@@ -71,12 +71,13 @@ struct FuncWork {
   SmallVector<EmbedCUDAMatch> embedOps;
   SmallVector<NeoXRoPECUDAMatch> ropeOps;
   SmallVector<ArgmaxCUDAMatch> argmaxOps;
+  SmallVector<GroupedMatmulCUDAMatch> groupedMmOps;
 
   bool empty() const {
     return fp32Ops.empty() && fp8Ops.empty() && rmsOps.empty() && rms3DOps.empty() &&
            softmaxOps.empty() && ewiseOps.empty() && flashOps.empty() &&
            pagedKvOps.empty() && pagedAttnOps.empty() && embedOps.empty() &&
-           ropeOps.empty() && argmaxOps.empty();
+           ropeOps.empty() && argmaxOps.empty() && groupedMmOps.empty();
   }
 };
 
@@ -86,6 +87,7 @@ struct NeededExternFlags {
   bool silu = false, swiglu = false, add = false, mul = false;
   bool sm = false, flash = false, argmax = false;
   bool embedI32 = false, embedI64 = false, ropeI32 = false, ropeI64 = false;
+  bool groupedMmI32 = false, groupedMmI64 = false;
 };
 
 static void classifyLinalgOpForCUDA(linalg::LinalgOp op, int64_t minElems, FuncWork &w) {
@@ -95,6 +97,10 @@ static void classifyLinalgOpForCUDA(linalg::LinalgOp op, int64_t minElems, FuncW
       isGemm = is2DContractionGeneric(gen);
   }
   if (isGemm) {
+    for (Operation *p = op->getParentOp(); p && !isa<func::FuncOp>(p); p = p->getParentOp()) {
+      if (auto sem = p->getAttrOfType<StringAttr>("aether.semantic_op"))
+        if (sem.getValue() == "grouped_matmul") return;
+    }
     auto aTy = dyn_cast<MemRefType>(op.getDpsInputs()[0].getType());
     auto bTy = dyn_cast<MemRefType>(op.getDpsInputs()[1].getType());
     auto cTy = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
@@ -145,6 +151,7 @@ static void collectFuncOutlineWork(func::FuncOp funcOp, int64_t minElems,
     if (auto pa = matchPagedAttnLoop(loop)) { w.pagedAttnOps.push_back(*pa); return; }
     if (auto rp = matchNeoXRoPELoop(loop)) { w.ropeOps.push_back(*rp); return; }
     if (auto am = matchArgmaxLoop(loop)) { w.argmaxOps.push_back(*am); return; }
+    if (auto gm = matchGroupedMatmulLoop(loop)) { w.groupedMmOps.push_back(*gm); return; }
   });
   funcOp.walk([&](scf::IfOp ifOp) {
     if (auto kv = matchPagedKVWriteOp(ifOp.getOperation())) w.pagedKvOps.push_back(*kv);
@@ -165,6 +172,7 @@ static void collectFuncOutlineWork(func::FuncOp funcOp, int64_t minElems,
   f.argmax |= !w.argmaxOps.empty();
   for (auto &em : w.embedOps) { if (em.isI64) f.embedI64 = true; else f.embedI32 = true; }
   for (auto &rp : w.ropeOps) { if (rp.isI64) f.ropeI64 = true; else f.ropeI32 = true; }
+  for (auto &gm : w.groupedMmOps) { if (gm.isI64Offsets) f.groupedMmI64 = true; else f.groupedMmI32 = true; }
   for (auto &ew : w.ewiseOps) {
     if (ew.kind == EwiseKind::Silu) f.silu = true;
     else if (ew.kind == EwiseKind::Add) f.add = true;
@@ -190,6 +198,8 @@ static void declareNeededCUDAExterns(
   if (f.ropeI32) ensureDecl("aether_cuda_neox_rope_i32_f32", {t.dynF32_3D, t.dynI32_1D, t.dynF32_3D, t.f32Ty});
   if (f.ropeI64) ensureDecl("aether_cuda_neox_rope_i64_f32", {t.dynF32_3D, t.dynI64_1D, t.dynF32_3D, t.f32Ty});
   if (f.argmax) ensureDecl("aether_cuda_argmax_f32_i32", {t.dynF32_2D, t.dynI32_1D});
+  if (f.groupedMmI32) ensureDecl("aether_cuda_grouped_matmul_i32_f32", {t.dynF32_2D, t.dynF32_3D, t.dynI32_1D, t.dynF32_2D});
+  if (f.groupedMmI64) ensureDecl("aether_cuda_grouped_matmul_i64_f32", {t.dynF32_2D, t.dynF32_3D, t.dynI64_1D, t.dynF32_2D});
   if (f.silu) ensureDecl("aether_cuda_silu_f32", {t.dynF32_2D, t.dynF32_2D});
   if (f.swiglu) ensureDecl("aether_cuda_swiglu_f32", {t.dynF32_2D, t.dynF32_2D, t.dynF32_2D});
   if (f.add) ensureDecl("aether_cuda_add_f32", {t.dynF32_2D, t.dynF32_2D, t.dynF32_2D});
@@ -255,7 +265,7 @@ static int64_t outlineFP32MatmulsAndCleanup(FuncWork &w, IRRewriter &rewriter,
 struct OutlinedOpCounts {
   int64_t n32 = 0, n8 = 0, nRms = 0, nSwi = 0, nSm = 0;
   int64_t nFlash = 0, nPagedKv = 0, nPagedAttn = 0;
-  int64_t nEmbed = 0, nRope = 0, nArgmax = 0;
+  int64_t nEmbed = 0, nRope = 0, nArgmax = 0, nGroupedMm = 0;
 };
 
 static void outlineFP8NormEmbedRopeSoftmaxEwise(FuncWork &w, IRRewriter &rewriter,
@@ -410,6 +420,26 @@ static void outlineAttentionCopiesAndArgmax(
     cnt.nPagedAttn++;
   }
 
+  for (GroupedMatmulCUDAMatch &gm : w.groupedMmOps) {
+    Location loc = gm.loop.getLoc();
+    Operation *zeroInit = findDominantZeroInitBefore(gm.loop, gm.outBuf);
+    rewriter.setInsertionPoint(gm.loop);
+    StringRef sym = gm.isI64Offsets ? "aether_cuda_grouped_matmul_i64_f32"
+                                    : "aether_cuda_grouped_matmul_i32_f32";
+    MemRefType offTy = gm.isI64Offsets ? t.dynI64_1D : t.dynI32_1D;
+    rewriter.create<func::CallOp>(
+        loc, sym, TypeRange{},
+        ValueRange{castIf(rewriter, loc, gm.lhs, t.dynF32_2D),
+                   castIf(rewriter, loc, gm.rhs, t.dynF32_3D),
+                   castIf(rewriter, loc, gm.offsets, offTy),
+                   castIf(rewriter, loc, gm.outBuf, t.dynF32_2D)});
+    if (gm.loop.getNumResults() == 1)
+      rewriter.replaceAllUsesWith(gm.loop.getResult(0), gm.outBuf);
+    rewriter.eraseOp(gm.loop);
+    if (zeroInit && zeroInit->getBlock()) rewriter.eraseOp(zeroInit);
+    cnt.nGroupedMm++;
+  }
+
   auto outlineRankCopies = [&](int rank, MemRefType ty, StringRef sym) {
     SmallVector<memref::CopyOp, 4> copies;
     w.funcOp.walk([&](memref::CopyOp cp) {
@@ -457,11 +487,12 @@ static void annotateOutlinedCUDAAttrs(func::FuncOp funcOp, IRRewriter &rewriter,
                                       const OutlinedOpCounts &cnt,
                                       const CUDAFusionCounts &fc) {
   int64_t total = fc.n32 + fc.n8 + fc.nRms + fc.nSwi + cnt.nSm + cnt.nFlash +
-                  cnt.nPagedKv + cnt.nPagedAttn + cnt.nEmbed + cnt.nRope + cnt.nArgmax +
+                  cnt.nPagedKv + cnt.nPagedAttn + cnt.nEmbed + cnt.nRope + cnt.nArgmax + cnt.nGroupedMm +
                   fc.nFusedGateUp + fc.nFusedAddRms + fc.nFusedFp8GateUp + fc.nFusedFp8Qkv;
   funcOp->setAttr("aether.outlined_cuda_embed_calls", rewriter.getI64IntegerAttr(cnt.nEmbed));
   funcOp->setAttr("aether.outlined_cuda_rope_calls", rewriter.getI64IntegerAttr(cnt.nRope));
   funcOp->setAttr("aether.outlined_cuda_argmax_calls", rewriter.getI64IntegerAttr(cnt.nArgmax));
+  funcOp->setAttr("aether.outlined_cuda_grouped_matmul_calls", rewriter.getI64IntegerAttr(cnt.nGroupedMm));
   funcOp->setAttr("aether.outlined_cuda_fused_fp8_gate_up_swiglu_calls", rewriter.getI64IntegerAttr(fc.nFusedFp8GateUp));
   funcOp->setAttr("aether.outlined_cuda_fused_fp8_qkv_calls", rewriter.getI64IntegerAttr(fc.nFusedFp8Qkv));
   funcOp->setAttr("aether.outlined_cuda_calls", rewriter.getI64IntegerAttr(total));
@@ -496,7 +527,7 @@ struct AetherOutlineCUDAKernelsPass
     NeededExternFlags flags;
     mod.walk([&](func::FuncOp funcOp) {
       if (funcOp.isExternal() || funcOp.getBody().empty()) return;
-      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
+      FuncWork w{funcOp, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
       collectFuncOutlineWork(funcOp, minElems, w, flags);
       if (!w.empty()) workList.push_back(std::move(w));
     });

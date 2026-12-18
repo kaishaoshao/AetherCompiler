@@ -205,18 +205,20 @@ def test_llvm_style_multilevel_directory_layout():
 
 
 def test_refactored_complexity_hotspots_stay_bounded():
-    """Ensure the 6 refactored complexity hotspots never regress back to CC > 45."""
+    """Ensure ZERO functions across the entire repo exceed CC > 80 and all 8 refactored hotspots stay bounded."""
     from tools.complexity_audit import audit_repository
 
     rep = audit_repository(REPO_ROOT)
-    assert rep["top_cc_hotspots"][0]["cc"] <= 115, f"Repo max CC regressed: {rep['top_cc_hotspots'][0]}"
+    assert rep["top_cc_hotspots"][0]["cc"] <= 80, f"Repo max CC regressed above 80: {rep['top_cc_hotspots'][0]}"
     guarded_files = {
         "compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp": 45,
         "compiler/lib/Backends/CUDA/CUDAHorizontalFusion.cpp": 40,
         "compiler/lib/Midend/Transforms/AetherStaticMemoryPlan.cpp": 40,
+        "compiler/lib/Backends/NPU/AetherEmitNPUCmdStream.cpp": 45,
         "python/aether/importers/onnx_importer.py": 35,
         "python/aether/importers/torch_export.py": 35,
         "python/aether/interpreter/engine.py": 35,
+        "python/aether/interpreter/torch_backend.py": 35,
     }
     for h in rep["top_cc_hotspots"]:
         lim = guarded_files.get(h["file"])

@@ -821,9 +821,9 @@ void aether_ptx_mlir_paged_attention_bf16(
 //   - Grid: (num_tokens, n_kv, 1), Block: (32, 8, 1) -> 512 CTAs at B=64, 2x less KV HBM traffic!
 //   - Contiguous per-warp KV block slicing -> zero inner integer div & zero per-token bt[] loads!
 // ============================================================================
-__attribute__((address_space(3))) static float g_gqaM[8][4];
-__attribute__((address_space(3))) static float g_gqaL[8][4];
-__attribute__((address_space(3), aligned(16))) static float g_gqaO[8][4][128];
+__attribute__((address_space(3))) static float g_gqaM[4][4];
+__attribute__((address_space(3))) static float g_gqaL[4][4];
+__attribute__((address_space(3), aligned(16))) static float g_gqaO[4][4][128];
 
 __attribute__((nvptx_kernel))
 void aether_ptx_mlir_paged_attention_bf16_gqa128(
@@ -866,7 +866,7 @@ void aether_ptx_mlir_paged_attention_bf16_gqa128(
   const int *bt = block_tables + (i64)seq * bt_sr;
 
   float scale_l2 = scale * 1.4426950408889634f;
-  int chunk = (max_k + 7) >> 3;
+  int chunk = (max_k + 3) >> 2;
   int p0 = wy * chunk;
   int p1 = p0 + chunk;
   if (p1 > max_k) p1 = max_k;
@@ -875,6 +875,8 @@ void aether_ptx_mlir_paged_attention_bf16_gqa128(
   if (gqa == 2) {
     f32x4 q0 = *(const f32x4 *)(Q + (i64)tok * q_st + (i64)(h_base + 0) * q_sh + d4);
     f32x4 q1 = *(const f32x4 *)(Q + (i64)tok * q_st + (i64)(h_base + 1) * q_sh + d4);
+    q0.x *= scale_l2; q0.y *= scale_l2; q0.z *= scale_l2; q0.w *= scale_l2;
+    q1.x *= scale_l2; q1.y *= scale_l2; q1.z *= scale_l2; q1.w *= scale_l2;
     f32x4 o0 = {0.0f, 0.0f, 0.0f, 0.0f};
     f32x4 o1 = {0.0f, 0.0f, 0.0f, 0.0f};
     float m0 = -1.0e30f, l0 = 0.0f;
@@ -893,24 +895,72 @@ void aether_ptx_mlir_paged_attention_bf16_gqa128(
 
       const u16 *kp = K_cache + (i64)pb * kc_sb + (i64)bo * kc_so + (i64)kv_h * kc_sh + d4;
       const u16 *vp = V_cache + (i64)pb * vc_sb + (i64)bo * vc_so + (i64)kv_h * vc_sh + d4;
-      for (int st = 0; st < steps; ++st) {
+      int st = 0;
+      if (steps >= 2) {
+        // Software-pipelined 2-token K/V prefetch: overlap next-pair HBM loads with warp shfl + ex2!
+        u32x2 kr0 = *(const u32x2 *)kp;
+        u32x2 kr1 = *(const u32x2 *)(kp + kc_so);
+        u32x2 vr0 = *(const u32x2 *)vp;
+        u32x2 vr1 = *(const u32x2 *)(vp + vc_so);
+        kp += kc_so * 2;
+        vp += vc_so * 2;
+        for (; st + 1 < steps; st += 2) {
+          u32x2 nkr0 = kr0, nkr1 = kr1, nvr0 = vr0, nvr1 = vr1;
+          if (st + 3 < steps) {
+            nkr0 = *(const u32x2 *)kp;
+            nkr1 = *(const u32x2 *)(kp + kc_so);
+            nvr0 = *(const u32x2 *)vp;
+            nvr1 = *(const u32x2 *)(vp + vc_so);
+            kp += kc_so * 2;
+            vp += vc_so * 2;
+          }
+          f32x4 kv0 = ptx_bf16x4_to_f32x4(kr0);
+          f32x4 kv1 = ptx_bf16x4_to_f32x4(kr1);
+          float s00 = ptx_warp_reduce_sum(q0.x * kv0.x + q0.y * kv0.y + q0.z * kv0.z + q0.w * kv0.w);
+          float s01 = ptx_warp_reduce_sum(q0.x * kv1.x + q0.y * kv1.y + q0.z * kv1.z + q0.w * kv1.w);
+          float s10 = ptx_warp_reduce_sum(q1.x * kv0.x + q1.y * kv0.y + q1.z * kv0.z + q1.w * kv0.w);
+          float s11 = ptx_warp_reduce_sum(q1.x * kv1.x + q1.y * kv1.y + q1.z * kv1.z + q1.w * kv1.w);
+
+          f32x4 vv0 = ptx_bf16x4_to_f32x4(vr0);
+          f32x4 vv1 = ptx_bf16x4_to_f32x4(vr1);
+
+          float m0t = (s00 > s01) ? s00 : s01;
+          float m0n = (m0t > m0) ? m0t : m0;
+          float a0 = (l0 > 0.0f) ? ptx_ex2_f32(m0 - m0n) : 0.0f;
+          float e00 = ptx_ex2_f32(s00 - m0n);
+          float e01 = ptx_ex2_f32(s01 - m0n);
+          l0 = l0 * a0 + e00 + e01; m0 = m0n;
+          o0.x = o0.x * a0 + e00 * vv0.x + e01 * vv1.x;
+          o0.y = o0.y * a0 + e00 * vv0.y + e01 * vv1.y;
+          o0.z = o0.z * a0 + e00 * vv0.z + e01 * vv1.z;
+          o0.w = o0.w * a0 + e00 * vv0.w + e01 * vv1.w;
+
+          float m1t = (s10 > s11) ? s10 : s11;
+          float m1n = (m1t > m1) ? m1t : m1;
+          float a1 = (l1 > 0.0f) ? ptx_ex2_f32(m1 - m1n) : 0.0f;
+          float e10 = ptx_ex2_f32(s10 - m1n);
+          float e11 = ptx_ex2_f32(s11 - m1n);
+          l1 = l1 * a1 + e10 + e11; m1 = m1n;
+          o1.x = o1.x * a1 + e10 * vv0.x + e11 * vv1.x;
+          o1.y = o1.y * a1 + e10 * vv0.y + e11 * vv1.y;
+          o1.z = o1.z * a1 + e10 * vv0.z + e11 * vv1.z;
+          o1.w = o1.w * a1 + e10 * vv0.w + e11 * vv1.w;
+
+          kr0 = nkr0; kr1 = nkr1; vr0 = nvr0; vr1 = nvr1;
+        }
+      }
+      for (; st < steps; ++st) {
         f32x4 kv = ptx_bf16x4_to_f32x4(*(const u32x2 *)kp);
         f32x4 vv = ptx_bf16x4_to_f32x4(*(const u32x2 *)vp);
-        kp += kc_so;
-        vp += vc_so;
-
-        float d0 = q0.x * kv.x + q0.y * kv.y + q0.z * kv.z + q0.w * kv.w;
-        float d1 = q1.x * kv.x + q1.y * kv.y + q1.z * kv.z + q1.w * kv.w;
-        float s0 = ptx_warp_reduce_sum(d0) * scale_l2;
-        float s1 = ptx_warp_reduce_sum(d1) * scale_l2;
-
+        kp += kc_so; vp += vc_so;
+        float s0 = ptx_warp_reduce_sum(q0.x * kv.x + q0.y * kv.y + q0.z * kv.z + q0.w * kv.w);
+        float s1 = ptx_warp_reduce_sum(q1.x * kv.x + q1.y * kv.y + q1.z * kv.z + q1.w * kv.w);
         float m0n = (s0 > m0) ? s0 : m0;
         float a0 = (l0 > 0.0f) ? ptx_ex2_f32(m0 - m0n) : 0.0f;
         float e0 = ptx_ex2_f32(s0 - m0n);
         l0 = l0 * a0 + e0; m0 = m0n;
         o0.x = o0.x * a0 + e0 * vv.x; o0.y = o0.y * a0 + e0 * vv.y;
         o0.z = o0.z * a0 + e0 * vv.z; o0.w = o0.w * a0 + e0 * vv.w;
-
         float m1n = (s1 > m1) ? s1 : m1;
         float a1 = (l1 > 0.0f) ? ptx_ex2_f32(m1 - m1n) : 0.0f;
         float e1 = ptx_ex2_f32(s1 - m1n);
@@ -969,13 +1019,13 @@ void aether_ptx_mlir_paged_attention_bf16_gqa128(
     int g = wy;
     float mg = -1.0e30f;
     #pragma unroll
-    for (int w = 0; w < 8; ++w) {
+    for (int w = 0; w < 4; ++w) {
       if (g_gqaL[w][g] > 0.0f && g_gqaM[w][g] > mg) mg = g_gqaM[w][g];
     }
     float lg = 0.0f;
     f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
-    for (int w = 0; w < 8; ++w) {
+    for (int w = 0; w < 4; ++w) {
       if (g_gqaL[w][g] > 0.0f) {
         float sc = ptx_ex2_f32(g_gqaM[w][g] - mg);
         lg += g_gqaL[w][g] * sc;
@@ -988,5 +1038,101 @@ void aether_ptx_mlir_paged_attention_bf16_gqa128(
     i64 out_off = (i64)tok * o_st + (i64)(h_base + g) * o_sh + d4;
     *(f32x4 *)(O + out_off) = acc;
     if (O_fp8) *(u32 *)(O_fp8 + out_off) = ptx_f32x4_to_fp8x4(acc);
+  }
+}
+
+
+// ============================================================================
+// Kernel 43: Fused Q/K 3D RMSNorm + NeoX RoPE + BF16/F32 Paged KV Write
+//   - Collapses 5 kernels/layer (Q-Norm, K-Norm, Q-RoPE, K-RoPE, KV-Write) -> 1!
+//   - Grid: (num_tokens, n_q + n_kv, 1), Block: (half_hd, 1, 1) [64 threads for hd=128]
+//   - Zero intermediate Q_norm / K_norm / K_rot global memory traffic!
+// ============================================================================
+__attribute__((address_space(3))) static float g_qkSsq[8];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_fused_qk_norm_rope_kv_write(
+    const float *Q_in, i64 q_st, i64 q_sh, const float *Wq,
+    const float *K_in, i64 k_st, i64 k_sh, const float *Wk,
+    const float *V_in, i64 v_st, i64 v_sh,
+    const void *positions, int is_i64,
+    void *K_cache, i64 kc_sb, i64 kc_so, i64 kc_sh,
+    void *V_cache, i64 vc_sb, i64 vc_so, i64 vc_sh,
+    const int *slot_mapping,
+    float *Q_out, i64 qo_st, i64 qo_sh,
+    int num_tokens, int n_q, int n_kv, int block_size, int head_dim,
+    float eps, float rope_theta, int kv_is_bf16) {
+  int t = (int)__nvvm_read_ptx_sreg_ctaid_x();
+  int bh = (int)__nvvm_read_ptx_sreg_ctaid_y();
+  int i = (int)__nvvm_read_ptx_sreg_tid_x();
+  int half = head_dim >> 1;
+  if (t >= num_tokens || bh >= (n_q + n_kv) || i >= half) return;
+
+  int wid = i >> 5;
+  int lane = i & 31;
+  int nwarps = (half + 31) >> 5;
+
+  const float *src;
+  const float *w;
+  int is_q = (bh < n_q);
+  int h = is_q ? bh : (bh - n_q);
+  if (is_q) {
+    src = Q_in + (i64)t * q_st + (i64)h * q_sh;
+    w = Wq;
+  } else {
+    src = K_in + (i64)t * k_st + (i64)h * k_sh;
+    w = Wk;
+  }
+
+  float x0 = src[i];
+  float x1 = src[i + half];
+  float ssq = ptx_warp_reduce_sum(x0 * x0 + x1 * x1);
+  if (lane == 0) g_qkSsq[wid] = ssq;
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  float tot = 0.0f;
+  for (int wi = 0; wi < nwarps; ++wi) tot += g_qkSsq[wi];
+  float inv_rms = ptx_rsqrt_f32(tot / (float)head_dim + eps);
+
+  float n0 = x0 * inv_rms * w[i];
+  float n1 = x1 * inv_rms * w[i + half];
+
+  i64 pos = is_i64 ? ((const i64 *)positions)[t] : (i64)((const int *)positions)[t];
+  float exp_arg = -((float)(2 * i) / (float)head_dim) * ptx_lg2_f32(rope_theta);
+  float angle = (float)pos * ptx_ex2_f32(exp_arg);
+  float c = ptx_cos_f32(angle);
+  float s = ptx_sin_f32(angle);
+  float r0 = n0 * c - n1 * s;
+  float r1 = n1 * c + n0 * s;
+
+  if (is_q) {
+    float *qd = Q_out + (i64)t * qo_st + (i64)h * qo_sh;
+    qd[i] = r0;
+    qd[i + half] = r1;
+  } else {
+    int slot = slot_mapping[t];
+    if (slot < 0) return;
+    int blk = slot / block_size;
+    int off = slot - blk * block_size;
+    const float *vs = V_in + (i64)t * v_st + (i64)h * v_sh;
+    float v0 = vs[i];
+    float v1 = vs[i + half];
+    i64 koff = (i64)blk * kc_sb + (i64)off * kc_so + (i64)h * kc_sh;
+    i64 voff = (i64)blk * vc_sb + (i64)off * vc_so + (i64)h * vc_sh;
+    if (kv_is_bf16) {
+      u16 *kd = (u16 *)K_cache + koff;
+      u16 *vd = (u16 *)V_cache + voff;
+      kd[i] = ptx_f32_to_bf16(r0);
+      kd[i + half] = ptx_f32_to_bf16(r1);
+      vd[i] = ptx_f32_to_bf16(v0);
+      vd[i + half] = ptx_f32_to_bf16(v1);
+    } else {
+      float *kd = (float *)K_cache + koff;
+      float *vd = (float *)V_cache + voff;
+      kd[i] = r0;
+      kd[i + half] = r1;
+      vd[i] = v0;
+      vd[i + half] = v1;
+    }
   }
 }

@@ -499,3 +499,147 @@ void aether_ptx_add_rmsnorm_out_f32_fp8(
     if (fr) fr[d] = ptx_f32_to_fp8_e4m3_rn(y);
   }
 }
+
+
+// ============================================================================
+// #44: Fused Split-K Reduction + Residual Add + RMSNorm + Optional FP8 Output
+//   - Collapses reduce_splitk(Partial[split_k, M, D]) + add_rmsnorm_out_f32_fp8
+//     into ONE single zero-spill kernel, eliminating 56 kernel launches & 56
+//     intermediate D-width global memory round-trips per 28L decode step!
+//   - Single-pass register-cached f32x4 fast path for D=1024.
+//   Grid: (M, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_reduce_splitk_add_rmsnorm_out_f32_fp8(
+    const float *Partial, const float *Res, const float *W,
+    float *Sum, float *Norm, u8 *Norm_fp8,
+    i64 M, i64 D, int split_k, float eps) {
+  i64 row = (i64)__nvvm_read_ptx_sreg_ctaid_x();
+  if (row >= M) return;
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  i64 stride = M * D;
+  const float *rr = Res + row * D;
+  float *sr = Sum + row * D;
+  float *nr = Norm + row * D;
+  u8 *fr = Norm_fp8 ? (Norm_fp8 + row * D) : (u8 *)0;
+
+  if (D == 1024) {
+    i64 base = row * 1024 + tid * 4;
+    f32x4 acc = *(const f32x4 *)(rr + tid * 4);
+    if (split_k == 8) {
+      // Issue all 8 Split-K f32x4 loads in parallel (MLP=8) before reducing!
+      const float *p0 = Partial + base;
+      f32x4 v0 = *(const f32x4 *)(p0 + 0 * stride);
+      f32x4 v1 = *(const f32x4 *)(p0 + 1 * stride);
+      f32x4 v2 = *(const f32x4 *)(p0 + 2 * stride);
+      f32x4 v3 = *(const f32x4 *)(p0 + 3 * stride);
+      f32x4 v4 = *(const f32x4 *)(p0 + 4 * stride);
+      f32x4 v5 = *(const f32x4 *)(p0 + 5 * stride);
+      f32x4 v6 = *(const f32x4 *)(p0 + 6 * stride);
+      f32x4 v7 = *(const f32x4 *)(p0 + 7 * stride);
+      acc.x += (v0.x + v1.x) + (v2.x + v3.x) + (v4.x + v5.x) + (v6.x + v7.x);
+      acc.y += (v0.y + v1.y) + (v2.y + v3.y) + (v4.y + v5.y) + (v6.y + v7.y);
+      acc.z += (v0.z + v1.z) + (v2.z + v3.z) + (v4.z + v5.z) + (v6.z + v7.z);
+      acc.w += (v0.w + v1.w) + (v2.w + v3.w) + (v4.w + v5.w) + (v6.w + v7.w);
+    } else {
+      for (int s = 0; s < split_k; ++s) {
+        f32x4 pv = *(const f32x4 *)(Partial + (i64)s * stride + base);
+        acc.x += pv.x; acc.y += pv.y; acc.z += pv.z; acc.w += pv.w;
+      }
+    }
+    *(f32x4 *)(sr + tid * 4) = acc;
+    float ssq = acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+    ssq = ptx_warp_reduce_sum(ssq);
+    if (lane == 0) g_rmsWarp[wid] = ssq;
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+    float total = (tid < 8) ? g_rmsWarp[tid] : 0.0f;
+    if (wid == 0) {
+      total = ptx_warp_reduce_sum(total);
+      if (lane == 0) g_rmsWarp[0] = ptx_rsqrt_f32(total * (1.0f / 1024.0f) + eps);
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+    float inv_rms = g_rmsWarp[0];
+    f32x4 wv = *(const f32x4 *)(W + tid * 4);
+    f32x4 yv = {acc.x * inv_rms * wv.x, acc.y * inv_rms * wv.y,
+                acc.z * inv_rms * wv.z, acc.w * inv_rms * wv.w};
+    *(f32x4 *)(nr + tid * 4) = yv;
+    if (fr) *(u32 *)(fr + tid * 4) = ptx_f32x4_to_fp8x4(yv);
+    return;
+  }
+
+  float ssq = 0.0f;
+  for (i64 d = tid; d < D; d += 256) {
+    float acc = rr[d];
+    for (int s = 0; s < split_k; ++s) acc += Partial[(i64)s * stride + row * D + d];
+    sr[d] = acc;
+    ssq += acc * acc;
+  }
+  ssq = ptx_warp_reduce_sum(ssq);
+  if (lane == 0) g_rmsWarp[wid] = ssq;
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+  float total = (tid < 8) ? g_rmsWarp[tid] : 0.0f;
+  if (wid == 0) {
+    total = ptx_warp_reduce_sum(total);
+    if (lane == 0) g_rmsWarp[0] = ptx_rsqrt_f32(total / (float)D + eps);
+  }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+  float inv_rms = g_rmsWarp[0];
+  for (i64 d = tid; d < D; d += 256) {
+    float y = sr[d] * inv_rms * W[d];
+    nr[d] = y;
+    if (fr) fr[d] = ptx_f32_to_fp8_e4m3_rn(y);
+  }
+}
+
+
+// ============================================================================
+// #46: 2nd-Stage Block Argmax Reduction (reads tiny M * nblocks pairs in L2!)
+//   Grid: (M, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+__attribute__((address_space(3))) static float g_amRedV[8];
+__attribute__((address_space(3))) static int g_amRedI[8];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_reduce_argmax_f32_i32(
+    const float *BlkVal, const int *BlkIdx, int *Out, i64 M, i64 nblocks) {
+  i64 row = (i64)__nvvm_read_ptx_sreg_ctaid_x();
+  if (row >= M) return;
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  const float *vr = BlkVal + row * nblocks;
+  const int *ir = BlkIdx + row * nblocks;
+
+  float bv = -3.40282347e+38f;
+  int bi = 0;
+  for (i64 b = tid; b < nblocks; b += 256) {
+    float v = vr[b];
+    int idx = ir[b];
+    if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov;
+    int oi;
+    __asm__("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=f"(ov) : "f"(bv), "r"(off));
+    __asm__("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=r"(oi) : "r"(bi), "r"(off));
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0) { g_amRedV[wid] = bv; g_amRedI[wid] = bi; }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+  if (wid == 0) {
+    float v = (lane < 8) ? g_amRedV[lane] : -3.40282347e+38f;
+    int idx = (lane < 8) ? g_amRedI[lane] : 0;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      float ov;
+      int oi;
+      __asm__("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=f"(ov) : "f"(v), "r"(off));
+      __asm__("shfl.sync.bfly.b32 %0, %1, %2, 31, -1;" : "=r"(oi) : "r"(idx), "r"(off));
+      if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+    }
+    if (lane == 0) Out[row] = idx;
+  }
+}

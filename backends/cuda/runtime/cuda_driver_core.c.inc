@@ -171,6 +171,12 @@ typedef struct {
   CUfunction fn_gemm_fp8_mma_m64n16_swiglu_f32in;
   CUfunction fn_rmsnorm_d128_warp;
   CUfunction fn_add_rmsnorm_out_f32_fp8;
+  CUfunction fn_fused_qk_norm_rope_kv_write;
+  CUfunction fn_reduce_splitk_add_rmsnorm_out_f32_fp8;
+  CUfunction fn_gemm_bf16_mma_m64_argmax;
+  CUfunction fn_reduce_argmax_f32_i32;
+  CUfunction fn_grouped_gemm_f32;
+  CUfunction fn_grouped_gemv_bf16_f32;
   CUdeviceptr d_fp8_buf[2];
   size_t d_fp8_buf_cap[2];
   int fp8_buf_cur;
@@ -456,6 +462,12 @@ static void cuda_ensure_init(void) {
   g_cuda.fn_gemm_fp8_mma_m64n16_swiglu_f32in = must_get_fn("aether_ptx_gemm_fp8_mma_m64n16_swiglu_f32in");
   g_cuda.fn_rmsnorm_d128_warp = must_get_fn("aether_ptx_rmsnorm_d128_warp_f32");
   g_cuda.fn_add_rmsnorm_out_f32_fp8 = must_get_fn("aether_ptx_add_rmsnorm_out_f32_fp8");
+  g_cuda.fn_fused_qk_norm_rope_kv_write = must_get_fn("aether_ptx_fused_qk_norm_rope_kv_write");
+  g_cuda.fn_reduce_splitk_add_rmsnorm_out_f32_fp8 = must_get_fn("aether_ptx_reduce_splitk_add_rmsnorm_out_f32_fp8");
+  g_cuda.fn_gemm_bf16_mma_m64_argmax = must_get_fn("aether_ptx_gemm_bf16_mma_m64_argmax");
+  g_cuda.fn_reduce_argmax_f32_i32 = must_get_fn("aether_ptx_reduce_argmax_f32_i32");
+  g_cuda.fn_grouped_gemm_f32 = must_get_fn("aether_ptx_grouped_gemm_f32");
+  g_cuda.fn_grouped_gemv_bf16_f32 = must_get_fn("aether_ptx_grouped_gemv_bf16_f32");
   const char *sk_env = getenv("AETHER_CUDA_SPLITK");
   g_cuda.use_splitk = (sk_env && sk_env[0] == '0') ? 0 : 1;
   const char *kvb_env = getenv("AETHER_CUDA_KV_BF16");

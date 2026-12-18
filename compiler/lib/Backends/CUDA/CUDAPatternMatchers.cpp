@@ -558,6 +558,61 @@ std::optional<ArgmaxCUDAMatch> matchArgmaxLoop(scf::ForOp loop) {
   return ArgmaxCUDAMatch{loop, xBuf, outBuf, trailingStore};
 }
 
+
+std::optional<GroupedMatmulCUDAMatch> matchGroupedMatmulLoop(scf::ForOp loop) {
+  auto sem = loop->getAttrOfType<StringAttr>("aether.semantic_op");
+  if (!sem || sem.getValue() != "grouped_matmul") return std::nullopt;
+
+  linalg::MatmulOp mmOp = nullptr;
+  Value offsetsVal;
+  bool isI64Off = false;
+  loop.getBody()->walk([&](Operation *inner) {
+    if (auto mm = dyn_cast<linalg::MatmulOp>(inner)) {
+      mmOp = mm;
+    } else if (auto ld = dyn_cast<memref::LoadOp>(inner)) {
+      if (!offsetsVal) {
+        auto mt = dyn_cast<MemRefType>(ld.getMemRef().getType());
+        if (mt && mt.getRank() == 1 &&
+            (mt.getElementType().isInteger(32) || mt.getElementType().isInteger(64))) {
+          offsetsVal = ld.getMemRef();
+          isI64Off = mt.getElementType().isInteger(64);
+        }
+      }
+    }
+  });
+  if (!mmOp || !offsetsVal) return std::nullopt;
+
+  auto xSv = mmOp.getDpsInputs()[0].getDefiningOp<memref::SubViewOp>();
+  auto wSv = mmOp.getDpsInputs()[1].getDefiningOp<memref::SubViewOp>();
+  auto ySv = mmOp.getDpsInits()[0].getDefiningOp<memref::SubViewOp>();
+  if (!xSv || !wSv || !ySv) return std::nullopt;
+
+  Value lhs = xSv.getSource();
+  Value rhs = wSv.getSource();
+  Value outBuf = ySv.getSource();
+  for (unsigned idx = 0; idx < loop.getRegionIterArgs().size(); ++idx) {
+    if (outBuf == loop.getRegionIterArgs()[idx]) {
+      outBuf = loop.getInitArgs()[idx];
+      break;
+    }
+  }
+  auto lhsTy = dyn_cast<MemRefType>(lhs.getType());
+  auto rhsTy = dyn_cast<MemRefType>(rhs.getType());
+  auto outTy = dyn_cast<MemRefType>(outBuf.getType());
+  if (!isRowMajorRank2(lhsTy, false) || !isRowMajorRankN(rhsTy, 3, false) ||
+      !isRowMajorRank2(outTy, false))
+    return std::nullopt;
+
+  GroupedMatmulCUDAMatch m;
+  m.loop = loop;
+  m.lhs = lhs;
+  m.rhs = rhs;
+  m.offsets = offsetsVal;
+  m.outBuf = outBuf;
+  m.isI64Offsets = isI64Off;
+  return m;
+}
+
 } // namespace detail
 } // namespace cuda
 } // namespace backends

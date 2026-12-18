@@ -33,7 +33,7 @@
 
 | 维度 | 实测指标与验证结果 |
 | :--- | :--- |
-| **NVIDIA Blackwell (`sm_120`)** | 真实 28L **`Qwen3-0.6B-FP8`** 单一动态 `.so` (`T=?, B=?`)：`B=1` Decode **`1.4300 ms/tok` (`699.3 tok/s` = `109.6%` 官方 `vLLM 0.32.0`)**，65/65 Token 比特级一致；`B=64` **`2.1703 ms/step` (`29,489 tok/s` = `88.6%` vLLM)**；单次 Prefill `2.08 ms`；42 个 PTX 8.5 内核全部 `0 B` Spill |
+| **NVIDIA Blackwell (`sm_120`)** | 真实 28L **`Qwen3-0.6B-FP8`** 单一动态 `.so` (`T=?, B=?`)：`B=1` Decode **`1.3249 ms/tok` (`754.8 tok/s` = `118.3%` 官方 `vLLM 0.32.0`)**，65/65 Token 比特级一致；`B=64` **`1.9105 ms/step` (`33,499.6 tok/s` = `100.6%` vLLM)**；真实 **`Qwen4-35B-A3B`** 256-Expert MoE 稀疏 `grouped_matmul` (`CosSim=1.0000000`) `B=1` **`0.0820 ms/L`**、`B=64` **`1.3399 ms/L` (`1,014.2 GB/s`)**；48 个 PTX 8.5 内核全部 `0 B` Spill |
 | **RISC-V (`RV64GCV` RVV 1.0)** | 零依赖裸机静态 ELF + 手写 RVV 1.0 `4×16` 微核 + 多核 `clone()` 线程池，真实 28L `Qwen3-0.6B-FP8` 在 QEMU 8.2.2 端到端正确续写 |
 | **自研 NPU 双轨验证** | 固定 64-bit `AetherNPU-64 v1.0` ISA + 纯 C99 比特级 ISS（与 x86 对拍 `CosSim > 0.999999`）+ 多核 NoC 周期精确仿真与 DSE |
 | **前沿模型全栈覆盖** | 稠密 LLM / FP8 / W4A16 AWQ / 32E–256E MoE / Whisper / ViT / Mamba SSM / SmolVLM / DeepSeek-V4 / Qwen4-MoE / Kimi-K3，Golden 对拍 `CosSim = 1.000000` |

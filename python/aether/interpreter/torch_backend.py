@@ -210,358 +210,524 @@ class AetherTorchInterpreter:
     def _dispatch(
         self, op: OpRecord, env: dict[str, Any], sym_bindings: dict[str, int]
     ) -> list[Any]:
+        handler = getattr(self, _TORCH_OP_METHODS.get(op.name, ""), None)
+        if handler is None:
+            raise NotImplementedError(f"Unsupported op in AetherTorchInterpreter: {op.name}")
+        return handler(op, [env[a] for a in op.operands], env, sym_bindings)
+
+    def _op_constant_external(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
         import torch
-        import torch.nn.functional as F
+        import torch.nn.functional as F  # noqa: F401
 
-        args = [env[a] for a in op.operands]
+        wname = op.attrs["weight_name"]
+        if wname not in self.weights:
+            raise KeyError(f"External weight '{wname}' not found")
+        w = self.weights[wname]
+        return [w if str(w.device) == self.device else w.to(self.device)]
 
-        if op.name == "aether.constant.external":
-            wname = op.attrs["weight_name"]
-            if wname not in self.weights:
-                raise KeyError(f"External weight '{wname}' not found")
-            w = self.weights[wname]
-            return [w if str(w.device) == self.device else w.to(self.device)]
+    def _op_add(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
 
-        if op.name == "aether.add":
-            assert args[0].shape == args[1].shape, (
-                f"Strict aether.add shape mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
+        assert args[0].shape == args[1].shape, (
+            f"Strict aether.add shape mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
+        )
+        return [args[0] + args[1]]
+
+    def _op_sub(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        assert args[0].shape == args[1].shape
+        return [args[0] - args[1]]
+
+    def _op_mul(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        assert args[0].shape == args[1].shape, (
+            f"Strict aether.mul shape mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
+        )
+        return [args[0] * args[1]]
+
+    def _op_div(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        assert args[0].shape == args[1].shape
+        return [args[0] / args[1]]
+
+    def _op_scale(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [args[0] * float(op.attrs["factor"])]
+
+    def _op_silu(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [F.silu(args[0])]
+
+    def _op_relu(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [F.relu(args[0])]
+
+    def _op_gelu(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [F.gelu(args[0], approximate=str(op.attrs.get("approximate", "none")))]
+
+    def _op_sigmoid(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [torch.sigmoid(args[0])]
+
+    def _op_tanh(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [torch.tanh(args[0])]
+
+    def _op_exp(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [torch.exp(args[0])]
+
+    def _op_sqrt(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [torch.sqrt(args[0])]
+
+    def _op_neg(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [-args[0]]
+
+    def _op_reduce_mean(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [args[0].mean(dim=int(op.attrs["axis"]), keepdim=bool(op.attrs.get("keepdims", True)))]
+
+    def _op_reduce_sum(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [args[0].sum(dim=int(op.attrs["axis"]), keepdim=bool(op.attrs.get("keepdims", True)))]
+
+    def _op_cast(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        res_ty = op.result_types[0]
+        assert isinstance(res_ty, TensorType)
+        cast_map = {
+            "f32": torch.float32,
+            "f16": torch.float16,
+            "bf16": torch.bfloat16,
+            "i64": torch.int64,
+            "i32": torch.int32,
+            "i8": torch.int8,
+            "u8": torch.uint8,
+            "bool": torch.bool,
+        }
+        return [args[0].to(cast_map[res_ty.dtype.value])]
+
+    def _op_matmul(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        assert args[0].ndim == args[1].ndim and args[0].shape[:-2] == args[1].shape[:-2], (
+            f"Strict aether.matmul batch mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
+        )
+        return [torch.matmul(args[0], args[1])]
+
+    def _op_grouped_matmul(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        lhs, rhs, offsets = args[0], args[1], args[2]
+        assert lhs.ndim == 2 and rhs.ndim == 3 and offsets.ndim == 1
+        m_tot, k_dim = lhs.shape
+        n_exp, k_rhs, n_dim = rhs.shape
+        assert k_dim == k_rhs and offsets.shape[0] == n_exp + 1
+        offs = [int(v) for v in offsets.detach().cpu().tolist()]
+        assert offs[0] == 0 and offs[-1] == m_tot, (
+            f"Invalid expert_offsets bounds: first={offs[0]}, last={offs[-1]}, M={m_tot}"
+        )
+        out = torch.empty((m_tot, n_dim), dtype=lhs.dtype, device=lhs.device)
+        for e in range(n_exp):
+            s, t = offs[e], offs[e + 1]
+            assert t >= s, f"expert_offsets must be non-decreasing at expert {e}: {s} -> {t}"
+            if t > s:
+                out[s:t] = torch.matmul(lhs[s:t], rhs[e])
+        return [out]
+
+    def _op_rms_norm(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        x, w = args[0], args[1]
+        eps = float(op.attrs["eps"])
+        xf = x.float()
+        var = xf.pow(2).mean(dim=-1, keepdim=True)
+        out = (xf * torch.rsqrt(var + eps)).to(x.dtype) * w
+        return [out]
+
+    def _op_layer_norm(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        x, w = args[0], args[1]
+        b = args[2] if op.attrs.get("has_bias", False) else None
+        eps = float(op.attrs["eps"])
+        out = F.layer_norm(
+            x.float(),
+            (x.shape[-1],),
+            weight=w.float(),
+            bias=b.float() if b is not None else None,
+            eps=eps,
+        ).to(x.dtype)
+        return [out]
+
+    def _op_conv1d(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        x, w = args[0], args[1]
+        b = args[2] if op.attrs.get("has_bias", False) else None
+        out = F.conv1d(
+            x,
+            w,
+            bias=b,
+            stride=int(op.attrs["stride"]),
+            padding=int(op.attrs["padding"]),
+            dilation=int(op.attrs["dilation"]),
+            groups=int(op.attrs["groups"]),
+        )
+        return [out]
+
+    def _op_conv2d(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        x, w = args[0], args[1]
+        b = args[2] if op.attrs.get("has_bias", False) else None
+        out = F.conv2d(
+            x,
+            w,
+            bias=b,
+            stride=tuple(op.attrs["stride"]),
+            padding=tuple(op.attrs["padding"]),
+            dilation=tuple(op.attrs["dilation"]),
+            groups=int(op.attrs["groups"]),
+        )
+        return [out]
+
+    def _op_quant_dequantize(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        qw, sc = args[0], args[1]
+        zeros = args[2] if op.attrs.get("has_zeros", False) else None
+        res_ty = op.result_types[0]
+        assert isinstance(res_ty, TensorType)
+        dt_map = {
+            "f32": torch.float32,
+            "f16": torch.float16,
+            "bf16": torch.bfloat16,
+        }
+        out = dequantize_reference(
+            qw,
+            sc,
+            zeros,
+            scheme=str(op.attrs["scheme"]),
+            bits=int(op.attrs["bits"]),
+            group_shape=list(op.attrs["group_shape"]),
+            out_dtype=dt_map.get(res_ty.dtype.value, torch.float32),
+        )
+        return [out]
+
+    def _op_softmax(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [F.softmax(args[0].float(), dim=int(op.attrs["axis"])).to(args[0].dtype)]
+
+    def _op_embedding(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [F.embedding(args[0], args[1])]
+
+    def _op_broadcast_to(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        res_ty = op.result_types[0]
+        assert isinstance(res_ty, TensorType)
+        target_shape = tuple(d.evaluate(sym_bindings) for d in res_ty.shape)
+        return [args[0].expand(target_shape)]
+
+    def _op_reshape(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        res_ty = op.result_types[0]
+        assert isinstance(res_ty, TensorType)
+        target_shape = tuple(d.evaluate(sym_bindings) for d in res_ty.shape)
+        return [args[0].reshape(target_shape)]
+
+    def _op_transpose(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [args[0].permute(*op.attrs["perm"]).contiguous()]
+
+    def _op_concat(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        return [torch.cat(args, dim=int(op.attrs["axis"]))]
+
+    def _op_slice(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        axis = int(op.attrs["axis"])
+        start = int(op.attrs["start"])
+        end = int(op.attrs["end"])
+        return [args[0].narrow(axis, start, end - start)]
+
+    def _op_collective_all_reduce(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        rop = str(op.attrs.get("reduce_op", "sum"))
+        stacked = torch.stack(args, dim=0)
+        if rop == "sum":
+            reduced = stacked.sum(dim=0)
+        elif rop == "mean":
+            reduced = stacked.mean(dim=0)
+        elif rop == "max":
+            reduced = stacked.max(dim=0).values
+        else:
+            raise ValueError(f"Unsupported all_reduce op: {rop}")
+        return [reduced.clone() for _ in args]
+
+    def _op_collective_all_gather(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        gathered = torch.cat(args, dim=int(op.attrs["axis"]))
+        return [gathered.clone() for _ in args]
+
+    def _op_collective_all_to_all(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        n_lanes = len(args)
+        s_ax = int(op.attrs["split_axis"])
+        c_ax = int(op.attrs["concat_axis"])
+        chunks_per_src = [torch.chunk(t, n_lanes, dim=s_ax) for t in args]
+        return [
+            torch.cat([chunks_per_src[src][dst] for src in range(n_lanes)], dim=c_ax).contiguous()
+            for dst in range(n_lanes)
+        ]
+
+    def _op_assume(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        sym = str(op.attrs["symbol"])
+        pred = str(op.attrs["predicate"])
+        rhs = int(op.attrs["rhs"])
+        if sym in sym_bindings:
+            val = int(sym_bindings[sym])
+            ok = (
+                (pred == "ge" and val >= rhs)
+                or (pred == "le" and val <= rhs)
+                or (pred == "gt" and val > rhs)
+                or (pred == "lt" and val < rhs)
+                or (pred == "eq" and val == rhs)
+                or (pred == "divisible_by" and val % rhs == 0)
             )
-            return [args[0] + args[1]]
-
-        if op.name == "aether.sub":
-            assert args[0].shape == args[1].shape
-            return [args[0] - args[1]]
-
-        if op.name == "aether.mul":
-            assert args[0].shape == args[1].shape, (
-                f"Strict aether.mul shape mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
-            )
-            return [args[0] * args[1]]
-
-        if op.name == "aether.div":
-            assert args[0].shape == args[1].shape
-            return [args[0] / args[1]]
-
-        if op.name == "aether.scale":
-            return [args[0] * float(op.attrs["factor"])]
-
-        if op.name == "aether.silu":
-            return [F.silu(args[0])]
-
-        if op.name == "aether.relu":
-            return [F.relu(args[0])]
-
-        if op.name == "aether.gelu":
-            return [F.gelu(args[0], approximate=str(op.attrs.get("approximate", "none")))]
-
-        if op.name == "aether.sigmoid":
-            return [torch.sigmoid(args[0])]
-
-        if op.name == "aether.tanh":
-            return [torch.tanh(args[0])]
-
-        if op.name == "aether.exp":
-            return [torch.exp(args[0])]
-
-        if op.name == "aether.sqrt":
-            return [torch.sqrt(args[0])]
-
-        if op.name == "aether.neg":
-            return [-args[0]]
-
-        if op.name == "aether.reduce_mean":
-            return [args[0].mean(dim=int(op.attrs["axis"]), keepdim=bool(op.attrs.get("keepdims", True)))]
-
-        if op.name == "aether.reduce_sum":
-            return [args[0].sum(dim=int(op.attrs["axis"]), keepdim=bool(op.attrs.get("keepdims", True)))]
-
-        if op.name == "aether.cast":
-            res_ty = op.result_types[0]
-            assert isinstance(res_ty, TensorType)
-            cast_map = {
-                "f32": torch.float32,
-                "f16": torch.float16,
-                "bf16": torch.bfloat16,
-                "i64": torch.int64,
-                "i32": torch.int32,
-                "i8": torch.int8,
-                "u8": torch.uint8,
-                "bool": torch.bool,
-            }
-            return [args[0].to(cast_map[res_ty.dtype.value])]
-
-        if op.name == "aether.matmul":
-            assert args[0].ndim == args[1].ndim and args[0].shape[:-2] == args[1].shape[:-2], (
-                f"Strict aether.matmul batch mismatch: {tuple(args[0].shape)} vs {tuple(args[1].shape)}"
-            )
-            return [torch.matmul(args[0], args[1])]
-
-        if op.name == "aether.grouped_matmul":
-            lhs, rhs, offsets = args[0], args[1], args[2]
-            assert lhs.ndim == 2 and rhs.ndim == 3 and offsets.ndim == 1
-            m_tot, k_dim = lhs.shape
-            n_exp, k_rhs, n_dim = rhs.shape
-            assert k_dim == k_rhs and offsets.shape[0] == n_exp + 1
-            offs = [int(v) for v in offsets.detach().cpu().tolist()]
-            assert offs[0] == 0 and offs[-1] == m_tot, (
-                f"Invalid expert_offsets bounds: first={offs[0]}, last={offs[-1]}, M={m_tot}"
-            )
-            out = torch.empty((m_tot, n_dim), dtype=lhs.dtype, device=lhs.device)
-            for e in range(n_exp):
-                s, t = offs[e], offs[e + 1]
-                assert t >= s, f"expert_offsets must be non-decreasing at expert {e}: {s} -> {t}"
-                if t > s:
-                    out[s:t] = torch.matmul(lhs[s:t], rhs[e])
-            return [out]
-
-        if op.name == "aether.rms_norm":
-            x, w = args[0], args[1]
-            eps = float(op.attrs["eps"])
-            xf = x.float()
-            var = xf.pow(2).mean(dim=-1, keepdim=True)
-            out = (xf * torch.rsqrt(var + eps)).to(x.dtype) * w
-            return [out]
-
-        if op.name == "aether.layer_norm":
-            x, w = args[0], args[1]
-            b = args[2] if op.attrs.get("has_bias", False) else None
-            eps = float(op.attrs["eps"])
-            out = F.layer_norm(
-                x.float(),
-                (x.shape[-1],),
-                weight=w.float(),
-                bias=b.float() if b is not None else None,
-                eps=eps,
-            ).to(x.dtype)
-            return [out]
-
-        if op.name == "aether.conv1d":
-            x, w = args[0], args[1]
-            b = args[2] if op.attrs.get("has_bias", False) else None
-            out = F.conv1d(
-                x,
-                w,
-                bias=b,
-                stride=int(op.attrs["stride"]),
-                padding=int(op.attrs["padding"]),
-                dilation=int(op.attrs["dilation"]),
-                groups=int(op.attrs["groups"]),
-            )
-            return [out]
-
-        if op.name == "aether.conv2d":
-            x, w = args[0], args[1]
-            b = args[2] if op.attrs.get("has_bias", False) else None
-            out = F.conv2d(
-                x,
-                w,
-                bias=b,
-                stride=tuple(op.attrs["stride"]),
-                padding=tuple(op.attrs["padding"]),
-                dilation=tuple(op.attrs["dilation"]),
-                groups=int(op.attrs["groups"]),
-            )
-            return [out]
-
-        if op.name == "aether.quant.dequantize":
-            qw, sc = args[0], args[1]
-            zeros = args[2] if op.attrs.get("has_zeros", False) else None
-            res_ty = op.result_types[0]
-            assert isinstance(res_ty, TensorType)
-            dt_map = {
-                "f32": torch.float32,
-                "f16": torch.float16,
-                "bf16": torch.bfloat16,
-            }
-            out = dequantize_reference(
-                qw,
-                sc,
-                zeros,
-                scheme=str(op.attrs["scheme"]),
-                bits=int(op.attrs["bits"]),
-                group_shape=list(op.attrs["group_shape"]),
-                out_dtype=dt_map.get(res_ty.dtype.value, torch.float32),
-            )
-            return [out]
-
-        if op.name == "aether.softmax":
-            return [F.softmax(args[0].float(), dim=int(op.attrs["axis"])).to(args[0].dtype)]
-
-        if op.name == "aether.embedding":
-            return [F.embedding(args[0], args[1])]
-
-        if op.name == "aether.broadcast_to":
-            res_ty = op.result_types[0]
-            assert isinstance(res_ty, TensorType)
-            target_shape = tuple(d.evaluate(sym_bindings) for d in res_ty.shape)
-            return [args[0].expand(target_shape)]
-
-        if op.name == "aether.reshape":
-            res_ty = op.result_types[0]
-            assert isinstance(res_ty, TensorType)
-            target_shape = tuple(d.evaluate(sym_bindings) for d in res_ty.shape)
-            return [args[0].reshape(target_shape)]
-
-        if op.name == "aether.transpose":
-            return [args[0].permute(*op.attrs["perm"]).contiguous()]
-
-        if op.name == "aether.concat":
-            return [torch.cat(args, dim=int(op.attrs["axis"]))]
-
-        if op.name == "aether.slice":
-            axis = int(op.attrs["axis"])
-            start = int(op.attrs["start"])
-            end = int(op.attrs["end"])
-            return [args[0].narrow(axis, start, end - start)]
-
-        if op.name == "aether.collective.all_reduce":
-            rop = str(op.attrs.get("reduce_op", "sum"))
-            stacked = torch.stack(args, dim=0)
-            if rop == "sum":
-                reduced = stacked.sum(dim=0)
-            elif rop == "mean":
-                reduced = stacked.mean(dim=0)
-            elif rop == "max":
-                reduced = stacked.max(dim=0).values
-            else:
-                raise ValueError(f"Unsupported all_reduce op: {rop}")
-            return [reduced.clone() for _ in args]
-
-        if op.name == "aether.collective.all_gather":
-            gathered = torch.cat(args, dim=int(op.attrs["axis"]))
-            return [gathered.clone() for _ in args]
-
-        if op.name == "aether.collective.all_to_all":
-            n_lanes = len(args)
-            s_ax = int(op.attrs["split_axis"])
-            c_ax = int(op.attrs["concat_axis"])
-            chunks_per_src = [torch.chunk(t, n_lanes, dim=s_ax) for t in args]
-            return [
-                torch.cat([chunks_per_src[src][dst] for src in range(n_lanes)], dim=c_ax).contiguous()
-                for dst in range(n_lanes)
-            ]
-
-        if op.name == "aether.assume":
-            sym = str(op.attrs["symbol"])
-            pred = str(op.attrs["predicate"])
-            rhs = int(op.attrs["rhs"])
-            if sym in sym_bindings:
-                val = int(sym_bindings[sym])
-                ok = (
-                    (pred == "ge" and val >= rhs)
-                    or (pred == "le" and val <= rhs)
-                    or (pred == "gt" and val > rhs)
-                    or (pred == "lt" and val < rhs)
-                    or (pred == "eq" and val == rhs)
-                    or (pred == "divisible_by" and val % rhs == 0)
+            if not ok:
+                raise ValueError(
+                    f"Runtime shape violates aether.assume: {sym}={val} failed '{pred} {rhs}'"
                 )
-                if not ok:
-                    raise ValueError(
-                        f"Runtime shape violates aether.assume: {sym}={val} failed '{pred} {rhs}'"
-                    )
-            return []
+        return []
 
-        if op.name == "aether.cond":
-            pred_t = env[op.operands[0]]
-            cond_bool = bool(pred_t.item())
-            branch_ops = op.attrs["then_ops"] if cond_bool else op.attrs["else_ops"]
-            yield_names = op.attrs["then_yields"] if cond_bool else op.attrs["else_yields"]
-            local_env = dict(env)
-            for bop in branch_ops:
-                bouts = self._dispatch(bop, local_env, sym_bindings)
+    def _op_cond(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        pred_t = env[op.operands[0]]
+        cond_bool = bool(pred_t.item())
+        branch_ops = op.attrs["then_ops"] if cond_bool else op.attrs["else_ops"]
+        yield_names = op.attrs["then_yields"] if cond_bool else op.attrs["else_yields"]
+        local_env = dict(env)
+        for bop in branch_ops:
+            bouts = self._dispatch(bop, local_env, sym_bindings)
+            for rn, bv in zip(bop.results, bouts):
+                local_env[rn] = bv
+        return [local_env[y] for y in yield_names]
+
+    def _op_while(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        state_vals = [env[o] for o in op.operands]
+        for _iter in range(100000):
+            c_env = dict(env)
+            for an, av in zip(op.attrs["cond_arg_names"], state_vals):
+                c_env[an] = av
+            for cop in op.attrs["cond_ops"]:
+                couts = self._dispatch(cop, c_env, sym_bindings)
+                for rn, cv in zip(cop.results, couts):
+                    c_env[rn] = cv
+            if not bool(c_env[op.attrs["cond_yield"]].item()):
+                return state_vals
+            b_env = dict(env)
+            for an, av in zip(op.attrs["body_arg_names"], state_vals):
+                b_env[an] = av
+            for bop in op.attrs["body_ops"]:
+                bouts = self._dispatch(bop, b_env, sym_bindings)
                 for rn, bv in zip(bop.results, bouts):
-                    local_env[rn] = bv
-            return [local_env[y] for y in yield_names]
+                    b_env[rn] = bv
+            state_vals = [b_env[y] for y in op.attrs["body_yields"]]
+        raise RuntimeError("aether.while exceeded max safety iteration limit (100000)")
 
-        if op.name == "aether.while":
-            state_vals = [env[o] for o in op.operands]
-            for _iter in range(100000):
-                c_env = dict(env)
-                for an, av in zip(op.attrs["cond_arg_names"], state_vals):
-                    c_env[an] = av
-                for cop in op.attrs["cond_ops"]:
-                    couts = self._dispatch(cop, c_env, sym_bindings)
-                    for rn, cv in zip(cop.results, couts):
-                        c_env[rn] = cv
-                if not bool(c_env[op.attrs["cond_yield"]].item()):
-                    return state_vals
-                b_env = dict(env)
-                for an, av in zip(op.attrs["body_arg_names"], state_vals):
-                    b_env[an] = av
-                for bop in op.attrs["body_ops"]:
-                    bouts = self._dispatch(bop, b_env, sym_bindings)
-                    for rn, bv in zip(bop.results, bouts):
-                        b_env[rn] = bv
-                state_vals = [b_env[y] for y in op.attrs["body_yields"]]
-            raise RuntimeError("aether.while exceeded max safety iteration limit (100000)")
+    def _op_call(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
 
-        if op.name == "aether.call":
-            callee = str(op.attrs["callee"])
-            sub_ir = self.graph_ir.subgraphs[callee]
-            # 剔除尾部隐式 !aether.chain 操作数后递归执行子图，再补回 chain 令牌
-            tensor_args = [
-                val for val, ty in zip(args, op.operand_types) if not isinstance(ty, ChainType)
-            ]
-            sub_interp = AetherTorchInterpreter(sub_ir, weights=self.weights, device=self.device)
-            sub_outs = sub_interp.execute(*tensor_args)
-            has_chain_out = any(isinstance(t, ChainType) for t in op.result_types)
-            return list(sub_outs) + (["<chain>"] if has_chain_out else [])
+        callee = str(op.attrs["callee"])
+        sub_ir = self.graph_ir.subgraphs[callee]
+        # 剔除尾部隐式 !aether.chain 操作数后递归执行子图，再补回 chain 令牌
+        tensor_args = [
+            val for val, ty in zip(args, op.operand_types) if not isinstance(ty, ChainType)
+        ]
+        sub_interp = AetherTorchInterpreter(sub_ir, weights=self.weights, device=self.device)
+        sub_outs = sub_interp.execute(*tensor_args)
+        has_chain_out = any(isinstance(t, ChainType) for t in op.result_types)
+        return list(sub_outs) + (["<chain>"] if has_chain_out else [])
 
-        if op.name == "aether.paged_kv_write":
-            key, val, k_cache, v_cache, slot_mapping = args[0], args[1], args[2], args[3], args[4]
-            block_size = int(k_cache.shape[1])
-            slots = slot_mapping.long()
-            valid = slots >= 0
-            if bool(valid.any().item()):
-                v_slots = slots[valid]
-                blk_ids = torch.div(v_slots, block_size, rounding_mode="floor")
-                blk_offs = torch.remainder(v_slots, block_size)
-                k_cache[blk_ids, blk_offs] = key[valid]
-                v_cache[blk_ids, blk_offs] = val[valid]
-            return ["<chain>"]
+    def _op_paged_kv_write(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
 
-        if op.name == "aether.paged_attention":
-            query, k_cache, v_cache, block_tables, context_lens, cu_seqlens_q = (
-                args[0], args[1], args[2], args[3], args[4], args[5]
-            )
-            scale = float(op.attrs["scale"])
-            causal = bool(op.attrs.get("causal", True))
-            num_tokens, n_heads, head_dim = query.shape
-            block_size = int(k_cache.shape[1])
-            n_kv = int(k_cache.shape[2])
-            rep = n_heads // n_kv
+        key, val, k_cache, v_cache, slot_mapping = args[0], args[1], args[2], args[3], args[4]
+        block_size = int(k_cache.shape[1])
+        slots = slot_mapping.long()
+        valid = slots >= 0
+        if bool(valid.any().item()):
+            v_slots = slots[valid]
+            blk_ids = torch.div(v_slots, block_size, rounding_mode="floor")
+            blk_offs = torch.remainder(v_slots, block_size)
+            k_cache[blk_ids, blk_offs] = key[valid]
+            v_cache[blk_ids, blk_offs] = val[valid]
+        return ["<chain>"]
 
-            out = torch.empty_like(query)
-            cu_list = [int(v) for v in cu_seqlens_q.detach().cpu().tolist()]
-            ctx_list = [int(v) for v in context_lens.detach().cpu().tolist()]
-            for s_idx, ctx_len in enumerate(ctx_list):
-                q_start, q_end = cu_list[s_idx], cu_list[s_idx + 1]
-                q_len = q_end - q_start
-                if q_len == 0:
-                    continue
-                n_blks = (ctx_len + block_size - 1) // block_size
-                blks = block_tables[s_idx, :n_blks].long()
-                k_seq = k_cache[blks].reshape(n_blks * block_size, n_kv, head_dim)[:ctx_len]
-                v_seq = v_cache[blks].reshape(n_blks * block_size, n_kv, head_dim)[:ctx_len]
-                if rep > 1:
-                    k_seq = k_seq.repeat_interleave(rep, dim=1)
-                    v_seq = v_seq.repeat_interleave(rep, dim=1)
-                qt = query[q_start:q_end].transpose(0, 1).float()
-                kt = k_seq.transpose(0, 1).float()
-                vt = v_seq.transpose(0, 1).float()
-                scores = torch.matmul(qt, kt.transpose(-2, -1)) * scale
-                if causal and q_len > 1:
-                    q_abs = torch.arange(ctx_len - q_len, ctx_len, device=query.device)[:, None]
-                    k_abs = torch.arange(0, ctx_len, device=query.device)[None, :]
-                    scores = scores.masked_fill((k_abs > q_abs)[None, :, :], float("-inf"))
-                probs = F.softmax(scores, dim=-1)
-                out[q_start:q_end] = torch.matmul(probs, vt).transpose(0, 1).to(query.dtype)
-            return [out, "<chain>"]
+    def _op_paged_attention(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
 
-        if op.name == "aether.custom":
-            sym = op.attrs["symbol"]
-            if sym not in _TORCH_CUSTOM_HANDLERS:
-                raise KeyError(f"No PyTorch custom handler registered for '{sym}'")
-            return _TORCH_CUSTOM_HANDLERS[sym](*args, **op.attrs.get("parameters", {}))
+        query, k_cache, v_cache, block_tables, context_lens, cu_seqlens_q = (
+            args[0], args[1], args[2], args[3], args[4], args[5]
+        )
+        scale = float(op.attrs["scale"])
+        causal = bool(op.attrs.get("causal", True))
+        num_tokens, n_heads, head_dim = query.shape
+        block_size = int(k_cache.shape[1])
+        n_kv = int(k_cache.shape[2])
+        rep = n_heads // n_kv
 
-        raise NotImplementedError(f"Unsupported op in AetherTorchInterpreter: {op.name}")
+        out = torch.empty_like(query)
+        cu_list = [int(v) for v in cu_seqlens_q.detach().cpu().tolist()]
+        ctx_list = [int(v) for v in context_lens.detach().cpu().tolist()]
+        for s_idx, ctx_len in enumerate(ctx_list):
+            q_start, q_end = cu_list[s_idx], cu_list[s_idx + 1]
+            q_len = q_end - q_start
+            if q_len == 0:
+                continue
+            n_blks = (ctx_len + block_size - 1) // block_size
+            blks = block_tables[s_idx, :n_blks].long()
+            k_seq = k_cache[blks].reshape(n_blks * block_size, n_kv, head_dim)[:ctx_len]
+            v_seq = v_cache[blks].reshape(n_blks * block_size, n_kv, head_dim)[:ctx_len]
+            if rep > 1:
+                k_seq = k_seq.repeat_interleave(rep, dim=1)
+                v_seq = v_seq.repeat_interleave(rep, dim=1)
+            qt = query[q_start:q_end].transpose(0, 1).float()
+            kt = k_seq.transpose(0, 1).float()
+            vt = v_seq.transpose(0, 1).float()
+            scores = torch.matmul(qt, kt.transpose(-2, -1)) * scale
+            if causal and q_len > 1:
+                q_abs = torch.arange(ctx_len - q_len, ctx_len, device=query.device)[:, None]
+                k_abs = torch.arange(0, ctx_len, device=query.device)[None, :]
+                scores = scores.masked_fill((k_abs > q_abs)[None, :, :], float("-inf"))
+            probs = F.softmax(scores, dim=-1)
+            out[q_start:q_end] = torch.matmul(probs, vt).transpose(0, 1).to(query.dtype)
+        return [out, "<chain>"]
+
+    def _op_custom(self, op: OpRecord, args: list[Any], env: dict[str, Any], sym_bindings: dict[str, int]) -> list[Any]:
+        import torch
+        import torch.nn.functional as F  # noqa: F401
+
+        sym = op.attrs["symbol"]
+        if sym not in _TORCH_CUSTOM_HANDLERS:
+            raise KeyError(f"No PyTorch custom handler registered for '{sym}'")
+        return _TORCH_CUSTOM_HANDLERS[sym](*args, **op.attrs.get("parameters", {}))
+
+
+_TORCH_OP_METHODS: dict[str, str] = {
+    "aether.constant.external": "_op_constant_external",
+    "aether.add": "_op_add",
+    "aether.sub": "_op_sub",
+    "aether.mul": "_op_mul",
+    "aether.div": "_op_div",
+    "aether.scale": "_op_scale",
+    "aether.silu": "_op_silu",
+    "aether.relu": "_op_relu",
+    "aether.gelu": "_op_gelu",
+    "aether.sigmoid": "_op_sigmoid",
+    "aether.tanh": "_op_tanh",
+    "aether.exp": "_op_exp",
+    "aether.sqrt": "_op_sqrt",
+    "aether.neg": "_op_neg",
+    "aether.reduce_mean": "_op_reduce_mean",
+    "aether.reduce_sum": "_op_reduce_sum",
+    "aether.cast": "_op_cast",
+    "aether.matmul": "_op_matmul",
+    "aether.grouped_matmul": "_op_grouped_matmul",
+    "aether.rms_norm": "_op_rms_norm",
+    "aether.layer_norm": "_op_layer_norm",
+    "aether.conv1d": "_op_conv1d",
+    "aether.conv2d": "_op_conv2d",
+    "aether.quant.dequantize": "_op_quant_dequantize",
+    "aether.softmax": "_op_softmax",
+    "aether.embedding": "_op_embedding",
+    "aether.broadcast_to": "_op_broadcast_to",
+    "aether.reshape": "_op_reshape",
+    "aether.transpose": "_op_transpose",
+    "aether.concat": "_op_concat",
+    "aether.slice": "_op_slice",
+    "aether.collective.all_reduce": "_op_collective_all_reduce",
+    "aether.collective.all_gather": "_op_collective_all_gather",
+    "aether.collective.all_to_all": "_op_collective_all_to_all",
+    "aether.assume": "_op_assume",
+    "aether.cond": "_op_cond",
+    "aether.while": "_op_while",
+    "aether.call": "_op_call",
+    "aether.paged_kv_write": "_op_paged_kv_write",
+    "aether.paged_attention": "_op_paged_attention",
+    "aether.custom": "_op_custom",
+}
