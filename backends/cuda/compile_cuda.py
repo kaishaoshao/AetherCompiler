@@ -80,6 +80,7 @@ def compile_midend_to_cuda(
     opt_level: str = "O3",
     fuse_horizontal_mlp: bool = False,
     fuse_add_rmsnorm: bool = False,
+    fuse_horizontal_qkv: bool = False,
     aether_opt: str | None = None,
 ) -> dict:
     """Pure NVIDIA GPU Backend: Contract #2 (`.mid.mlir` + manifest) -> `lib<stem>_cuda.so` + `.ptx`."""
@@ -97,7 +98,7 @@ def compile_midend_to_cuda(
     # Stage B1: Outlining eligible FP32 & FP8 GEMMs -> CUDA GPU launch calls (`libAetherBackendCUDA.a`)
     cuda_mlir_path = out_root / f"{stem}.cuda.mlir"
     res_cuda = subprocess.run(
-        [aether_opt_bin, str(mid_mlir_path), f"--aether-outline-cuda-kernels=fuse-horizontal-mlp={str(fuse_horizontal_mlp).lower()} fuse-add-rmsnorm={str(fuse_add_rmsnorm).lower()}"],
+        [aether_opt_bin, str(mid_mlir_path), f"--aether-outline-cuda-kernels=fuse-horizontal-mlp={str(fuse_horizontal_mlp).lower()} fuse-add-rmsnorm={str(fuse_add_rmsnorm).lower()} fuse-horizontal-qkv={str(fuse_horizontal_qkv).lower()}"],
         capture_output=True, text=True, check=True,
     )
     cuda_mlir_path.write_text(res_cuda.stdout, encoding="utf-8")
@@ -204,6 +205,14 @@ def compile_midend_to_cuda(
     abi["outlined_cuda_paged_attn_calls"] = int(m_pa.group(1)) if m_pa else 0
     abi["outlined_cuda_fused_gate_up_swiglu_calls"] = int(m_fgu.group(1)) if m_fgu else 0
     abi["outlined_cuda_fused_add_rmsnorm_calls"] = int(m_far.group(1)) if m_far else 0
+    m_emb = re.search(r"aether\.outlined_cuda_embed_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_rop = re.search(r"aether\.outlined_cuda_rope_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_f8m = re.search(r"aether\.outlined_cuda_fused_fp8_gate_up_swiglu_calls\s*=\s*(\d+)", res_cuda.stdout)
+    m_f8q = re.search(r"aether\.outlined_cuda_fused_fp8_qkv_calls\s*=\s*(\d+)", res_cuda.stdout)
+    abi["outlined_cuda_embed_calls"] = int(m_emb.group(1)) if m_emb else 0
+    abi["outlined_cuda_rope_calls"] = int(m_rop.group(1)) if m_rop else 0
+    abi["outlined_cuda_fused_fp8_gate_up_swiglu_calls"] = int(m_f8m.group(1)) if m_f8m else 0
+    abi["outlined_cuda_fused_fp8_qkv_calls"] = int(m_f8q.group(1)) if m_f8q else 0
     abi["cuda_full_graph"] = cuda_full_graph
     m_rem = re.search(r"aether\.cuda_remaining_cpu_ops\s*=\s*(\d+)", res_cuda.stdout)
     abi["cuda_remaining_cpu_ops"] = int(m_rem.group(1)) if m_rem else 0
@@ -224,6 +233,7 @@ def compile_aetherbc_to_cuda(
     fuse_dequant_matmul: bool = False,
     fuse_horizontal_mlp: bool = False,
     fuse_add_rmsnorm: bool = False,
+    fuse_horizontal_qkv: bool = False,
     flash_attention: bool = False,
     schedule_min_peak: bool = True,
     static_plan: bool = True,

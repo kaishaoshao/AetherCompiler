@@ -381,7 +381,11 @@ def test_route_h_4layer_fp8_b1_decode_and_standalone_elf(tmp_path: Path):
 
     assert cuda_abi["cuda_full_graph"] is True
     assert cuda_abi["cuda_remaining_cpu_ops"] == 0
-    assert cuda_abi["outlined_cuda_fp8_calls"] == 28
+    # Route H+: `fuse_horizontal_mlp=True` fuses 4x (Gate+Up FP8 + SwiGLU) -> 4 fused calls!
+    assert cuda_abi["outlined_cuda_fp8_calls"] == 20
+    assert cuda_abi["outlined_cuda_fused_fp8_gate_up_swiglu_calls"] == 4
+    # 1 remaining elementwise op is the final layer residual `add` (no trailing norm after L3)
+    assert cuda_abi["outlined_cuda_swiglu_calls"] == 1
     assert cuda_abi["outlined_cuda_paged_kv_calls"] == 4
     assert cuda_abi["outlined_cuda_paged_attn_calls"] == 4
     assert cuda_abi["outlined_cuda_fused_add_rmsnorm_calls"] == 7
@@ -427,3 +431,162 @@ int main(void) {
     )
     run_res = subprocess.run([str(elf_path)], capture_output=True, text=True, check=True)
     assert "STANDALONE_ELF_OK 1" in run_res.stdout
+
+
+@pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT and HAS_AETHER_RT), reason="Requires LLVM-19, aether-opt, libaether_rt.a")
+def test_route_hplus_qwen3_2layer_fp8_full_graph_and_aetherw_mmap_c99(tmp_path: Path):
+    """Route H+ E2E test:
+    1. Real 2-layer `PagedQwen3ForCausalLM` (FP8 Block-128, embed_tokens + q_norm/k_norm +
+       ragged_neox_rope + paged_kv_write + paged_attention + SwiGLU + lm_head) compiles to
+       `cuda_full_graph=True, cuda_remaining_cpu_ops=0` with horizontal FP8 QKV & Gate+Up+SwiGLU fusion.
+    2. Commercial zero-copy `.aetherw` mmap weight bundle (`aether_weights_open` +
+       `aether_weights_bind_all` + `aether_session_run`) executes in pure-C99 `libaether_rt.a`
+       on `x86_cpu` with exact numerical agreement vs NumPy.
+    """
+    import numpy as np
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import BufferType, Graph, TensorType, Weight, ops
+    from aether.models.qwen3.config import Qwen3Config
+    from aether.models.qwen3.paged_model import PagedQwen3ForCausalLM
+    from aether.nn import CompiledModel
+    from midend.run_midend import compile_aetherbc_to_midend
+    from backends.cuda.compile_cuda import compile_midend_to_cuda
+    from backends.x86_cpu.compile_x86 import compile_midend_to_so
+    sys.path.insert(0, str(REPO_ROOT / "runtime" / "tools"))
+    from aether_weight_pack import pack_arrays_to_aetherw
+
+    # --- Part 1: 2-Layer FP8 PagedQwen3ForCausalLM -> 100% CUDA Full-Graph + Horizontal Fusion ---
+    dev = DeviceRef.CPU(0)
+    cfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        rms_norm_eps=1e-6,
+        rope_theta=1000000.0,
+        tie_word_embeddings=True,
+        quant_method="fp8",
+        weight_block_size=(128, 128),
+    )
+    model = PagedQwen3ForCausalLM(cfg, dtype=DType.f32, device=dev)
+    inputs = [
+        TensorType(DType.i32, [1], device=dev),
+        TensorType(DType.i32, [1], device=dev),
+        TensorType(DType.i32, [1], device=dev),
+        TensorType(DType.i32, [1, 4], device=dev),
+        TensorType(DType.i32, [1], device=dev),
+        TensorType(DType.i32, [2], device=dev),
+    ]
+    for _ in range(cfg.num_hidden_layers):
+        inputs.append(BufferType(DType.f32, [8, 16, cfg.num_key_value_heads, cfg.head_dim], device=dev))
+        inputs.append(BufferType(DType.f32, [8, 16, cfg.num_key_value_heads, cfg.head_dim], device=dev))
+
+    with Graph("qwen3_2l_fp8_rhplus", inputs) as g:
+        g.output(model(*g.inputs))
+    q_bc = tmp_path / "qwen3_2l_fp8.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(q_bc, opt_pipeline=True)
+
+    q_mid = compile_aetherbc_to_midend(q_bc, tmp_path / "q_mid", fuse=True, fuse_dequant_matmul=True, static_plan=True)
+    q_cuda = compile_midend_to_cuda(
+        q_mid["midend_manifest_path"],
+        tmp_path / "q_cuda",
+        fuse_horizontal_mlp=True,
+        fuse_horizontal_qkv=True,
+        fuse_add_rmsnorm=True,
+    )
+    assert q_cuda["cuda_full_graph"] is True
+    assert q_cuda["cuda_remaining_cpu_ops"] == 0
+    assert q_cuda["outlined_cuda_embed_calls"] == 1
+    assert q_cuda["outlined_cuda_rope_calls"] == 4
+    assert q_cuda["outlined_cuda_fused_fp8_qkv_calls"] == 2
+    assert q_cuda["outlined_cuda_fused_fp8_gate_up_swiglu_calls"] == 2
+    assert q_cuda["outlined_cuda_fp8_calls"] == 4
+    assert q_cuda["outlined_cuda_paged_kv_calls"] == 2
+    assert q_cuda["outlined_cuda_paged_attn_calls"] == 2
+    assert q_cuda["outlined_cuda_swiglu_calls"] == 0
+
+    # --- Part 2: Zero-Copy `.aetherw` mmap Bundle + Pure-C99 `libaether_rt.a` Execution ---
+    with Graph("mlp_aetherw_smoke", [TensorType(DType.f32, [2, 8], device=dev)]) as mg:
+        x = mg.inputs[0]
+        w1 = mg.add_weight(Weight("fc1.weight", DType.f32, [8, 16], device=dev))
+        w2 = mg.add_weight(Weight("fc2.weight", DType.f32, [16, 4], device=dev))
+        h = ops.silu(ops.matmul(x, w1))
+        mg.output(ops.matmul(h, w2))
+    m_bc = tmp_path / "mlp.aetherbc"
+    CompiledModel(mg.build_ir(run_pipeline=True)).export_aetherbc(m_bc, opt_pipeline=True)
+    m_mid = compile_aetherbc_to_midend(m_bc, tmp_path / "m_mid", fuse=True, static_plan=True)
+    m_x86 = compile_midend_to_so(m_mid["midend_manifest_path"], tmp_path / "m_x86")
+    m_pkg = _write_pkg_json(Path(m_x86["shared_library"]).parent, "mlp_x86", "x86_cpu", m_x86)
+
+    rng = np.random.default_rng(42)
+    x_np = rng.standard_normal((2, 8)).astype(np.float32)
+    w1_np = rng.standard_normal((8, 16)).astype(np.float32) * 0.2
+    w2_np = rng.standard_normal((16, 4)).astype(np.float32) * 0.2
+    h_ref = x_np @ w1_np
+    y_ref = (h_ref / (1.0 + np.exp(-h_ref))) @ w2_np
+
+    aetherw_path = tmp_path / "mlp.aetherw"
+    pk_info = pack_arrays_to_aetherw(
+        {"fc1.weight": w1_np, "fc2.weight": w2_np},
+        Path(m_x86["runtime_abi_path"]),
+        aetherw_path,
+    )
+    assert pk_info["num_tensors"] == 2
+    x_bin = tmp_path / "x.bin"
+    y_bin = tmp_path / "y.bin"
+    x_np.tofile(x_bin)
+
+    c_src = tmp_path / "run_aetherw.c"
+    c_src.write_text(
+        r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "aether/runtime.h"
+#include "aether/weights.h"
+int main(int argc, char **argv) {
+  aether_session_t *sess = NULL;
+  aether_weight_bundle_t *wb = NULL;
+  int32_t bound = 0;
+  if (aether_session_create(argv[1], NULL, &sess) != AETHER_OK) return 1;
+  if (aether_weights_open(argv[2], &wb) != AETHER_OK) return 2;
+  if (aether_weights_bind_all(sess, wb, &bound) != AETHER_OK || bound != 2) return 3;
+  float x[16], y[8];
+  FILE *fx = fopen(argv[3], "rb");
+  if (!fx || fread(x, sizeof(float), 16, fx) != 16) return 4;
+  fclose(fx);
+  aether_tensor_desc_t in0 = {x, AETHER_DTYPE_F32, 2, {2, 8}};
+  aether_tensor_desc_t out0 = {y, AETHER_DTYPE_F32, 2, {2, 4}};
+  if (aether_session_run(sess, &in0, 1, &out0, 1) != AETHER_OK) return 5;
+  FILE *fy = fopen(argv[4], "wb");
+  if (!fy || fwrite(y, sizeof(float), 8, fy) != 8) return 6;
+  fclose(fy);
+  aether_session_destroy(sess);
+  aether_weights_close(wb);
+  return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    runner = tmp_path / "run_aetherw"
+    clang_bin = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
+    subprocess.run(
+        [
+            clang_bin,
+            "-O2",
+            f"-I{REPO_ROOT / 'runtime' / 'include'}",
+            str(c_src),
+            str(REPO_ROOT / "build" / "runtime" / "libaether_rt.a"),
+            "-ldl",
+            "-lm",
+            "-pthread",
+            "-o",
+            str(runner),
+        ],
+        check=True,
+    )
+    subprocess.run([str(runner), str(m_pkg), str(aetherw_path), str(x_bin), str(y_bin)], check=True)
+    y_got = np.fromfile(y_bin, dtype=np.float32).reshape(2, 4)
+    np.testing.assert_allclose(y_got, y_ref, rtol=1e-5, atol=1e-5)

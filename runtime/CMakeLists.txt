@@ -4,6 +4,7 @@
 # ==============================================================================
 add_library(aether_rt STATIC
   src/aether_runtime.c
+  src/aether_weights.c
   src/aether_serving.c
 )
 target_include_directories(aether_rt PUBLIC

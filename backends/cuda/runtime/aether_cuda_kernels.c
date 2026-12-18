@@ -803,6 +803,35 @@ void aether_ptx_gemv_f32(const float *A, i64 lda,
 // ============================================================================
 typedef unsigned short u16;
 typedef struct __attribute__((aligned(16))) { u32 x, y, z, w; } u32x4;
+typedef struct __attribute__((aligned(16))) { float x, y, z, w; } f32x4;
+
+static __inline__ __attribute__((always_inline)) void
+ptx_fp8x4_to_f32x4(u32 w4, float *o0, float *o1, float *o2, float *o3) {
+  float f0, f1, f2, f3;
+  __asm__(
+    "{ .reg .b16 b0, b1, s0, s1, s2, s3;\n\t"
+    "  .reg .b32 h0, h1;\n\t"
+    "  mov.b32 {b0, b1}, %4;\n\t"
+    "  cvt.rn.f16x2.e4m3x2 h0, b0;\n\t"
+    "  cvt.rn.f16x2.e4m3x2 h1, b1;\n\t"
+    "  mov.b32 {s0, s1}, h0;\n\t"
+    "  mov.b32 {s2, s3}, h1;\n\t"
+    "  cvt.f32.f16 %0, s0;\n\t"
+    "  cvt.f32.f16 %1, s1;\n\t"
+    "  cvt.f32.f16 %2, s2;\n\t"
+    "  cvt.f32.f16 %3, s3; }"
+    : "=f"(f0), "=f"(f1), "=f"(f2), "=f"(f3)
+    : "r"(w4));
+  *o0 = f0; *o1 = f1; *o2 = f2; *o3 = f3;
+}
+
+static __inline__ __attribute__((always_inline)) float
+ptx_fp8x4_dot_f32x4(u32 w4, f32x4 a4) {
+  float f0, f1, f2, f3;
+  ptx_fp8x4_to_f32x4(w4, &f0, &f1, &f2, &f3);
+  return a4.x * f0 + a4.y * f1 + a4.z * f2 + a4.w * f3;
+}
+
 
 static inline u16 ptx_f32_to_bf16(float x) {
   u16 r;
@@ -1317,89 +1346,35 @@ void aether_ptx_gemv_f32_fp8_b128(const float *A, i64 lda,
                                   i64 M, i64 N, i64 K, int beta_zero) {
   int lane = __nvvm_read_ptx_sreg_tid_x();
   int wy = __nvvm_read_ptx_sreg_tid_y();
-  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 4 + (i64)wy;
+  int bdy = __nvvm_read_ptx_sreg_ntid_y();
+  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * (i64)bdy + (i64)wy;
   if (row_n >= N) return;
 
   const u8 *w_row = W_nk + row_n * ldw;
   i64 nb = row_n >> 7;
-  i64 k_vec_end = (K & ~(i64)15);
-  if (M == 1) {
-    float acc0 = 0.0f;
-    for (i64 k = (i64)lane * 16; k < k_vec_end; k += 512) {
-      i64 kb = k >> 7;
+  i64 k_blk_end = (K & ~(i64)127);
+
+  for (i64 m = 0; m < M; ++m) {
+    const float *a_row = A + m * lda;
+    float acc = 0.0f;
+    for (i64 kb_off = 0; kb_off < k_blk_end; kb_off += 128) {
+      i64 kb = kb_off >> 7;
       float sc = is_ue8m0
           ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + kb])
           : ((const float *)S_w)[nb * lds + kb];
-      u32x4 wv = *(const u32x4 *)(w_row + k);
-      const float *a = A + k;
-      float part = 0.0f;
-      part += a[0]  * ptx_fp8_e4m3_to_f32((u8)(wv.x & 0xFFu))
-            + a[1]  * ptx_fp8_e4m3_to_f32((u8)((wv.x >> 8) & 0xFFu))
-            + a[2]  * ptx_fp8_e4m3_to_f32((u8)((wv.x >> 16) & 0xFFu))
-            + a[3]  * ptx_fp8_e4m3_to_f32((u8)(wv.x >> 24))
-            + a[4]  * ptx_fp8_e4m3_to_f32((u8)(wv.y & 0xFFu))
-            + a[5]  * ptx_fp8_e4m3_to_f32((u8)((wv.y >> 8) & 0xFFu))
-            + a[6]  * ptx_fp8_e4m3_to_f32((u8)((wv.y >> 16) & 0xFFu))
-            + a[7]  * ptx_fp8_e4m3_to_f32((u8)(wv.y >> 24))
-            + a[8]  * ptx_fp8_e4m3_to_f32((u8)(wv.z & 0xFFu))
-            + a[9]  * ptx_fp8_e4m3_to_f32((u8)((wv.z >> 8) & 0xFFu))
-            + a[10] * ptx_fp8_e4m3_to_f32((u8)((wv.z >> 16) & 0xFFu))
-            + a[11] * ptx_fp8_e4m3_to_f32((u8)(wv.z >> 24))
-            + a[12] * ptx_fp8_e4m3_to_f32((u8)(wv.w & 0xFFu))
-            + a[13] * ptx_fp8_e4m3_to_f32((u8)((wv.w >> 8) & 0xFFu))
-            + a[14] * ptx_fp8_e4m3_to_f32((u8)((wv.w >> 16) & 0xFFu))
-            + a[15] * ptx_fp8_e4m3_to_f32((u8)(wv.w >> 24));
-      acc0 += part * sc;
+      i64 k = kb_off + (i64)lane * 4;
+      u32 w4 = *(const u32 *)(w_row + k);
+      f32x4 a4 = *(const f32x4 *)(a_row + k);
+      acc += ptx_fp8x4_dot_f32x4(w4, a4) * sc;
     }
-    for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
+    for (i64 k = k_blk_end + (i64)lane; k < K; k += 32) {
       float sc = is_ue8m0
           ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + (k >> 7)])
           : ((const float *)S_w)[nb * lds + (k >> 7)];
-      acc0 += A[k] * ptx_fp8_e4m3_to_f32(w_row[k]) * sc;
+      acc += a_row[k] * ptx_fp8_e4m3_to_f32(w_row[k]) * sc;
     }
-    float s = ptx_warp_reduce_sum(acc0);
-    if (lane == 0) C[row_n] = beta_zero ? s : (C[row_n] + s);
-    return;
-  }
-
-  float acc[8];
-  #pragma unroll
-  for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
-  for (i64 k = (i64)lane * 16; k < k_vec_end; k += 512) {
-    i64 kb = k >> 7;
-    float sc = is_ue8m0
-        ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + kb])
-        : ((const float *)S_w)[nb * lds + kb];
-    u32x4 wv = *(const u32x4 *)(w_row + k);
-    u32 words[4] = {wv.x, wv.y, wv.z, wv.w};
-
-    for (i64 m = 0; m < M; ++m) {
-      const float *a = A + m * lda + k;
-      float part = 0.0f;
-      #pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        u32 wd = words[p];
-        part += a[p * 4 + 0] * ptx_fp8_e4m3_to_f32((u8)(wd & 0xFFu));
-        part += a[p * 4 + 1] * ptx_fp8_e4m3_to_f32((u8)((wd >> 8) & 0xFFu));
-        part += a[p * 4 + 2] * ptx_fp8_e4m3_to_f32((u8)((wd >> 16) & 0xFFu));
-        part += a[p * 4 + 3] * ptx_fp8_e4m3_to_f32((u8)(wd >> 24));
-      }
-      acc[m] += part * sc;
-    }
-  }
-  for (i64 k = k_vec_end + (i64)lane; k < K; k += 32) {
-    float sc = is_ue8m0
-        ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + (k >> 7)])
-        : ((const float *)S_w)[nb * lds + (k >> 7)];
-    float w = ptx_fp8_e4m3_to_f32(w_row[k]) * sc;
-    for (i64 m = 0; m < M; ++m) acc[m] += A[m * lda + k] * w;
-  }
-
-  for (i64 m = 0; m < M; ++m) {
-    float s = ptx_warp_reduce_sum(acc[m]);
-    if (lane == 0) {
-      C[m * ldc + row_n] = beta_zero ? s : (C[m * ldc + row_n] + s);
-    }
+    float s = ptx_warp_reduce_sum(acc);
+    if (lane == 0) C[m * ldc + row_n] = beta_zero ? s : (C[m * ldc + row_n] + s);
   }
 }
 
@@ -2252,4 +2227,562 @@ void aether_ptx_mlir_paged_attention_f32(
       }
     }
   }
+}
+
+
+// ============================================================================
+// Kernel 29: Fused FP8 E4M3FN Block-128 Gate+Up+SwiGLU GEMV (`M <= 8`)
+//            Reads A ONCE via float4, decodes BOTH W_gate & W_up via hardware
+//            `cvt.rn.f16x2.e4m3x2`, fuses `silu(gate)*up` directly in warp!
+//            Grid: ((inter + bdy - 1) / bdy, 1, 1), Block: (32, bdy, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_gemv_f32_fp8_b128_gate_up_swiglu(
+    const float *A, i64 lda,
+    const u8 *Wg_nk, const float *Sg_nk,
+    const u8 *Wu_nk, const float *Su_nk,
+    i64 ldw, i64 lds,
+    float *Act, i64 ldc,
+    i64 M, i64 N, i64 K) {
+  int lane = __nvvm_read_ptx_sreg_tid_x();
+  int wy = __nvvm_read_ptx_sreg_tid_y();
+  int bdy = __nvvm_read_ptx_sreg_ntid_y();
+  i64 row_n = (i64)__nvvm_read_ptx_sreg_ctaid_x() * (i64)bdy + (i64)wy;
+  if (row_n >= N) return;
+
+  const u8 *wg_row = Wg_nk + row_n * ldw;
+  const u8 *wu_row = Wu_nk + row_n * ldw;
+  i64 nb = row_n >> 7;
+  const float *sg_row = Sg_nk + nb * lds;
+  const float *su_row = Su_nk + nb * lds;
+  i64 k_blk_end = (K & ~(i64)127);
+
+  for (i64 m = 0; m < M; ++m) {
+    const float *a_row = A + m * lda;
+    float acc_g = 0.0f, acc_u = 0.0f;
+    for (i64 kb_off = 0; kb_off < k_blk_end; kb_off += 128) {
+      i64 kb = kb_off >> 7;
+      float scg = sg_row[kb];
+      float scu = su_row[kb];
+      i64 k = kb_off + (i64)lane * 4;
+      u32 wg4 = *(const u32 *)(wg_row + k);
+      u32 wu4 = *(const u32 *)(wu_row + k);
+      f32x4 a4 = *(const f32x4 *)(a_row + k);
+      acc_g += ptx_fp8x4_dot_f32x4(wg4, a4) * scg;
+      acc_u += ptx_fp8x4_dot_f32x4(wu4, a4) * scu;
+    }
+    float g = ptx_warp_reduce_sum(acc_g);
+    float u = ptx_warp_reduce_sum(acc_u);
+    if (lane == 0) {
+      float sig = 1.0f / (1.0f + ptx_exp_f32(-g));
+      Act[m * ldc + row_n] = (g * sig) * u;
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 30: Fused FP8 E4M3FN Block-128 Q+K+V GEMV (`M <= 8`)
+//            1 launch computes Q [M, Nq], K [M, Nk], V [M, Nv] reading A ONCE!
+//            Grid: ((Nq + Nk + Nv + bdy - 1) / bdy, 1, 1), Block: (32, bdy, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_gemv_f32_fp8_b128_qkv(
+    const float *A, i64 lda,
+    const u8 *Wq_nk, const float *Sq_nk,
+    const u8 *Wk_nk, const float *Sk_nk,
+    const u8 *Wv_nk, const float *Sv_nk,
+    i64 ldw, i64 lds,
+    float *Q, float *K_out, float *V_out,
+    i64 M, i64 Nq, i64 Nk, i64 Nv, i64 K) {
+  int lane = __nvvm_read_ptx_sreg_tid_x();
+  int wy = __nvvm_read_ptx_sreg_tid_y();
+  int bdy = __nvvm_read_ptx_sreg_ntid_y();
+  i64 g_row = (i64)__nvvm_read_ptx_sreg_ctaid_x() * (i64)bdy + (i64)wy;
+  i64 tot_n = Nq + Nk + Nv;
+  if (g_row >= tot_n) return;
+
+  const u8 *w_row;
+  const float *s_base;
+  float *dst;
+  i64 local_row, dst_ld;
+  if (g_row < Nq) {
+    local_row = g_row;
+    w_row = Wq_nk + local_row * ldw;
+    s_base = Sq_nk;
+    dst = Q;
+    dst_ld = Nq;
+  } else if (g_row < Nq + Nk) {
+    local_row = g_row - Nq;
+    w_row = Wk_nk + local_row * ldw;
+    s_base = Sk_nk;
+    dst = K_out;
+    dst_ld = Nk;
+  } else {
+    local_row = g_row - Nq - Nk;
+    w_row = Wv_nk + local_row * ldw;
+    s_base = Sv_nk;
+    dst = V_out;
+    dst_ld = Nv;
+  }
+  const float *s_row = s_base + (local_row >> 7) * lds;
+  i64 k_blk_end = (K & ~(i64)127);
+
+  for (i64 m = 0; m < M; ++m) {
+    const float *a_row = A + m * lda;
+    float acc = 0.0f;
+    for (i64 kb_off = 0; kb_off < k_blk_end; kb_off += 128) {
+      float sc = s_row[kb_off >> 7];
+      i64 k = kb_off + (i64)lane * 4;
+      u32 w4 = *(const u32 *)(w_row + k);
+      f32x4 a4 = *(const f32x4 *)(a_row + k);
+      acc += ptx_fp8x4_dot_f32x4(w4, a4) * sc;
+    }
+    float s = ptx_warp_reduce_sum(acc);
+    if (lane == 0) dst[m * dst_ld + local_row] = s;
+  }
+}
+
+// ============================================================================
+// Kernel 31: Split-K 64x64 FP8 E4M3FN Tensor Core MMA (`mma.sync.aligned.m16n8k32`)
+//            Saturates all 188 SMs on Blackwell when `(N/64)*(M/64) < 188`!
+//            Each `ctaid.z` processes a 128-element-aligned slice of K tiles
+//            and writes partial `[M, N]` into `Partial[ctaid.z * M * N]`.
+//            Grid: ((N+63)/64, (M+63)/64, split_k), Block: (128, 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_gemm_fp8_e4m3_mma_m64_splitk(
+    const u8 *A_fp8, i64 lda, float scale_A,
+    const u8 *W_nk_fp8, i64 ldw,
+    const void *S_w, i64 lds, int is_ue8m0,
+    float *Partial, i64 M, i64 N, i64 K, int split_k) {
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int warp_id = tid >> 5;
+  int lane = tid & 31;
+  int wm = warp_id >> 1;
+  int wn = warp_id & 1;
+  int g = lane >> 2;
+  int t4 = (lane & 3) * 4;
+
+  i64 row0 = (i64)__nvvm_read_ptx_sreg_ctaid_y() * 64;
+  i64 col0 = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 64;
+  int sk_id = __nvvm_read_ptx_sreg_ctaid_z();
+  i64 nb = col0 >> 7;
+
+  // Partition in units of 128-element K-blocks (= 2 tiles of 64) so block scales align cleanly!
+  int num_kb = (int)((K + 127) / 128);
+  int kb_per = (num_kb + split_k - 1) / split_k;
+  int kb_start = sk_id * kb_per;
+  int kb_end = kb_start + kb_per;
+  if (kb_end > num_kb) kb_end = num_kb;
+
+  int kt_start = kb_start * 2;
+  int kt_end = kb_end * 2;
+  int total_tiles = (int)((K + 63) / 64);
+  if (kt_end > total_tiles) kt_end = total_tiles;
+
+  float acc[2][4][4];
+  float blk_acc[2][4][4];
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;
+      acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;
+      blk_acc[mi][ni][0] = 0.0f; blk_acc[mi][ni][1] = 0.0f;
+      blk_acc[mi][ni][2] = 0.0f; blk_acc[mi][ni][3] = 0.0f;
+    }
+
+  int r0 = tid >> 2;
+  int r1 = r0 + 32;
+  int c16 = (tid & 3) * 16;
+  int use_cp_async = ((K & 15) == 0 && (lda & 15) == 0 && (ldw & 15) == 0);
+
+  #define LOAD_FP8_SK(ST, KT) do { \
+    i64 kbase = (i64)(KT) * 64; \
+    i64 ga0 = row0 + r0, ga1 = row0 + r1; \
+    i64 gw0 = col0 + r0, gw1 = col0 + r1; \
+    if (use_cp_async && kbase + c16 + 16 <= K) { \
+      if (ga0 < M) { \
+        unsigned long long s0 = ptx_smem_addr(&g_fp8A64[ST][r0][c16]); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(s0), "l"((const void *)(A_fp8 + ga0 * lda + kbase + c16)) : "memory"); \
+      } else { *(u32x4 __attribute__((address_space(3))) *)(&g_fp8A64[ST][r0][c16]) = (u32x4){0,0,0,0}; } \
+      if (ga1 < M) { \
+        unsigned long long s1 = ptx_smem_addr(&g_fp8A64[ST][r1][c16]); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(s1), "l"((const void *)(A_fp8 + ga1 * lda + kbase + c16)) : "memory"); \
+      } else { *(u32x4 __attribute__((address_space(3))) *)(&g_fp8A64[ST][r1][c16]) = (u32x4){0,0,0,0}; } \
+      if (gw0 < N) { \
+        unsigned long long b0 = ptx_smem_addr(&g_fp8B64[ST][r0][c16]); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(b0), "l"((const void *)(W_nk_fp8 + gw0 * ldw + kbase + c16)) : "memory"); \
+      } else { *(u32x4 __attribute__((address_space(3))) *)(&g_fp8B64[ST][r0][c16]) = (u32x4){0,0,0,0}; } \
+      if (gw1 < N) { \
+        unsigned long long b1 = ptx_smem_addr(&g_fp8B64[ST][r1][c16]); \
+        __asm__ volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(b1), "l"((const void *)(W_nk_fp8 + gw1 * ldw + kbase + c16)) : "memory"); \
+      } else { *(u32x4 __attribute__((address_space(3))) *)(&g_fp8B64[ST][r1][c16]) = (u32x4){0,0,0,0}; } \
+    } else { \
+      for (int e = 0; e < 16; ++e) { \
+        i64 kk = kbase + c16 + e; \
+        g_fp8A64[ST][r0][c16 + e] = (ga0 < M && kk < K) ? A_fp8[ga0 * lda + kk] : (u8)0; \
+        g_fp8A64[ST][r1][c16 + e] = (ga1 < M && kk < K) ? A_fp8[ga1 * lda + kk] : (u8)0; \
+        g_fp8B64[ST][r0][c16 + e] = (gw0 < N && kk < K) ? W_nk_fp8[gw0 * ldw + kk] : (u8)0; \
+        g_fp8B64[ST][r1][c16 + e] = (gw1 < N && kk < K) ? W_nk_fp8[gw1 * ldw + kk] : (u8)0; \
+      } \
+    } \
+  } while (0)
+
+  if (kt_start < kt_end) {
+    LOAD_FP8_SK(0, kt_start);
+    if (use_cp_async) __asm__ volatile("cp.async.commit_group;" ::: "memory");
+  }
+
+  for (int kt = kt_start; kt < kt_end; ++kt) {
+    int cur = (kt - kt_start) & 1, nxt = cur ^ 1;
+    if (kt + 1 < kt_end) {
+      LOAD_FP8_SK(nxt, kt + 1);
+      if (use_cp_async) __asm__ volatile("cp.async.commit_group;" ::: "memory");
+      if (use_cp_async) __asm__ volatile("cp.async.wait_group 1;" ::: "memory");
+    } else {
+      if (use_cp_async) __asm__ volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+
+    #pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      int koff = ks * 32;
+      u32 a0[2], a1[2], a2[2], a3[2];
+      u32 b0[4], b1[4];
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        int r = wm * 32 + mi * 16 + g;
+        a0[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8A64[cur][r][koff + t4]);
+        a1[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8A64[cur][r + 8][koff + t4]);
+        a2[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8A64[cur][r][koff + t4 + 16]);
+        a3[mi] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8A64[cur][r + 8][koff + t4 + 16]);
+      }
+      #pragma unroll
+      for (int ni = 0; ni < 4; ++ni) {
+        int c = wn * 32 + ni * 8 + g;
+        b0[ni] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8B64[cur][c][koff + t4]);
+        b1[ni] = *(const u32 __attribute__((address_space(3))) *)(&g_fp8B64[cur][c][koff + t4 + 16]);
+      }
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          __asm__ volatile(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(blk_acc[mi][ni][0]), "+f"(blk_acc[mi][ni][1]),
+              "+f"(blk_acc[mi][ni][2]), "+f"(blk_acc[mi][ni][3])
+            : "r"(a0[mi]), "r"(a1[mi]), "r"(a2[mi]), "r"(a3[mi]),
+              "r"(b0[ni]), "r"(b1[ni]));
+        }
+    }
+
+    if ((kt & 1) == 1 || kt == kt_end - 1) {
+      i64 kb = (i64)(kt >> 1);
+      float sw = is_ue8m0
+          ? ptx_ue8m0_to_f32(((const u8 *)S_w)[nb * lds + kb])
+          : ((const float *)S_w)[nb * lds + kb];
+      float cs = scale_A * sw;
+      #pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+          acc[mi][ni][0] += blk_acc[mi][ni][0] * cs;
+          acc[mi][ni][1] += blk_acc[mi][ni][1] * cs;
+          acc[mi][ni][2] += blk_acc[mi][ni][2] * cs;
+          acc[mi][ni][3] += blk_acc[mi][ni][3] * cs;
+          blk_acc[mi][ni][0] = 0.0f; blk_acc[mi][ni][1] = 0.0f;
+          blk_acc[mi][ni][2] = 0.0f; blk_acc[mi][ni][3] = 0.0f;
+        }
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+  }
+  #undef LOAD_FP8_SK
+
+  float *dst = Partial + (i64)sk_id * M * N;
+  int t2 = (lane & 3) * 2;
+  #pragma unroll
+  for (int mi = 0; mi < 2; ++mi) {
+    i64 rr0 = row0 + wm * 32 + mi * 16 + g;
+    i64 rr1 = rr0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      i64 cc0 = col0 + wn * 32 + ni * 8 + t2;
+      if (rr0 < M && cc0 + 1 < N) {
+        dst[rr0 * N + cc0]     = acc[mi][ni][0];
+        dst[rr0 * N + cc0 + 1] = acc[mi][ni][1];
+      }
+      if (rr1 < M && cc0 + 1 < N) {
+        dst[rr1 * N + cc0]     = acc[mi][ni][2];
+        dst[rr1 * N + cc0 + 1] = acc[mi][ni][3];
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Kernel 32: Deterministic Split-K Reduction + Optional QKV/SwiGLU Epilogue
+//            mode==0: C[M, N] = sum_{s=0..sk-1} Partial[s, M, N]
+//            mode==1: Split Q[M, Nq], K[M, Nk], V[M, Nv] (N = Nq + Nk + Nv)
+//            mode==2: Act[M, N/2] = silu(Gate) * Up (N = 2 * inter)
+//            Grid: ((total_out + 255) / 256, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_reduce_splitk_f32(
+    const float *Partial, float *Out0, float *Out1, float *Out2,
+    i64 M, i64 N, i64 N0, i64 N1, int split_k, int mode, int beta_zero) {
+  i64 idx = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 256 + (i64)__nvvm_read_ptx_sreg_tid_x();
+  i64 stride = M * N;
+  if (mode == 2) {
+    i64 inter = N >> 1;
+    if (idx >= M * inter) return;
+    i64 m = idx / inter;
+    i64 j = idx - m * inter;
+    float g = 0.0f, u = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+      const float *p = Partial + (i64)s * stride + m * N;
+      g += p[j];
+      u += p[j + inter];
+    }
+    float sig = 1.0f / (1.0f + ptx_exp_f32(-g));
+    Out0[idx] = (g * sig) * u;
+    return;
+  }
+  if (idx >= stride) return;
+  float sum = 0.0f;
+  for (int s = 0; s < split_k; ++s) sum += Partial[(i64)s * stride + idx];
+  if (mode == 0) {
+    Out0[idx] = beta_zero ? sum : (Out0[idx] + sum);
+  } else {
+    i64 m = idx / N;
+    i64 c = idx - m * N;
+    if (c < N0) Out0[m * N0 + c] = sum;
+    else if (c < N0 + N1) Out1[m * N1 + (c - N0)] = sum;
+    else Out2[m * (N - N0 - N1) + (c - N0 - N1)] = sum;
+  }
+}
+
+// ============================================================================
+// Kernel 33: Native BF16 MLIR 4D PagedKVWrite
+//            Converts FP32 K/V [num_tokens, n_kv, hd] -> BF16 K/V cache
+//            [num_blocks, block_size, n_kv, hd] (50% VRAM, 2x KV bandwidth!)
+//            Grid: (num_tokens, n_kv, 1), Block: (min(hd, 256), 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_paged_kv_write_bf16(
+    const float *K, i64 k_st, i64 k_sh,
+    const float *V, i64 v_st, i64 v_sh,
+    u16 *K_cache, i64 kc_sb, i64 kc_so, i64 kc_sh,
+    u16 *V_cache, i64 vc_sb, i64 vc_so, i64 vc_sh,
+    const int *slot_mapping,
+    int num_tokens, int n_kv, int block_size, int head_dim) {
+  int t = (int)__nvvm_read_ptx_sreg_ctaid_x();
+  int h = (int)__nvvm_read_ptx_sreg_ctaid_y();
+  int tid = (int)__nvvm_read_ptx_sreg_tid_x();
+  if (t >= num_tokens || h >= n_kv) return;
+  int slot = slot_mapping[t];
+  if (slot < 0) return;
+  int blk = slot / block_size;
+  int off = slot - blk * block_size;
+  const float *ks = K + (i64)t * k_st + (i64)h * k_sh;
+  const float *vs = V + (i64)t * v_st + (i64)h * v_sh;
+  u16 *kd = K_cache + (i64)blk * kc_sb + (i64)off * kc_so + (i64)h * kc_sh;
+  u16 *vd = V_cache + (i64)blk * vc_sb + (i64)off * vc_so + (i64)h * vc_sh;
+  for (int d = tid; d < head_dim; d += 256) {
+    kd[d] = ptx_f32_to_bf16(ks[d]);
+    vd[d] = ptx_f32_to_bf16(vs[d]);
+  }
+}
+
+// ============================================================================
+// Kernel 34: 8-Warp FlashDecoding Split-KV GQA PagedAttention over BF16 4D KV
+//            Grid: (num_tokens, n_heads, 1), Block: (32, 8, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_paged_attention_bf16(
+    const float *Q, i64 q_st, i64 q_sh,
+    const u16 *K_cache, i64 kc_sb, i64 kc_so, i64 kc_sh,
+    const u16 *V_cache, i64 vc_sb, i64 vc_so, i64 vc_sh,
+    const int *block_tables, i64 bt_sr,
+    const int *context_lens,
+    const int *cu_seqlens_q,
+    float *O, i64 o_st, i64 o_sh,
+    int num_tokens, int num_seqs, int n_heads, int n_kv,
+    int block_size, int head_dim, float scale, int is_causal) {
+  int tok = (int)__nvvm_read_ptx_sreg_ctaid_x();
+  int h = (int)__nvvm_read_ptx_sreg_ctaid_y();
+  int lane = (int)__nvvm_read_ptx_sreg_tid_x();
+  int wy = (int)__nvvm_read_ptx_sreg_tid_y();
+  if (tok >= num_tokens || h >= n_heads) return;
+
+  int seq = 0;
+  for (int s = 0; s < num_seqs; ++s) {
+    if (tok >= cu_seqlens_q[s] && tok < cu_seqlens_q[s + 1]) {
+      seq = s;
+      break;
+    }
+  }
+  int q_start = cu_seqlens_q[seq];
+  int q_end = cu_seqlens_q[seq + 1];
+  int q_len = q_end - q_start;
+  int qi = tok - q_start;
+  int ctx_len = context_lens[seq];
+  int max_k = is_causal ? (ctx_len - q_len + qi + 1) : ctx_len;
+  if (max_k > ctx_len) max_k = ctx_len;
+  if (max_k < 0) max_k = 0;
+
+  int gqa_group = n_heads / n_kv;
+  int kv_h = h / gqa_group;
+  const float *q_ptr = Q + (i64)tok * q_st + (i64)h * q_sh;
+  const int *bt = block_tables + (i64)seq * bt_sr;
+  float *o_ptr = O + (i64)tok * o_st + (i64)h * o_sh;
+
+  float q_reg[8];
+  float o_reg[8];
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int d = lane + k * 32;
+    q_reg[k] = (d < head_dim) ? q_ptr[d] : 0.0f;
+    o_reg[k] = 0.0f;
+  }
+
+  float m_i = -1.0e30f;
+  float l_i = 0.0f;
+  for (int pos = wy; pos < max_k; pos += 8) {
+    int lb = pos / block_size;
+    int bo = pos - lb * block_size;
+    int pb = bt[lb];
+    if (pb < 0) continue;
+    const u16 *k_ptr = K_cache + (i64)pb * kc_sb + (i64)bo * kc_so + (i64)kv_h * kc_sh;
+    const u16 *v_ptr = V_cache + (i64)pb * vc_sb + (i64)bo * vc_so + (i64)kv_h * vc_sh;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) dot += q_reg[k] * ptx_bf16_to_f32(k_ptr[d]);
+    }
+    float score = ptx_warp_reduce_sum(dot) * scale;
+    float m_new = (score > m_i) ? score : m_i;
+    float alpha = (l_i > 0.0f) ? ptx_exp_f32(m_i - m_new) : 0.0f;
+    float p_val = ptx_exp_f32(score - m_new);
+    l_i = l_i * alpha + p_val;
+    m_i = m_new;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) o_reg[k] = o_reg[k] * alpha + p_val * ptx_bf16_to_f32(v_ptr[d]);
+    }
+  }
+
+  if (lane == 0) {
+    g_fdMlirM[wy] = m_i;
+    g_fdMlirL[wy] = l_i;
+  }
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    int d = lane + k * 32;
+    if (d < head_dim) g_fdMlirO[wy][d] = o_reg[k];
+  }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  if (wy == 0) {
+    float m_global = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_fdMlirL[w] > 0.0f && g_fdMlirM[w] > m_global) m_global = g_fdMlirM[w];
+    }
+    float w_sc[8];
+    float l_global = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_fdMlirL[w] > 0.0f) {
+        float sc = ptx_exp_f32(g_fdMlirM[w] - m_global);
+        w_sc[w] = sc;
+        l_global += g_fdMlirL[w] * sc;
+      } else {
+        w_sc[w] = 0.0f;
+      }
+    }
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      int d = lane + k * 32;
+      if (d < head_dim) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) acc += g_fdMlirO[w][d] * w_sc[w];
+        o_ptr[d] = acc * inv_l;
+      }
+    }
+  }
+}
+
+
+// ============================================================================
+// Kernel 35: MLIR Embedding Lookup (`aether.embedding`)
+//            Supports both i32 (`is_i64==0`) and i64 (`is_i64==1`) token IDs.
+//            Grid: (num_tokens, (D + 255) / 256, 1), Block: (256, 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_embed_f32(
+    const void *indices, const float *table, float *out,
+    i64 num_tokens, i64 vocab_size, i64 D, int is_i64) {
+  i64 t = (i64)__nvvm_read_ptx_sreg_ctaid_x();
+  i64 d = (i64)__nvvm_read_ptx_sreg_ctaid_y() * 256 + (i64)__nvvm_read_ptx_sreg_tid_x();
+  if (t >= num_tokens || d >= D) return;
+  i64 tok = is_i64 ? ((const i64 *)indices)[t] : (i64)((const int *)indices)[t];
+  if (tok < 0) tok = 0;
+  if (tok >= vocab_size) tok = vocab_size - 1;
+  out[t * D + d] = table[tok * D + d];
+}
+
+// ============================================================================
+// Kernel 36: MLIR Ragged NeoX Half-Split RoPE (`aether.ragged_neox_rope`)
+//            X, Y: [num_tokens, num_heads, head_dim] row-major FP32
+//            positions: [num_tokens] i32 (`is_i64==0`) or i64 (`is_i64==1`)
+//            Grid: (num_tokens, num_heads, 1), Block: (head_dim / 2, 1, 1)
+// ============================================================================
+static __inline__ __attribute__((always_inline)) float ptx_sin_f32(float x) {
+  float r;
+  __asm__("sin.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+static __inline__ __attribute__((always_inline)) float ptx_cos_f32(float x) {
+  float r;
+  __asm__("cos.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+static __inline__ __attribute__((always_inline)) float ptx_lg2_f32(float x) {
+  float r;
+  __asm__("lg2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+  return r;
+}
+
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_neox_rope_f32(
+    const float *X, i64 x_st, i64 x_sh,
+    const void *positions,
+    float *Y, i64 y_st, i64 y_sh,
+    i64 num_tokens, i64 num_heads, i64 head_dim,
+    float rope_theta, int is_i64) {
+  i64 t = (i64)__nvvm_read_ptx_sreg_ctaid_x();
+  i64 h = (i64)__nvvm_read_ptx_sreg_ctaid_y();
+  i64 i = (i64)__nvvm_read_ptx_sreg_tid_x();
+  i64 half = head_dim >> 1;
+  if (t >= num_tokens || h >= num_heads || i >= half) return;
+  i64 pos = is_i64 ? ((const i64 *)positions)[t] : (i64)((const int *)positions)[t];
+  float exp_arg = -((float)(2 * i) / (float)head_dim) * ptx_lg2_f32(rope_theta);
+  float inv_freq = ptx_ex2_f32(exp_arg);
+  float angle = (float)pos * inv_freq;
+  float c = ptx_cos_f32(angle);
+  float s = ptx_sin_f32(angle);
+  const float *xs = X + t * x_st + h * x_sh;
+  float *ys = Y + t * y_st + h * y_sh;
+  float x0 = xs[i];
+  float x1 = xs[i + half];
+  ys[i]        = x0 * c - x1 * s;
+  ys[i + half] = x1 * c + x0 * s;
 }

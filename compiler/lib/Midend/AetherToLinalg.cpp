@@ -1766,7 +1766,119 @@ struct LowerEmbeddingOp : public OpConversionPattern<aether::EmbeddingOp> {
           Value elem = nb.create<tensor::ExtractOp>(nloc, table, ValueRange{tokIdx, dIdx});
           nb.create<linalg::YieldOp>(nloc, elem);
         });
+    generic->setAttr("aether.semantic_op", rewriter.getStringAttr("embedding"));
     rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
+/// Lower `aether.custom "aether.ragged_neox_rope"(x[T, H, D], positions[T]) {rope_theta = ...}`
+/// into standard hardware-agnostic `scf.for` + `math.powf`/`math.cos`/`math.sin` (works on x86, RVV, CUDA!).
+struct LowerRaggedNeoXRoPECustomOp : public OpConversionPattern<aether::CustomOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::CustomOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    if (op.getSymbol() != "aether.ragged_neox_rope" ||
+        adaptor.getOperands().size() != 2 || op.getNumResults() != 1)
+      return failure();
+    Location loc = op.getLoc();
+    Value xVal = adaptor.getOperands()[0];
+    Value posVal = adaptor.getOperands()[1];
+    auto xTy = dyn_cast<RankedTensorType>(xVal.getType());
+    auto posTy = dyn_cast<RankedTensorType>(posVal.getType());
+    if (!xTy || xTy.getRank() != 3 || !posTy || posTy.getRank() != 1)
+      return failure();
+    Type elemTy = xTy.getElementType();
+    if (!elemTy.isF32())
+      return failure();
+
+    float ropeTheta = 10000.0f;
+    if (auto params = op.getParameters()) {
+      if (auto ta = dyn_cast_or_null<FloatAttr>(params.get("rope_theta")))
+        ropeTheta = static_cast<float>(ta.getValueAsDouble());
+    }
+
+    Value c0 = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+    Value c2 = rewriter.create<arith::ConstantIndexOp>(loc, 2);
+    Value numTokens = xTy.isDynamicDim(0)
+                          ? Value(rewriter.create<tensor::DimOp>(loc, xVal, 0))
+                          : Value(rewriter.create<arith::ConstantIndexOp>(loc, xTy.getDimSize(0)));
+    Value nHeads = xTy.isDynamicDim(1)
+                       ? Value(rewriter.create<tensor::DimOp>(loc, xVal, 1))
+                       : Value(rewriter.create<arith::ConstantIndexOp>(loc, xTy.getDimSize(1)));
+    Value headDim = xTy.isDynamicDim(2)
+                        ? Value(rewriter.create<tensor::DimOp>(loc, xVal, 2))
+                        : Value(rewriter.create<arith::ConstantIndexOp>(loc, xTy.getDimSize(2)));
+    Value halfDim = rewriter.create<arith::DivSIOp>(loc, headDim, c2);
+
+    auto outMemTy = MemRefType::get(xTy.getShape(), elemTy);
+    SmallVector<Value> dynDims;
+    if (xTy.isDynamicDim(0)) dynDims.push_back(numTokens);
+    if (xTy.isDynamicDim(1)) dynDims.push_back(nHeads);
+    if (xTy.isDynamicDim(2)) dynDims.push_back(headDim);
+    Value outBuf = rewriter.create<memref::AllocOp>(loc, outMemTy, dynDims);
+
+    Value thetaF = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(ropeTheta));
+    Value negTwoF = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(-2.0f));
+    Value hdI64 = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(), headDim);
+    Value hdF = rewriter.create<arith::SIToFPOp>(loc, elemTy, hdI64);
+
+    bool singleTok = !xTy.isDynamicDim(0) && xTy.getDimSize(0) == 1;
+    bool singleHead = !xTy.isDynamicDim(1) && xTy.getDimSize(1) == 1;
+
+    auto tLoop = rewriter.create<scf::ForOp>(loc, c0, numTokens, c1);
+    if (!singleTok) {
+      tLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("ragged_neox_rope"));
+      tLoop->setAttr("aether.rope_theta", rewriter.getF32FloatAttr(ropeTheta));
+    }
+    {
+      OpBuilder::InsertionGuard gT(rewriter);
+      rewriter.setInsertionPointToStart(tLoop.getBody());
+      Value t = tLoop.getInductionVar();
+      Value posRaw = rewriter.create<tensor::ExtractOp>(loc, posVal, ValueRange{t});
+      Value posF = rewriter.create<arith::SIToFPOp>(loc, elemTy, posRaw);
+
+      auto hLoop = rewriter.create<scf::ForOp>(loc, c0, nHeads, c1);
+      if (singleTok && !singleHead) {
+        hLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("ragged_neox_rope"));
+        hLoop->setAttr("aether.rope_theta", rewriter.getF32FloatAttr(ropeTheta));
+      }
+      rewriter.setInsertionPointToStart(hLoop.getBody());
+      Value h = hLoop.getInductionVar();
+
+      auto dLoop = rewriter.create<scf::ForOp>(loc, c0, halfDim, c1);
+      if (singleTok && singleHead) {
+        dLoop->setAttr("aether.semantic_op", rewriter.getStringAttr("ragged_neox_rope"));
+        dLoop->setAttr("aether.rope_theta", rewriter.getF32FloatAttr(ropeTheta));
+      }
+      rewriter.setInsertionPointToStart(dLoop.getBody());
+      Value i = dLoop.getInductionVar();
+      Value iPlusHalf = rewriter.create<arith::AddIOp>(loc, i, halfDim);
+      Value iI64 = rewriter.create<arith::IndexCastOp>(loc, rewriter.getI64Type(), i);
+      Value iF = rewriter.create<arith::SIToFPOp>(loc, elemTy, iI64);
+      Value exponent = rewriter.create<arith::DivFOp>(
+          loc, rewriter.create<arith::MulFOp>(loc, negTwoF, iF), hdF);
+      Value invFreq = rewriter.create<math::PowFOp>(loc, thetaF, exponent);
+      Value angle = rewriter.create<arith::MulFOp>(loc, posF, invFreq);
+      Value cosV = rewriter.create<math::CosOp>(loc, angle);
+      Value sinV = rewriter.create<math::SinOp>(loc, angle);
+      Value x0 = rewriter.create<tensor::ExtractOp>(loc, xVal, ValueRange{t, h, i});
+      Value x1 = rewriter.create<tensor::ExtractOp>(loc, xVal, ValueRange{t, h, iPlusHalf});
+      Value y0 = rewriter.create<arith::SubFOp>(
+          loc, rewriter.create<arith::MulFOp>(loc, x0, cosV),
+          rewriter.create<arith::MulFOp>(loc, x1, sinV));
+      Value y1 = rewriter.create<arith::AddFOp>(
+          loc, rewriter.create<arith::MulFOp>(loc, x1, cosV),
+          rewriter.create<arith::MulFOp>(loc, x0, sinV));
+      rewriter.create<memref::StoreOp>(loc, y0, outBuf, ValueRange{t, h, i});
+      rewriter.create<memref::StoreOp>(loc, y1, outBuf, ValueRange{t, h, iPlusHalf});
+    }
+
+    Value outTensor = rewriter.create<bufferization::ToTensorOp>(
+        loc, outBuf, /*restrict=*/true, /*writable=*/true);
+    rewriter.replaceOp(op, outTensor);
     return success();
   }
 };
@@ -2542,7 +2654,7 @@ struct ConvertAetherToLinalgPass
                  LowerBroadcastToOp, LowerSliceOp, LowerRMSNormOp,
                  LowerMatmulOp, LowerGroupedMatmulOp,
                  LowerQuantDequantizeOp, LowerTransposeOp,
-                 LowerAllReduceOp, LowerAllGatherOp, LowerAllToAllOp, LowerSoftplusCustomOp, LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
+                 LowerAllReduceOp, LowerAllGatherOp, LowerAllToAllOp, LowerSoftplusCustomOp, LowerRaggedNeoXRoPECustomOp, LowerEmbeddingOp, LowerSoftmaxOp, LowerLayerNormOp,
                  LowerReshapeOp, LowerConcatOp>(converter, ctx);
     for (StringRef uOp : {"aether.neg", "aether.exp", "aether.sqrt", "aether.tanh", "aether.sigmoid", "aether.gelu"})
       patterns.add<LowerUnaryMathOp>(converter, ctx, uOp);

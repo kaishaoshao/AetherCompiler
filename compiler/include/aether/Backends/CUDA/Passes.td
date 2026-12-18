@@ -25,7 +25,9 @@ def AetherOutlineCUDAKernels : Pass<"aether-outline-cuda-kernels", "mlir::Module
     Option<"fuseHorizontalMlp", "fuse-horizontal-mlp", "bool", /*default=*/"false",
            "Fuse sibling Gate+Up GEMMs + SwiGLU into a single @aether_cuda_fused_gate_up_swiglu_f32 call">,
     Option<"fuseAddRmsNorm", "fuse-add-rmsnorm", "bool", /*default=*/"false",
-           "Fuse Residual Add + RMSNorm into a single @aether_cuda_add_rmsnorm_f32 call">
+           "Fuse Residual Add + RMSNorm into a single @aether_cuda_add_rmsnorm_f32 call">,
+    Option<"fuseHorizontalQkv", "fuse-horizontal-qkv", "bool", /*default=*/"false",
+           "Fuse sibling FP8 Q+K+V projections sharing the same input into a single @aether_cuda_fused_fp8_qkv call">
   ];
   let dependentDialects = [
     "::mlir::func::FuncDialect",
