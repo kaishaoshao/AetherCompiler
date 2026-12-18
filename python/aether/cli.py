@@ -464,7 +464,7 @@ def main() -> None:
         help="Target backend to compile into a deployable `aether_package.json` (default: none = frontend .aetherbc only)",
     )
     parser.add_argument("--target-profile", default=None, help="Midend TargetProfile preset name")
-    parser.add_argument("--target-json", default=None, help="External TargetProfile JSON path (e.g. targets/custom_npu_256k.json)")
+    parser.add_argument("--target-json", default=None, help="External TargetProfile JSON path (e.g. targets/npu/custom_npu_256k.json)")
     parser.add_argument("--flash-attention", action="store_true", help="Enable Midend Online-Softmax Tiled FlashAttention fusion")
     parser.add_argument("--flash-br", type=int, default=32, help="FlashAttention query tile size Br (default: 32)")
     parser.add_argument("--flash-bc", type=int, default=32, help="FlashAttention KV tile size Bc (default: 32)")

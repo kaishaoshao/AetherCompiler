@@ -453,7 +453,7 @@ def format_ascii_timeline(sim_result: dict, width: int = 64) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Compile .aetherbc -> NPU CmdStream -> Cycle-Accurate Multi-Engine Sim")
     ap.add_argument("bc_path", type=Path, help="Input frozen .aetherbc path")
-    ap.add_argument("--target-json", type=Path, default=RV_DIR / "targets/custom_npu_256k.json")
+    ap.add_argument("--target-json", type=Path, default=RV_DIR / "targets/npu/custom_npu_256k.json")
     ap.add_argument("--no-pingpong", action="store_true")
     ap.add_argument("--clock-ghz", type=float, default=1.0)
     ap.add_argument("--trace-out", type=Path, default=None)

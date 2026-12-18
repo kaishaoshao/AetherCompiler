@@ -1,15 +1,15 @@
 add_mlir_library(AetherMidend
-  TargetSpec.cpp
-  AetherToLinalg.cpp
-  AetherToLinalgElementwise.cpp
-  AetherToLinalgMatmulQuant.cpp
-  AetherToLinalgAttentionNorm.cpp
-  AetherToLinalgControlFlow.cpp
-  AetherLinalgFuse.cpp
-  AetherScheduleMinPeak.cpp
-  AetherLinalgTile.cpp
-  AetherStaticMemoryPlan.cpp
-  AetherDMAStaging.cpp
+  Target/TargetSpec.cpp
+  Conversion/AetherToLinalg.cpp
+  Conversion/AetherToLinalgElementwise.cpp
+  Conversion/AetherToLinalgMatmulQuant.cpp
+  Conversion/AetherToLinalgAttentionNorm.cpp
+  Conversion/AetherToLinalgControlFlow.cpp
+  Transforms/AetherLinalgFuse.cpp
+  Transforms/AetherScheduleMinPeak.cpp
+  Transforms/AetherLinalgTile.cpp
+  Transforms/AetherStaticMemoryPlan.cpp
+  Transforms/AetherDMAStaging.cpp
 
   DEPENDS
   AetherMidendPassIncGen

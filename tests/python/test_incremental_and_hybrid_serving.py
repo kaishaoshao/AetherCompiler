@@ -245,7 +245,7 @@ def test_synthesized_step_ir_and_state_contract_in_c99_multi_backend_serving(tmp
     for be, extra in [
         ("x86_cpu", []),
         ("riscv_gcv", ["--outline-ukernel", "--vlen", "256"]),
-        ("cuda", ["--target-json", str(REPO_ROOT / "targets/nvidia_rtx5060ti_sm120.json")]),
+        ("cuda", ["--target-json", str(REPO_ROOT / "targets/gpu/nvidia_rtx5060ti_sm120.json")]),
     ]:
         out_dir = tmp_path / f"pkg_{be}"
         subprocess.run(

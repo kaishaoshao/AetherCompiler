@@ -76,7 +76,7 @@ def test_pure_c99_serving_engine_multi_backend_parity(tmp_path: Path):
     pkg_rvv = _compile_pkg(bc, "riscv_gcv", tmp_path / "pkg_rvv", ["--outline-ukernel", "--vlen", "256"])
     pkg_cuda = _compile_pkg(
         bc, "cuda", tmp_path / "pkg_cuda",
-        ["--target-json", str(REPO_ROOT / "targets" / "nvidia_rtx5060ti_sm120.json")],
+        ["--target-json", str(REPO_ROOT / "targets" / "gpu" / "nvidia_rtx5060ti_sm120.json")],
     )
 
     # 1. Serve 4 concurrent requests on x86_cpu via pure-C99 aether-serve

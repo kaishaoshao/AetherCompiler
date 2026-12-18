@@ -46,7 +46,7 @@ def test_npu_cmdstream_pingpong_speedup_and_chrome_trace_schema(tmp_path: Path):
     bc_path = tmp_path / "swiglu.aetherbc"
     CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc_path, opt_pipeline=True)
 
-    mid_json = TARGETS_DIR / "custom_npu_256k.json"
+    mid_json = TARGETS_DIR / "npu" / "custom_npu_256k.json"
     cs_serial = compile_aetherbc_to_npu_cmdstream(bc_path, tmp_path / "serial", target_json=mid_json, enable_pingpong=False)
     cs_pp = compile_aetherbc_to_npu_cmdstream(bc_path, tmp_path / "pingpong", target_json=mid_json, enable_pingpong=True)
 

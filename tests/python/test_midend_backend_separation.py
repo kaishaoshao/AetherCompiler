@@ -46,10 +46,10 @@ def test_shared_targets_directory_all_profiles_valid():
         "riscv_rv64gcv_256.json",
         "x86_64_avx2.json",
     }
-    found = {p.name for p in targets_dir.glob("*.json")}
+    found = {p.name: p for p in targets_dir.rglob("*.json")}
     assert expected.issubset(found), f"Missing target JSONs: {expected - found}"
     for name in expected:
-        data = json.loads((targets_dir / name).read_text(encoding="utf-8"))
+        data = json.loads(found[name].read_text(encoding="utf-8"))
         assert "target_id" in data and "compute" in data and "memory_tiers" in data
 
 
@@ -127,7 +127,7 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     manifest = compile_aetherbc_to_midend(
         bc_path,
         mid_dir,
-        target_json=REPO_ROOT / "targets" / "custom_npu_256k.json",
+        target_json=REPO_ROOT / "targets" / "npu" / "custom_npu_256k.json",
         fuse=True,
         schedule_min_peak=True,
         static_plan=True,
@@ -166,7 +166,7 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     npu_cs = compile_midend_to_npu_cmdstream(
         manifest_path,
         tmp_path / "be_npu",
-        target_json=REPO_ROOT / "targets" / "custom_npu_256k.json",
+        target_json=REPO_ROOT / "targets" / "npu" / "custom_npu_256k.json",
         enable_pingpong=True,
     )
     sim = simulate_npu_cmdstream(npu_cs)

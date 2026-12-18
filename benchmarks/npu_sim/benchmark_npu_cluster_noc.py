@@ -43,7 +43,7 @@ def bench_explicit_collective_tp_and_ep(trace_dir: Path) -> dict:
     """Compile real multi-card TP (`all_reduce`) and EP (`all_to_all`) `.aetherbc` -> NPU NoC Sim!"""
     with tempfile.TemporaryDirectory(prefix="aether_noc_coll_") as td:
         wd = Path(td)
-        dc_json = REPO_ROOT / "targets" / "datacenter_npu_2m.json"
+        dc_json = REPO_ROOT / "targets" / "npu" / "datacenter_npu_2m.json"
 
         # 1) 2-NPU Tensor-Parallel SwiGLU with explicit ops.all_reduce
         d0, d1 = DeviceRef.NPU(0), DeviceRef.NPU(1)
@@ -123,8 +123,8 @@ def bench_cluster_scaling_dse(trace_dir: Path) -> dict:
         print("-" * 88)
 
         for chip_name, tjson, noc_bw in (
-            ("Mid-256K", REPO_ROOT / "targets/custom_npu_256k.json", 128.0),
-            ("DC-2MB", REPO_ROOT / "targets/datacenter_npu_2m.json", 512.0),
+            ("Mid-256K", REPO_ROOT / "targets/npu/custom_npu_256k.json", 128.0),
+            ("DC-2MB", REPO_ROOT / "targets/npu/datacenter_npu_2m.json", 512.0),
         ):
             scaling[chip_name] = {}
             base_cycles = None

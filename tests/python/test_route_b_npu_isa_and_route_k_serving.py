@@ -275,7 +275,7 @@ def test_repo_complexity_auditor_and_new_code_hygiene():
     # Every function in our new Route B & Route K C99/Python files must remain cleanly modular!
     for f in rep["top_cc_hotspots"]:
         assert f["file"] not in (
-            "runtime/src/aether_npu_iss.c",
-            "runtime/src/aether_llm_engine.c",
+            "runtime/lib/NPU/aether_npu_iss.c",
+            "runtime/lib/Serving/aether_llm_engine.c",
             "tools/aether_openai_server.py",
         ), f"New Route B/K file appeared in Top-15 complexity hotspots: {f}"

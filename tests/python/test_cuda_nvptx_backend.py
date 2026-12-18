@@ -83,7 +83,7 @@ def test_cuda_target_specs_and_contract_guard(tmp_path: Path):
     from midend.run_midend import MIDEND_CONTRACT_VERSION, validate_midend_contract
 
     for fname in ("nvidia_rtx5060ti_sm120.json", "nvidia_rtx_pro6000_sm120.json"):
-        p = REPO_ROOT / "targets" / fname
+        p = REPO_ROOT / "targets" / "gpu" / fname
         assert p.is_file(), f"Missing target spec {p}"
         data = json.loads(p.read_text(encoding="utf-8"))
         assert "target_id" in data and "compute" in data and "memory_tiers" in data
@@ -157,7 +157,7 @@ def test_unified_cli_cuda_package_and_c_runtime_inspect(tmp_path: Path):
         sys.executable, "-B", "-m", "aether.cli",
         "--bytecode", str(bc),
         "--backend", "cuda",
-        "--target-json", str(REPO_ROOT / "targets" / "nvidia_rtx5060ti_sm120.json"),
+        "--target-json", str(REPO_ROOT / "targets" / "gpu" / "nvidia_rtx5060ti_sm120.json"),
         "--fuse",
         "--static-plan",
         "--out-dir", str(out_dir),

@@ -43,9 +43,9 @@ from npu_sim import (
 
 
 TARGETS = [
-    ("Edge-128K", REPO_ROOT / "targets" / "edge_npu_128k.json"),
-    ("Mid-256K", REPO_ROOT / "targets" / "custom_npu_256k.json"),
-    ("DC-2MB", REPO_ROOT / "targets" / "datacenter_npu_2m.json"),
+    ("Edge-128K", REPO_ROOT / "targets" / "npu" / "edge_npu_128k.json"),
+    ("Mid-256K", REPO_ROOT / "targets" / "npu" / "custom_npu_256k.json"),
+    ("DC-2MB", REPO_ROOT / "targets" / "npu" / "datacenter_npu_2m.json"),
 ]
 
 

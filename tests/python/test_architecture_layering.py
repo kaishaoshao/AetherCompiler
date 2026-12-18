@@ -170,3 +170,35 @@ def test_backend_registry_lazy_discovery_and_extensibility():
     finally:
         from backends import registry as _reg
         _reg._REGISTRY.pop("custom_npu_test", None)
+
+
+def test_llvm_style_multilevel_directory_layout():
+    """Verify LLVM-style multi-level hierarchy for compiler/, runtime/, targets/, docs/, benchmarks/, tests/."""
+    required_dirs = [
+        "compiler/lib/Midend/Conversion",
+        "compiler/lib/Midend/Transforms",
+        "compiler/lib/Midend/Target",
+        "compiler/lib/Backends/CUDA",
+        "compiler/lib/Backends/RISCV",
+        "compiler/lib/Backends/NPU",
+        "runtime/lib/Core",
+        "runtime/lib/Serving",
+        "runtime/lib/NPU",
+        "targets/cpu",
+        "targets/gpu",
+        "targets/npu",
+        "tests/mlir/Dialect",
+        "tests/mlir/Transforms",
+        "tests/mlir/Conversion",
+        "tests/mlir/Diagnostics",
+        "benchmarks/cuda",
+        "benchmarks/riscv",
+        "benchmarks/npu_sim",
+        "docs/architecture",
+        "docs/frontend",
+        "docs/midend",
+        "docs/backends",
+        "docs/runtime",
+    ]
+    missing = [d for d in required_dirs if not (REPO_ROOT / d).is_dir()]
+    assert not missing, f"Missing LLVM-style multi-level directories: {missing}"

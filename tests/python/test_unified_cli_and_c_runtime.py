@@ -79,7 +79,7 @@ def test_unified_cli_packages_and_pure_c_runtime_x86_and_rvv_4t(tmp_path: Path):
         [
             sys.executable, "-B", "-m", "aether.cli",
             "--bytecode", str(bc_path), "--out-dir", str(pkg_npu),
-            "--backend", "npu_sim", "--target-json", str(REPO_ROOT / "targets/custom_npu_256k.json"),
+            "--backend", "npu_sim", "--target-json", str(REPO_ROOT / "targets/npu/custom_npu_256k.json"),
             "--fuse", "--static-plan",
         ],
         check=True, capture_output=True, text=True,

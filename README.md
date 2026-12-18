@@ -1,85 +1,108 @@
-# AetherCompiler Frontend (`dev/frontend`)
+# AetherCompiler
 
-**面向未知 NPU 中后端的商业级、教程化、高度模块化 AI 编译器前端（Modular / MAX 架构风格）**
+**面向多代异构芯片（GPU / RISC-V / x86 / 自研 NPU）的商业级、全栈 MLIR-19 AI 编译器与纯 C99 推理运行时。**
 
-`dev/frontend` 从零独立构建，已实测将 **8 套真实开源模型权重（稠密 LLM / FP8 / W4A16 AWQ INT4 / 32 专家 MoE / 音频 Whisper / 视觉 ViT / O(1) 循环状态 Mamba SSM / 图文多模态 SmolVLM）** 与 **双黑盒工业生态（`torch.export` / `ONNX Opset 14–21`）** 统一下降到由 **原生 C++17 MLIR-19** 校验并导出的唯一硬件无关契约层（`aether` 方言 / `.aetherbc` 字节码），并配套 **多卡 TP/EP 切分**、**L3 水平 GEMM 融合优化**、**SHA-256 `.aetherbc` 磁盘编译缓存**、**`scikit-build-core` 零配置 `pip install -e .` + `aether-compile` CLI**、**严格隔离的 `AetherToLinalg` 中后端对接模板** 以及 **GitHub Actions CI 自动化门禁**。
-
----
-
-## 全栈实测验证矩阵（`CTest 29/29 (含 Clang-19 ASan+UBSan)` · `13 套真实模型` · `RISC-V 64-bit RV64GC/RVV 1.0 后端`）
-
-| 架构 / 能力 | 真实开源权重 / 验证目标 | 原生 `.aetherbc` | 实测 Golden 对拍 & 输出 |
-| :--- | :--- | :---: | :--- |
-| **稠密 LLM** | `Qwen/Qwen3-0.6B` (28L, QK-Norm) | 支持导出 | `CosSim=1.000000, MaxDiff=0.00e+00`, `'The capital of France is' -> ' Paris. ...'` |
-| **FP8 块量化 LLM** | `Qwen/Qwen3-0.6B-FP8` (F8_E4M3 128×128) | `41.5 KB` | `CosSim=1.000000, MaxDiff=0.00e+00`, `'The capital of France is' -> ' Paris. The capital of'` |
-| **W4A16 INT4 AWQ** | `Qwen/Qwen2.5-0.5B-Instruct-AWQ` (g=128) | `44.3 KB` | `CosSim=1.000000, MaxDiff=0.00e+00`, `'The capital of France is' -> ' Paris. The capital of'` |
-| **32 专家稀疏 MoE** | `ibm-granite/granite-3.1-1b-a400m-instruct` | 支持导出+特化 | `CosSim=1.000000, MaxDiff=1.91e-06`, `'The capital of France is' -> ' Paris.\nParagraph 0 states'` |
-| **语音 Encoder-Decoder** | `openai/whisper-tiny` (Conv1d + Cross-Attn) | 支持导出 | Encoder & Decoder 均 `CosSim=1.000000, MaxDiff=0.00e+00` |
-| **视觉 ViT** | `WinKawaks/vit-tiny-patch16-224` (Conv2d + Concat/Slice) | `17.7 KB` | Batch=1 `MaxDiff=0.00e+00`, Batch=2 `CosSim=1.000000` |
-| **循环状态 SSM** | `state-spaces/mamba-130m-hf` (24L O(1) State Buffer) | `15.0 KB` | Prefill & Decode 均 `CosSim=1.000000, MaxDiff=0.00e+00`, 续写 `' in the city of Paris'` |
-| **图文多模态 VLM** | `HuggingFaceTB/SmolVLM-256M-Instruct` (SigLIP+PixelShuffle+30L) | `19.8 + 26.5 KB` | Vision & 30L Decoder 均 `CosSim=1.000000, MaxDiff=0.00e+00` |
-| **多卡分布式 TP / EP** | 2-NPU TP SwiGLU & 2-NPU EP 32-Expert MoE | `1.4 / 2.1 KB` | `CosSim=1.000000, MaxDiff < 6e-07`（与单卡 Golden 一致） |
-| **L3 优化 & 中后端模板** | `--aether-opt-pipeline`（水平 GEMM 融合）+ `--aether-to-linalg` | `CTest 15/15` | 2 matmuls → 1 fused GEMM + 2 slices；零 `aether.*` 残留输出标准 `func + linalg` |
-| **商业打包与磁盘缓存** | `pip install -e .` + `aether-compile` + `CompileCache` | 原子落盘 + 往返校验 | 零 `PYTHONPATH` 导入 `aether._core`；二次编译 `cache_hit=true` 比特级一致 |
-| **ABI / 权重重排 / 单源构图** | `BytecodeDialectInterface v1.0` + `aether.weight_plan` + `aether.call` | `via_direct_builder=True` | L3 融合权重离线打包 Golden 对拍 `CosSim=1.000000`；16L 子图复用 `.aetherbc` 压缩 `1.58×` |
-| **芯片选型分析与商业加固** | `aether-analyze` + `AetherCompileError` + LRU/ABI 缓存 + ASan/UBSan | 零源码吃 `.aetherbc` | 8 套真实模型 SRAM/HBM/通信实测表；Clang-19 ASan+UBSan `22/22` 全绿；构图 `0.13s/28L` |
-| **进阶 IR 与自动子图切分** | `aether.cond`/`while` + L0 `assume` + AMP `bf16` + `HybridPartitionedModel` | 多段 `.aetherbc` + Fallback | `ceildiv` 整除归约 + 矛盾拦截；`torch.export`/`ONNX` 含 `TopK` 自动切图对拍 `CosSim=1.000000` |
-| **2026 旗舰前沿原语与模型库** | `Qwen2.5-VL-7B` / `DeepSeek-V4 & V4.1` / `Qwen4-35B-A3B` / `Kimi-K3.1-Pro` (Blackwell GPU) | `!aether.fp8_e8m0fnu` / `!aether.fp4_e2m1fn` / `grouped_matmul` | 7B 端到端 `0.00e+00`；`FP8_E8M0` 量化转置折叠 `0.00e+00`；256E 3D MoE `0.30 ms` 编译；MXFP4 `CosSim=1.000000` |
+采用 Modular / MAX 风格前端与严格物理隔离的三层契约架构：前端模型生态、硬件参数化中端、五大可插拔后端彼此零耦合，零 PyTorch/cuBLAS 依赖即可将主流大模型静态编译为原生可执行产物。
 
 ---
 
-## 快速构建、一键安装与验证
+## 三层架构与双契约边界
 
-```bash
-# 1. 编译 C++ MLIR-19 全栈（含独立隔离的 Conversion/AetherToLinalg）并运行 29/29 CTest
-bash scripts/setup_mlir19.sh
-cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
-  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir -DPython_EXECUTABLE=$(pwd)/.venv/bin/python3
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
-
-# 2. 通过 scikit-build-core 一键 editable 安装（直接产出 aether._core + aether-compile CLI，无需 PYTHONPATH）
-CC=clang-19 CXX=clang++-19 CMAKE_ARGS="-DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir" \
-  .venv/bin/pip install --no-build-isolation --no-deps -e .
-
-# 3. 使用商业 CLI 一键编译模型为 `.aetherbc` 产物包（支持 L3 融合与 SHA-256 磁盘缓存）
-.venv/bin/aether-compile --model vit \
-  --model-dir /home/kaikai/learn/models/vit-tiny-patch16-224 \
-  --out-dir /tmp/vit_bundle --specialize batch=1 --opt-pipeline --cache-dir ~/.cache/aether_compiler
-
-# 3b. 直接基于 `.aetherbc` 输出芯片选型静态分析报告（FLOPs / 峰值 SRAM 激活 / KV 状态 / 多卡通信）
-.venv/bin/aether-analyze --bytecode /tmp/vit_bundle/vit_classifier.aetherbc --bind batch=1 --target v0
-
-# 3c. 一条命令导出 2026 前沿架构（qwen4-moe / deepseek-v4 / deepseek-v41 / kimi-k3）完整交付包 + 芯片选型报告
-#     （免下载权重直接跑官方架构预设，或通过 --model-dir 指向真实 checkpoint 的 config.json）
-.venv/bin/aether-compile --model deepseek-v4 --out-dir /tmp/ds4_bundle --opt-pipeline --analyze --analyze-bind batch=1,seq_len=128 --target v0
-.venv/bin/aether-compile --model qwen4-moe   --out-dir /tmp/q4_bundle  --opt-pipeline --analyze --analyze-bind batch=1,seq_len=128 --target v0
-.venv/bin/aether-compile --model kimi-k3     --out-dir /tmp/k3_bundle  --opt-pipeline --analyze --mxfp4-logical --analyze-bind batch=1,seq_len=128
-
-# 4. 运行验证门禁
-# 4a) 轻量级原生门禁（无需 PyTorch 与本地权重，与 .github/workflows/ci.yml 一致）
-.venv/bin/python3 -m pytest -v tests/python/
-
-# 4b) 全量 60 项端到端门禁（含 8 套真实开源权重 + 200 轮 Fuzz + 磁盘缓存 + 原生 aether._core）
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 -m pytest -v tests/python/
+```text
+  PyTorch / ONNX / HF / Python DSL
+        │
+        ▼  Layer 1: Frontend (aether_r -> aether + aether_sh)
+  ══ Contract #1: model.aetherbc + weight_plan.json
+        │
+        ▼  Layer 2: Midend (AetherToLinalg -> Fuse -> MinPeak -> Tile -> StaticPlan -> DMA)
+  ══ Contract #2: model.mid.mlir + midend_manifest.json   (+ targets/{cpu,gpu,npu}/*.json)
+        │
+        ▼  Layer 3: Pluggable Backends (backends/registry.py)
+        ├── cuda     -> 单一动态 .so (37 PTX 8.5 内核 + CUDA Graph)
+        ├── riscv    -> 裸机静态 ELF (RV64GC / RVV 1.0 手写微核)
+        ├── x86_cpu  -> 原生 x86_64 AVX2 .so
+        ├── npu_isa  -> AetherNPU-64 v1.0 二进制 (.anpu) + C99 比特级 ISS
+        └── npu_sim  -> 多引擎命令流 + Cluster NoC 周期精确仿真
+        │
+        ▼  Layer 4: Pure-C99 Runtime (libaether_rt.a · aether-serve · OpenAI SSE)
 ```
 
 ---
 
-## 文档与四卷本教程导航
+## 核心实测成果
 
-- **架构与模块设计规范**：[docs/frontend/](docs/frontend/)
-- **版本变更日志（`v0.1.0` 仅前端部分）**：[CHANGELOG.md](CHANGELOG.md)
-- **版本发布说明（`v0.1.0-frontend`）**：[docs/frontend/RELEASE_NOTES_v0.1.0-frontend.md](docs/frontend/RELEASE_NOTES_v0.1.0-frontend.md)
-- **共享硬件配置库（`TargetProfile` JSON）**：[targets/README.md](targets/README.md)
-- **硬件参数化中端（契约 #1 `.aetherbc` → 契约 #2 `.mid.mlir`）**：[midend/README.md](midend/README.md)
-- **可插拔后端总览（RISC-V / x86_64 / NPU Sim）**：[backends/README.md](backends/README.md)（[riscv](backends/riscv/README.md) · [x86_cpu](backends/x86_cpu/README.md) · [npu_sim](backends/npu_sim/README.md)）
-- **零依赖商业 C 运行时库（`libaether_rt.a` + `aether-run`）**：[runtime/README.md](runtime/README.md)
-- **四卷本逐行代码实战教程**：[tutorials/README.md](tutorials/README.md)（`Ch00` ~ `Ch19` 全栈 `[已验证]`）
-- **工程师 30 分钟扩展速查手册**：[tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md](tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md)
-- **CI 持续集成工作流**：[.github/workflows/ci.yml](.github/workflows/ci.yml)
+| 维度 | 实测指标与验证结果 |
+| :--- | :--- |
+| **NVIDIA Blackwell (`sm_120`)** | 真实 28L **`Qwen3-0.6B-FP8`** 单一动态 `.so` (`T=?, B=?`)：`B=1` Decode **`1.5555 ms/tok` (`642.9 tok/s` = `100.8%` 官方 `vLLM 0.32.0`)**，65/65 Token 比特级一致；单次 Prefill `2.23 ms` (`4.28×`)；`B=64` `15,565 tok/s`；37 个 PTX 8.5 内核全部 `0 B` Spill |
+| **RISC-V (`RV64GCV` RVV 1.0)** | 零依赖裸机静态 ELF + 手写 RVV 1.0 `4×16` 微核 + 多核 `clone()` 线程池，真实 28L `Qwen3-0.6B-FP8` 在 QEMU 8.2.2 端到端正确续写 |
+| **自研 NPU 双轨验证** | 固定 64-bit `AetherNPU-64 v1.0` ISA + 纯 C99 比特级 ISS（与 x86 对拍 `CosSim > 0.999999`）+ 多核 NoC 周期精确仿真与 DSE |
+| **前沿模型全栈覆盖** | 稠密 LLM / FP8 / W4A16 AWQ / 32E–256E MoE / Whisper / ViT / Mamba SSM / SmolVLM / DeepSeek-V4 / Qwen4-MoE / Kimi-K3，Golden 对拍 `CosSim = 1.000000` |
+| **商业工程质量门禁** | Release CTest `45/45` · Midend-Only 裁剪 `39/39` · Pytest `100+` 全绿 · Clang-19 ASan+UBSan `45/45` · 架构隔离自动化门禁 |
+
+---
+
+## 目录结构（LLVM 风格多层级组织）
+
+```text
+AetherCompiler/
+├── compiler/                         # C++17 / MLIR-19 核心编译器
+│   ├── include/aether/               # Dialect / Contract / Transforms / Midend / Backends
+│   ├── lib/
+│   │   ├── Dialect/                  # aether / aether_r / aether_sh 方言实现
+│   │   ├── Contract/                 # .aetherbc 二进制契约编解码
+│   │   ├── Transforms/               # 前端优化 Pass（水平融合、量化折叠、AMP）
+│   │   ├── Midend/{Conversion,Transforms,Target}/   # 硬件参数化中端 Pass 库
+│   │   └── Backends/{CUDA,RISCV,NPU}/               # CMake 物理隔离后端 Pass 库
+│   └── tools/                        # aether-opt, aether-contract-test
+├── runtime/                          # 零依赖纯 C99 商业运行时 (libaether_rt.a)
+│   ├── include/aether/               # runtime / weights / serving / llm_server / npu_isa
+│   ├── lib/{Core,Serving,NPU}/       # 统一会话、.aetherw mmap、Continuous Batching、ISS
+│   ├── tools/                        # aether-run, aether-serve, aether-npu-iss
+│   └── tests/                        # 纯 C99 单元测试
+├── python/aether/                    # Modular/MAX 风格前端 SDK、模型库与 CLI
+├── midend/                           # 独立中端驱动（契约 #1 -> 契约 #2）
+├── backends/                         # 五大纯可插拔后端 (cuda/riscv/x86_cpu/npu_isa/npu_sim) + registry.py
+├── targets/{cpu,gpu,npu}/            # 外部硬件 TargetProfile JSON 配置库
+├── benchmarks/{cuda,riscv,npu_sim}/  # 独立性能基准与 DSE 套件（与 backends/ 严格分离）
+├── examples/{riscv,x86_cpu}/         # 独立端到端示例
+├── tools/                            # OpenAI HTTP/SSE 服务、代码复杂度审计
+├── docs/{architecture,frontend,midend,backends,runtime}/   # 分层技术手册
+├── tutorials/                        # Ch00 ~ Ch39 逐行代码实战教程
+└── tests/
+    ├── mlir/{Dialect,Transforms,Conversion,Diagnostics}/   # MLIR FileCheck 测试集
+    └── python/                       # 全栈端到端、差值 Fuzz 与架构隔离测试
+```
+
+---
+
+## 快速上手
+
+```bash
+# 1. 编译 C++17 MLIR-19 编译器与纯 C99 运行时，并运行 CTest 全量门禁
+cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo   -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19   -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir -DPython_EXECUTABLE=$(pwd)/.venv/bin/python3
+cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure
+
+# 2. 运行 Python 全栈测试与架构隔离门禁
+.venv/bin/python3 -B -m pytest -q tests/python/
+
+# 3. 端到端编译模型（自动走 Frontend -> Midend -> 注册后端）
+.venv/bin/aether-compile --model qwen3 --backend cuda   --target-json targets/gpu/nvidia_rtx_pro6000_sm120.json --out-dir /tmp/aether_out
+```
+
+---
+
+## 文档与导航
+
+| 文档 | 说明 |
+| :--- | :--- |
+| **[技术文档总览](docs/README.md)** | 架构与双契约规范、前端、中端、五大后端与运行时全套技术手册 |
+| **[中端技术手册](docs/midend/README.md)** | `AetherToLinalg`、零物化 FP8 融合、FlashAttention、Min-Peak 调度、双层 SRAM 静态规划、DMA |
+| **[后端技术手册](docs/backends/README.md)** | [CUDA PTX 8.5](docs/backends/cuda_nvptx.md) · [RISC-V RVV 1.0](docs/backends/riscv_rvv.md) · [x86_64 CPU](docs/backends/x86_cpu.md) · [自研 NPU ISA & Sim](docs/backends/npu_isa_and_sim.md) |
+| **[纯 C99 运行时手册](docs/runtime/README.md)** | `libaether_rt.a`、`.aetherw` mmap、Continuous Batching 服务与 OpenAI SSE |
+| **[独立性能基准套件](benchmarks/README.md)** | Blackwell vs vLLM 0.32.0、RISC-V RVV 1.0 与 NPU DSE 复现指南 |
+| **[逐行代码实战教程](tutorials/README.md)** | `Ch00` ~ `Ch39` 全栈源码级教学文档与 [新模型扩展手册](tutorials/APPENDIX_A_NEW_MODEL_PLAYBOOK.md) |
+| **[版本变更日志](CHANGELOG.md)** | `v0.1.0` 发布记录与后续演进里程碑 |
 
 ## License
 
