@@ -6,6 +6,8 @@ add_library(aether_rt STATIC
   src/aether_runtime.c
   src/aether_weights.c
   src/aether_serving.c
+  src/aether_npu_iss.c
+  src/aether_llm_engine.c
 )
 target_include_directories(aether_rt PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -39,3 +41,18 @@ add_executable(aether-serving-test tests/test_aether_serving_c.c)
 target_link_libraries(aether-serving-test PRIVATE aether_rt m)
 target_compile_options(aether-serving-test PRIVATE -Wall -Wextra -std=c99)
 
+
+add_executable(aether-npu-iss tools/aether_npu_iss_cli.c)
+target_link_libraries(aether-npu-iss PRIVATE aether_rt m)
+target_compile_options(aether-npu-iss PRIVATE -Wall -Wextra -std=c99)
+
+add_library(aether_rt_shared SHARED
+  src/aether_runtime.c
+  src/aether_weights.c
+  src/aether_serving.c
+  src/aether_npu_iss.c
+  src/aether_llm_engine.c
+)
+target_include_directories(aether_rt_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(aether_rt_shared PRIVATE -Wall -Wextra -std=c99 -fno-sanitize=all)
+target_link_libraries(aether_rt_shared PUBLIC ${CMAKE_DL_LIBS} m)

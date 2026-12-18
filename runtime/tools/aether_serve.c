@@ -1,4 +1,5 @@
 #include "aether/serving.h"
+#include "aether/llm_server.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -13,6 +14,35 @@ static void fill_deterministic(float *buf, size_t n, uint32_t seed, float scale)
   }
 }
 
+
+static int run_llm_dynamic_mode(const char *pkg_path, const char *weights_path, int num_reqs) {
+  aether_llm_config_t cfg = {pkg_path, weights_path, 32, 16, -1};
+  aether_llm_engine_t *eng = NULL;
+  aether_status_t st = aether_llm_engine_create(&cfg, &eng);
+  if (st != AETHER_OK) {
+    fprintf(stderr, "aether_llm_engine_create failed: %s\n", aether_status_string(st));
+    return 10;
+  }
+  int32_t req_ids[16];
+  if (num_reqs > 16) num_reqs = 16;
+  for (int i = 0; i < num_reqs; ++i) {
+    int32_t prompt[6] = {10 + i, 20 + i, 30 + i, 40 + i, 50 + i, 60 + i};
+    if (aether_llm_submit(eng, prompt, 3 + (i % 4), 4, &req_ids[i]) != AETHER_OK) {
+      aether_llm_engine_destroy(eng);
+      return 11;
+    }
+  }
+  while (aether_llm_num_active(eng) > 0) {
+    aether_llm_step_report_t rep;
+    if (aether_llm_step(eng, &rep) != AETHER_OK) { aether_llm_engine_destroy(eng); return 12; }
+    printf("  llm_step=%d | seqs=%d (pf=%d dec=%d) tokens=%d fin=%d | kv=%d/%d | %.2f ms\n",
+           rep.step_id, rep.num_seqs_scheduled, rep.num_prefill_seqs, rep.num_decode_seqs,
+           rep.total_tokens, rep.newly_finished, rep.kv_blocks_used, rep.kv_blocks_total, rep.step_ms);
+  }
+  aether_llm_engine_destroy(eng);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
@@ -24,12 +54,17 @@ int main(int argc, char **argv) {
   int threads = 1;
   int num_reqs = 4;
   int info_only = 0;
+  int llm_dynamic = 0;
+  const char *weights_path = NULL;
   for (int i = 2; i < argc; ++i) {
     if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     else if (strcmp(argv[i], "--requests") == 0 && i + 1 < argc) num_reqs = atoi(argv[++i]);
     else if (strcmp(argv[i], "--state-contract") == 0 && i + 1 < argc) sc_path = argv[++i];
     else if (strcmp(argv[i], "--info-only") == 0) info_only = 1;
+    else if (strcmp(argv[i], "--llm-dynamic") == 0) llm_dynamic = 1;
+    else if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights_path = argv[++i];
   }
+  if (llm_dynamic) return run_llm_dynamic_mode(pkg_path, weights_path, num_reqs);
 
   aether_serving_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));

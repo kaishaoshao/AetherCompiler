@@ -319,7 +319,7 @@ def compile_model_to_bundle(
 
 
 
-SUPPORTED_BACKENDS = ("none", "x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim")
+SUPPORTED_BACKENDS = ("none", "x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim", "npu_isa")
 
 
 def compile_bytecode_to_package(

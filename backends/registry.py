@@ -123,12 +123,27 @@ def _compile_npu_sim(
     }
 
 
+
+
+def _compile_npu_isa(
+    mid_manifest_path: Path, be_dir: Path, out_root: Path, opts: dict[str, Any]
+) -> dict[str, Any]:
+    mod = importlib.import_module("backends.npu_isa.compile_npu_isa")
+    abi = mod.compile_midend_to_npu_isa(mid_manifest_path, be_dir)
+    return {
+        "artifact_path": str(Path(abi["firmware_path"]).relative_to(out_root)),
+        "runtime_abi_path": str(Path(abi["runtime_abi_path"]).relative_to(out_root)),
+        "npu_isa_version": abi["isa_version"],
+        "npu_num_insns": abi["num_insns"],
+    }
+
 def _register_builtin_backends() -> None:
     register_backend(BackendSpec("x86_cpu", "LLVM-19 x86_64 native shared library", False, _compile_x86_cpu))
     register_backend(BackendSpec("riscv_gc", "LLVM-19 RISC-V RV64GC static ELF", False, _make_riscv_handler("rv64gc")))
     register_backend(BackendSpec("riscv_gcv", "LLVM-19 RISC-V RV64GCV (RVV 1.0) static ELF", False, _make_riscv_handler("rv64gcv")))
     register_backend(BackendSpec("cuda", "LLVM-19 NVPTX64 PTX 8.5 + pure-C99 CUDA Driver RT", False, _compile_cuda))
     register_backend(BackendSpec("npu_sim", "Cycle-accurate multi-core NPU command-stream simulator", True, _compile_npu_sim))
+    register_backend(BackendSpec("npu_isa", "AetherNPU-64 v1.0 64-bit binary ISA firmware & pure-C99 ISS", True, _compile_npu_isa))
 
 
 _register_builtin_backends()

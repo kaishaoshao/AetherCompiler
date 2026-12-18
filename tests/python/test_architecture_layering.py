@@ -81,7 +81,7 @@ def test_backends_directory_has_zero_demo_or_benchmark_scripts():
 def test_backends_python_modules_are_strictly_isolated_from_frontend_and_siblings():
     """Every backend Python module may depend ONLY on `midend` and its own target package."""
     forbidden_frontend = ("aether.models", "aether.interpreter", "aether.nn", "aether.graph")
-    backend_dirs = ("cuda", "npu_sim", "riscv", "x86_cpu")
+    backend_dirs = ("cuda", "npu_isa", "npu_sim", "riscv", "x86_cpu")
     violations: list[str] = []
 
     for be in backend_dirs:
@@ -149,7 +149,7 @@ def test_backend_registry_lazy_discovery_and_extensibility():
     from backends.registry import BackendSpec, get_backend, list_backends, register_backend
 
     names = list_backends()
-    for expected in ("x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim"):
+    for expected in ("x86_cpu", "riscv_gc", "riscv_gcv", "cuda", "npu_sim", "npu_isa"):
         assert expected in names
         spec = get_backend(expected)
         assert spec.name == expected
