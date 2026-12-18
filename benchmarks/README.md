@@ -27,14 +27,14 @@ benchmarks/
 ## 实测性能总览
 
 ### 1. NVIDIA Blackwell GPU（RTX PRO 6000 Workstation · 96 GB GDDR7 · `sm_120`）
-> 目标模型：真实 28 层 **`Qwen/Qwen3-0.6B-FP8`**（单一动态 `libqwen3_28l_dyn.so`，含 37 个编译器 Outlined PTX 8.5 内核 + GPU Argmax + BF16 `lm_head` + Shape-Bucketed CUDA Graph），对比官方 **`vLLM 0.32.0`**（FP8 + CUDA Graph）：
+> 目标模型：真实 28 层 **`Qwen/Qwen3-0.6B-FP8`**（单一动态 `libqwen3_28l_dyn.so`，含 42 个编译器 Outlined PTX 8.5 内核 + GPU Argmax + BF16 `lm_head` + Shape-Bucketed CUDA Graph），对比官方 **`vLLM 0.32.0`**（FP8 + CUDA Graph）：
 
 | 评测场景 | AetherCompiler (单动态 `.so`) | 官方 vLLM 0.32.0 | 相对效率 / 收益 | 数值/文本一致性 |
 | :--- | :---: | :---: | :---: | :---: |
-| **Prefill (`T=5`) 单次前向** | **`2.23 ms`** | — | 较逐 Token 预填充提速 **`4.28×`** | 首个输出 Token 比特级一致 |
-| **Decode (`B=1`) 延迟 / 吞吐** | **`1.5555 ms/tok` (`642.9 tok/s`)** | `1.5677 ms/tok` (`637.9 tok/s`) | **`100.8%` of vLLM（反超）** | **`65 / 65` Token 比特级完全一致** |
-| **Decode (`B=64`) 步长 / 吞吐** | **`4.1117 ms/step` (`15,565 tok/s`)** | `1.924 ms/step` (`33,264 tok/s`) | **`46.8%` of vLLM（较 FP32 `lm_head` +81.5%）** | 64 路并发全绿 |
-| **PTX 8.5 内核质量** | 37 个内核，`0 B` Local Spill，FP8 GEMV `39–40` regs | — | 零手工改写模型结构，全链路 MLIR 编译产出 | — |
+| **Prefill (`T=5`) 单次前向** | **`2.0829 ms`** | — | 较逐 Token 预填充提速 **`4.58×`** | 首个输出 Token 比特级一致 |
+| **Decode (`B=1`) 延迟 / 吞吐** | **`1.4300 ms/tok` (`699.3 tok/s`)** | `1.5677 ms/tok` (`637.9 tok/s`) | **`109.6%` of vLLM（领先 +9.6%）** | **`65 / 65` Token 比特级完全一致** |
+| **Decode (`B=64`) 步长 / 吞吐** | **`2.1703 ms/step` (`29,489 tok/s`)** | `1.924 ms/step` (`33,264 tok/s`) | **`88.6%` of vLLM（较前代 `4.11 ms` 提速 `1.895×`）** | 64 路并发全绿 + 零溢出 |
+| **PTX 8.5 内核质量** | 42 个内核，`0 B` Local Spill，含 GQA-128 256B 合并注意力 + 纯 `cp.async` FP8 MMA | — | 零手工改写模型结构，全链路 MLIR 编译产出 | — |
 
 ### 2. RISC-V 64-bit (`RV64GC` / `RV64GCV` RVV 1.0 · QEMU 8.2.2)
 - 标量 `RV64GC` 与手写 `RVV 1.0` (`VLEN=256`, `Mr=4×Nr=16`) 微核均通过纯静态裸机 ELF 验证；

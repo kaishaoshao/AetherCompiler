@@ -48,6 +48,11 @@ typedef CUresult (*fn_cuMemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
 typedef CUresult (*fn_cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
 typedef CUresult (*fn_cuStreamCreate)(CUstream *, unsigned int);
 typedef CUresult (*fn_cuStreamSynchronize)(CUstream);
+typedef void *CUevent;
+typedef CUresult (*fn_cuEventCreate)(CUevent *, unsigned int);
+typedef CUresult (*fn_cuEventRecord)(CUevent, CUstream);
+typedef CUresult (*fn_cuEventSynchronize)(CUevent);
+typedef CUresult (*fn_cuEventElapsedTime)(float *, CUevent, CUevent);
 typedef CUresult (*fn_cuStreamBeginCapture)(CUstream, int);
 typedef CUresult (*fn_cuStreamEndCapture)(CUstream, CUgraph *);
 typedef CUresult (*fn_cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, uint64_t);
@@ -161,6 +166,16 @@ typedef struct {
   CUfunction fn_mlir_embed;
   CUfunction fn_mlir_neox_rope;
   CUfunction fn_argmax_f32_i32;
+  CUfunction fn_mlir_paged_attn_bf16_gqa128;
+  CUfunction fn_gemm_fp8_mma_m64n32_f32in;
+  CUfunction fn_gemm_fp8_mma_m64n16_swiglu_f32in;
+  CUfunction fn_rmsnorm_d128_warp;
+  CUfunction fn_add_rmsnorm_out_f32_fp8;
+  CUdeviceptr d_fp8_buf[2];
+  size_t d_fp8_buf_cap[2];
+  int fp8_buf_cur;
+  CUdeviceptr fp8_cache_src;
+  int64_t fp8_cache_elems;
   int use_splitk;
   int use_kv_bf16;
   int use_lmhead_bf16;
@@ -254,6 +269,15 @@ typedef struct {
   CUdeviceptr d_rag_pos;
   size_t d_rag_pos_cap;
 
+  fn_cuLaunchKernel real_cuLaunchKernel;
+  fn_cuEventCreate cuEventCreate;
+  fn_cuEventRecord cuEventRecord;
+  fn_cuEventSynchronize cuEventSynchronize;
+  fn_cuEventElapsedTime cuEventElapsedTime;
+  CUevent prof_ev0, prof_ev1;
+  int enable_profile;
+  struct { CUfunction fn; const char *name; int calls; double total_ms; } prof_fns[64];
+  int prof_nfn;
   AetherCudaStats stats;
 } AetherCudaState;
 
@@ -273,10 +297,67 @@ static void *must_load_sym(void *h, const char *name) {
   return p;
 }
 
+static CUresult aether_profile_launch_hook(
+    CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+    unsigned int bx, unsigned int by, unsigned int bz,
+    unsigned int smem, CUstream stream, void **params, void **extra) {
+  if (!g_cuda.enable_profile || g_cuda.step_capturing) {
+    return g_cuda.real_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, stream, params, extra);
+  }
+  g_cuda.cuEventRecord(g_cuda.prof_ev0, stream);
+  CUresult rc = g_cuda.real_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, stream, params, extra);
+  g_cuda.cuEventRecord(g_cuda.prof_ev1, stream);
+  g_cuda.cuEventSynchronize(g_cuda.prof_ev1);
+  float ms = 0.0f;
+  g_cuda.cuEventElapsedTime(&ms, g_cuda.prof_ev0, g_cuda.prof_ev1);
+  for (int i = 0; i < g_cuda.prof_nfn; ++i) {
+    if (g_cuda.prof_fns[i].fn == f) {
+      g_cuda.prof_fns[i].calls++;
+      g_cuda.prof_fns[i].total_ms += (double)ms;
+      break;
+    }
+  }
+  return rc;
+}
+
+static void aether_profile_dump_and_reset(void) {
+  if (!g_cuda.enable_profile) return;
+  double tot = 0.0;
+  for (int i = 0; i < g_cuda.prof_nfn; ++i) tot += g_cuda.prof_fns[i].total_ms;
+  if (tot <= 0.0) return;
+  fprintf(stderr, "\n[AetherCUDA PROFILE] Total GPU kernel time = %.4f ms\n", tot);
+  int order[64];
+  for (int i = 0; i < g_cuda.prof_nfn; ++i) order[i] = i;
+  for (int i = 0; i < g_cuda.prof_nfn; ++i) {
+    for (int j = i + 1; j < g_cuda.prof_nfn; ++j) {
+      if (g_cuda.prof_fns[order[j]].total_ms > g_cuda.prof_fns[order[i]].total_ms) {
+        int t = order[i]; order[i] = order[j]; order[j] = t;
+      }
+    }
+  }
+  for (int k = 0; k < g_cuda.prof_nfn; ++k) {
+    int i = order[k];
+    if (g_cuda.prof_fns[i].calls == 0) continue;
+    fprintf(stderr, "  %-42s calls=%4d  total=%7.4f ms (%5.1f%%)  avg=%6.2f us\n",
+            g_cuda.prof_fns[i].name, g_cuda.prof_fns[i].calls, g_cuda.prof_fns[i].total_ms,
+            100.0 * g_cuda.prof_fns[i].total_ms / tot,
+            1000.0 * g_cuda.prof_fns[i].total_ms / g_cuda.prof_fns[i].calls);
+    g_cuda.prof_fns[i].calls = 0;
+    g_cuda.prof_fns[i].total_ms = 0.0;
+  }
+}
+
 static CUfunction must_get_fn(const char *name) {
   CUfunction fn = NULL;
   CUresult rc = g_cuda.cuModuleGetFunction(&fn, g_cuda.mod, name);
   if (rc != 0) cuda_die(name, rc);
+  if (g_cuda.prof_nfn < 64) {
+    g_cuda.prof_fns[g_cuda.prof_nfn].fn = fn;
+    g_cuda.prof_fns[g_cuda.prof_nfn].name = name;
+    g_cuda.prof_fns[g_cuda.prof_nfn].calls = 0;
+    g_cuda.prof_fns[g_cuda.prof_nfn].total_ms = 0.0;
+    g_cuda.prof_nfn++;
+  }
   return fn;
 }
 
@@ -370,6 +451,11 @@ static void cuda_ensure_init(void) {
   g_cuda.fn_mlir_embed = must_get_fn("aether_ptx_mlir_embed_f32");
   g_cuda.fn_mlir_neox_rope = must_get_fn("aether_ptx_mlir_neox_rope_f32");
   g_cuda.fn_argmax_f32_i32 = must_get_fn("aether_ptx_argmax_f32_i32");
+  g_cuda.fn_mlir_paged_attn_bf16_gqa128 = must_get_fn("aether_ptx_mlir_paged_attention_bf16_gqa128");
+  g_cuda.fn_gemm_fp8_mma_m64n32_f32in = must_get_fn("aether_ptx_gemm_fp8_mma_m64n32_f32in");
+  g_cuda.fn_gemm_fp8_mma_m64n16_swiglu_f32in = must_get_fn("aether_ptx_gemm_fp8_mma_m64n16_swiglu_f32in");
+  g_cuda.fn_rmsnorm_d128_warp = must_get_fn("aether_ptx_rmsnorm_d128_warp_f32");
+  g_cuda.fn_add_rmsnorm_out_f32_fp8 = must_get_fn("aether_ptx_add_rmsnorm_out_f32_fp8");
   const char *sk_env = getenv("AETHER_CUDA_SPLITK");
   g_cuda.use_splitk = (sk_env && sk_env[0] == '0') ? 0 : 1;
   const char *kvb_env = getenv("AETHER_CUDA_KV_BF16");
@@ -393,6 +479,21 @@ static void cuda_ensure_init(void) {
     g_cuda.cuDeviceGetName(name, sizeof(name), g_cuda.dev);
     fprintf(stderr, "[AetherCUDA v3] GPU: %s (PTX 8.5 | MMA=%d | WCache=%d | Resident=%d | Graph=%d)\n",
             name, g_cuda.use_mma, g_cuda.cache_weights, g_cuda.enable_resident, g_cuda.enable_graph);
+  }
+  const char *prof_env = getenv("AETHER_CUDA_PROFILE");
+  if (prof_env && prof_env[0] == '1') {
+    g_cuda.cuEventCreate = (fn_cuEventCreate)dlsym(g_cuda.libcuda, "cuEventCreate");
+    g_cuda.cuEventRecord = (fn_cuEventRecord)dlsym(g_cuda.libcuda, "cuEventRecord");
+    g_cuda.cuEventSynchronize = (fn_cuEventSynchronize)dlsym(g_cuda.libcuda, "cuEventSynchronize");
+    g_cuda.cuEventElapsedTime = (fn_cuEventElapsedTime)dlsym(g_cuda.libcuda, "cuEventElapsedTime");
+    if (g_cuda.cuEventCreate && g_cuda.cuEventRecord && g_cuda.cuEventSynchronize && g_cuda.cuEventElapsedTime) {
+      g_cuda.cuEventCreate(&g_cuda.prof_ev0, 0);
+      g_cuda.cuEventCreate(&g_cuda.prof_ev1, 0);
+      g_cuda.real_cuLaunchKernel = g_cuda.cuLaunchKernel;
+      g_cuda.cuLaunchKernel = aether_profile_launch_hook;
+      g_cuda.enable_profile = 1;
+      g_cuda.enable_graph = 0;
+    }
   }
   g_cuda.initialized = 1;
 }
@@ -422,6 +523,30 @@ static CUdeviceptr cuda_ensure_raw(CUdeviceptr *slot, size_t *cap, size_t bytes)
     }
   }
   return *slot;
+}
+
+static CUdeviceptr cuda_alloc_fp8_next(size_t bytes, CUdeviceptr src_f32, int64_t elems) {
+  int slot = g_cuda.fp8_buf_cur ^ 1;
+  if (g_cuda.d_fp8_buf_cap[slot] < bytes && g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
+  CUdeviceptr d = cuda_ensure_raw(&g_cuda.d_fp8_buf[slot], &g_cuda.d_fp8_buf_cap[slot], bytes);
+  g_cuda.fp8_buf_cur = slot;
+  g_cuda.fp8_cache_src = src_f32;
+  g_cuda.fp8_cache_elems = elems;
+  return d;
+}
+
+static CUdeviceptr cuda_get_or_quant_fp8_act(CUdeviceptr dA, int64_t elems) {
+  if (g_cuda.fp8_cache_src == dA && g_cuda.fp8_cache_elems == elems &&
+      g_cuda.d_fp8_buf[g_cuda.fp8_buf_cur] != 0) {
+    return g_cuda.d_fp8_buf[g_cuda.fp8_buf_cur];
+  }
+  CUdeviceptr dAq = cuda_alloc_fp8_next((size_t)elems, dA, elems);
+  float inv_sc = 1.0f;
+  void *pc[4] = {&dA, &dAq, &inv_sc, &elems};
+  unsigned int qgx = ((elems & 3) == 0) ? (unsigned int)((elems / 4 + 255) / 256)
+                                        : (unsigned int)((elems + 255) / 256);
+  g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, qgx, 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
+  return dAq;
 }
 
 static CUdeviceptr cuda_ensure_buf(int slot, size_t bytes) {
@@ -631,6 +756,8 @@ static void begin_scope_common(const void *const *in_ptrs, const size_t *in_byte
                                uint64_t sig) {
   g_cuda.cur_gslot = gcache_find_or_alloc(sig);
   g_cuda.step_active = 1;
+  g_cuda.fp8_cache_src = 0;
+  g_cuda.fp8_cache_elems = 0;
   g_cuda.step_capturing = 0;
   g_cuda.step_abort_capture = 0;
   g_cuda.step_sig = sig;
@@ -763,6 +890,7 @@ static void end_scope_common(void) {
   if ((rc = g_cuda.cuStreamSynchronize(g_cuda.stream)) != 0)
     cuda_die("cuStreamSynchronize(end_step)", rc);
   g_cuda.stats.sync_count++;
+  aether_profile_dump_and_reset();
   g_cuda.step_active = 0;
 }
 

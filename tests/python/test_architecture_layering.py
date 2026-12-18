@@ -202,3 +202,23 @@ def test_llvm_style_multilevel_directory_layout():
     ]
     missing = [d for d in required_dirs if not (REPO_ROOT / d).is_dir()]
     assert not missing, f"Missing LLVM-style multi-level directories: {missing}"
+
+
+def test_refactored_complexity_hotspots_stay_bounded():
+    """Ensure the 6 refactored complexity hotspots never regress back to CC > 45."""
+    from tools.complexity_audit import audit_repository
+
+    rep = audit_repository(REPO_ROOT)
+    assert rep["top_cc_hotspots"][0]["cc"] <= 115, f"Repo max CC regressed: {rep['top_cc_hotspots'][0]}"
+    guarded_files = {
+        "compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp": 45,
+        "compiler/lib/Backends/CUDA/CUDAHorizontalFusion.cpp": 40,
+        "compiler/lib/Midend/Transforms/AetherStaticMemoryPlan.cpp": 40,
+        "python/aether/importers/onnx_importer.py": 35,
+        "python/aether/importers/torch_export.py": 35,
+        "python/aether/interpreter/engine.py": 35,
+    }
+    for h in rep["top_cc_hotspots"]:
+        lim = guarded_files.get(h["file"])
+        if lim is not None:
+            assert h["cc"] <= lim, f"Hotspot regression in {h['file']}::{h['name']} (CC={h['cc']} > {lim})"

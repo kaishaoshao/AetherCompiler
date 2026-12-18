@@ -20,6 +20,26 @@ void aether_ptx_rmsnorm_f32(const float *X, i64 ldx,
   const float *xr = X + row * ldx;
   float *yr = Y + row * ldy;
 
+  if (D == 1024 && ((ldx & 3) == 0) && ((ldy & 3) == 0)) {
+    // Single-pass register-cached f32x4 path: reads X only ONCE!
+    f32x4 xv = *(const f32x4 *)(xr + tid * 4);
+    float ssq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+    ssq = ptx_warp_reduce_sum(ssq);
+    if (lane == 0) g_rmsWarp[wid] = ssq;
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+    float total = (tid < 8) ? g_rmsWarp[tid] : 0.0f;
+    if (wid == 0) {
+      total = ptx_warp_reduce_sum(total);
+      if (lane == 0) g_rmsWarp[0] = ptx_rsqrt_f32(total * (1.0f / 1024.0f) + eps);
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+    float inv_rms = g_rmsWarp[0];
+    f32x4 wv = *(const f32x4 *)(W + tid * 4);
+    f32x4 yv = {xv.x * inv_rms * wv.x, xv.y * inv_rms * wv.y,
+                xv.z * inv_rms * wv.z, xv.w * inv_rms * wv.w};
+    *(f32x4 *)(yr + tid * 4) = yv;
+    return;
+  }
   float ssq = 0.0f;
   for (i64 d = tid; d < D; d += 256) {
     float v = xr[d];
@@ -381,5 +401,101 @@ void aether_ptx_argmax_f32_i32(const float *X, i64 ldx, int *Out, i64 M, i64 V) 
       }
     }
     if (lane == 0) Out[row] = wi;
+  }
+}
+
+
+// ============================================================================
+// #41: 1-Warp Register-Cached f32x4 RMSNorm for D=128 (Q/K Head Norm)
+// Grid: (ceil(M/8), 1, 1), Block: (256, 1, 1) — 8 independent rows/CTA,
+// ZERO bar.sync, ZERO SMEM, single coalesced 512B load!
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_rmsnorm_d128_warp_f32(
+    const float *X, i64 ldx, const float *W, float *Y, i64 ldy,
+    i64 M, float eps) {
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  i64 row = (i64)__nvvm_read_ptx_sreg_ctaid_x() * 8 + wid;
+  if (row >= M) return;
+  f32x4 xv = *(const f32x4 *)(X + row * ldx + lane * 4);
+  float ssq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+  ssq = ptx_warp_reduce_sum(ssq);
+  float inv_rms = ptx_rsqrt_f32(ssq * (1.0f / 128.0f) + eps);
+  f32x4 wv = *(const f32x4 *)(W + lane * 4);
+  f32x4 yv = {xv.x * inv_rms * wv.x, xv.y * inv_rms * wv.y,
+              xv.z * inv_rms * wv.z, xv.w * inv_rms * wv.w};
+  *(f32x4 *)(Y + row * ldy + lane * 4) = yv;
+}
+
+
+// ============================================================================
+// #42: Out-of-place Fused Residual Add + RMSNorm + Optional FP8 E4M3 Output
+//   Sum = A + B; Norm = RMSNorm(Sum, W, eps); if (Norm_fp8) Norm_fp8 = fp8(Norm)
+//   - Eliminates cuMemcpyDtoDAsync(Sum, A) AND downstream f32_to_fp8_e4m3!
+//   - Single-pass register-cached f32x4 path for D=1024 (reads A, B, W ONCE).
+//   Grid: (M, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+__attribute__((nvptx_kernel))
+void aether_ptx_add_rmsnorm_out_f32_fp8(
+    const float *A, const float *B, const float *W,
+    float *Sum, float *Norm, u8 *Norm_fp8,
+    i64 M, i64 D, float eps) {
+  i64 row = (i64)__nvvm_read_ptx_sreg_ctaid_x();
+  if (row >= M) return;
+  int tid = __nvvm_read_ptx_sreg_tid_x();
+  int wid = tid >> 5;
+  int lane = tid & 31;
+  const float *ar = A + row * D;
+  const float *br = B + row * D;
+  float *sr = Sum + row * D;
+  float *nr = Norm + row * D;
+  u8 *fr = Norm_fp8 ? (Norm_fp8 + row * D) : (u8 *)0;
+
+  if (D == 1024) {
+    f32x4 av = *(const f32x4 *)(ar + tid * 4);
+    f32x4 bv = *(const f32x4 *)(br + tid * 4);
+    f32x4 sv = {av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w};
+    *(f32x4 *)(sr + tid * 4) = sv;
+    float ssq = sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
+    ssq = ptx_warp_reduce_sum(ssq);
+    if (lane == 0) g_rmsWarp[wid] = ssq;
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+    float total = (tid < 8) ? g_rmsWarp[tid] : 0.0f;
+    if (wid == 0) {
+      total = ptx_warp_reduce_sum(total);
+      if (lane == 0) g_rmsWarp[0] = ptx_rsqrt_f32(total * (1.0f / 1024.0f) + eps);
+    }
+    __asm__ volatile("bar.sync 0;" ::: "memory");
+    float inv_rms = g_rmsWarp[0];
+    f32x4 wv = *(const f32x4 *)(W + tid * 4);
+    f32x4 yv = {sv.x * inv_rms * wv.x, sv.y * inv_rms * wv.y,
+                sv.z * inv_rms * wv.z, sv.w * inv_rms * wv.w};
+    *(f32x4 *)(nr + tid * 4) = yv;
+    if (fr) *(u32 *)(fr + tid * 4) = ptx_f32x4_to_fp8x4(yv);
+    return;
+  }
+
+  float ssq = 0.0f;
+  for (i64 d = tid; d < D; d += 256) {
+    float s = ar[d] + br[d];
+    sr[d] = s;
+    ssq += s * s;
+  }
+  ssq = ptx_warp_reduce_sum(ssq);
+  if (lane == 0) g_rmsWarp[wid] = ssq;
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+  float total = (tid < 8) ? g_rmsWarp[tid] : 0.0f;
+  if (wid == 0) {
+    total = ptx_warp_reduce_sum(total);
+    if (lane == 0) g_rmsWarp[0] = ptx_rsqrt_f32(total / (float)D + eps);
+  }
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+  float inv_rms = g_rmsWarp[0];
+  for (i64 d = tid; d < D; d += 256) {
+    float y = sr[d] * inv_rms * W[d];
+    nr[d] = y;
+    if (fr) fr[d] = ptx_f32_to_fp8_e4m3_rn(y);
   }
 }

@@ -122,6 +122,20 @@ void _mlir_ciface_aether_cuda_fused_fp8_gate_up_swiglu(
       if (rc != 0) cuda_die("cuLaunchKernel(fused_fp8_gate_up_swiglu)", rc);
       g_cuda.stats.launch_count++;
       return;
+    } else if (g_cuda.use_mma && M <= 64 && (N % 32 == 0)) {
+      /* Vectorized 4x f32->fp8 + Pure cp.async 64x32 Fused Gate+Up+SwiGLU MMA (0 reduce_splitk!) */
+      CUdeviceptr dWg = 0, dSg = 0, dWu = 0, dSu = 0;
+      get_or_pack_fp8_nk(wg_ptr, sg_ptr, K, N, Kb, Nb, &dWg, &dSg);
+      get_or_pack_fp8_nk(wu_ptr, su_ptr, K, N, Kb, Nb, &dWu, &dSu);
+      CUdeviceptr dAq = cuda_get_or_quant_fp8_act(dH, M * K);
+      CUdeviceptr dAct_fp8 = cuda_alloc_fp8_next((size_t)(M * N), dAct, M * N);
+      void *ps[14] = {&dAq, &p_lda, &dWg, &dSg, &dWu, &dSu, &p_ldw, &p_lds, &dAct, &dAct_fp8, &p_ldc, &M, &N, &K};
+      unsigned int gx32 = (unsigned int)((N + 31) / 32), gy64 = (unsigned int)((M + 63) / 64);
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_mma_m64n16_swiglu_f32in, gx32, gy64, 1,
+                                          128, 1, 1, 0, g_cuda.stream, ps, NULL);
+      if (rc != 0) cuda_die("cuLaunchKernel(fused_fp8_mlp_mma_swiglu)", rc);
+      g_cuda.stats.launch_count += 2;
+      return;
     } else if (g_cuda.use_mma) {
       CUdeviceptr dW2 = 0, dS2 = 0;
       get_or_pack_fp8_concat2(wg_ptr, sg_ptr, N, wu_ptr, su_ptr, N, K, &dW2, &dS2);
@@ -133,13 +147,13 @@ void _mlir_ciface_aether_cuda_fused_fp8_gate_up_swiglu(
       g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
       int64_t N2 = 2 * N;
       unsigned int gx64 = (unsigned int)((N2 + 63) / 64), gy64 = (unsigned int)((M + 63) / 64);
-      int split_k = (g_cuda.use_splitk && M <= 64 && gx64 * gy64 < 160 && K >= 1024) ? ((gx64 * gy64 <= 48) ? 4 : 2) : 1;
-      size_t need_sk = (size_t)split_k * (size_t)M * (size_t)N2 * sizeof(float);
+      int split_k = 1;
+      size_t need_sk = (size_t)M * (size_t)N2 * sizeof(float);
       if (g_cuda.d_splitk_scratch_cap < need_sk && g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
       CUdeviceptr dSk = cuda_ensure_raw(&g_cuda.d_splitk_scratch, &g_cuda.d_splitk_scratch_cap, need_sk);
       int p_ue = 0;
       void *ps[13] = {&dAq, &p_lda, &sc_a, &dW2, &p_ldw, &dS2, &p_lds, &p_ue, &dSk, &M, &N2, &K, &split_k};
-      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_mma_m64_splitk, gx64, gy64, (unsigned int)split_k,
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_mma_m64_splitk, gx64, gy64, 1,
                                           128, 1, 1, 0, g_cuda.stream, ps, NULL);
       if (rc != 0) cuda_die("cuLaunchKernel(fused_fp8_mlp_mma)", rc);
       CUdeviceptr dNull = 0;
@@ -204,6 +218,21 @@ void _mlir_ciface_aether_cuda_fused_fp8_qkv(
       if (rc != 0) cuda_die("cuLaunchKernel(fused_fp8_qkv)", rc);
       g_cuda.stats.launch_count++;
       return;
+    } else if (g_cuda.use_mma && M <= 64 && (Nq % 64 == 0) && (Nk % 64 == 0) && (Nv % 64 == 0)) {
+      /* Vectorized 4x f32->fp8 + Pure cp.async 64x64 FP8 MMA with direct Q/K/V split epilogue (0 reduce_splitk!) */
+      CUdeviceptr dW3 = 0, dS3 = 0;
+      get_or_pack_fp8_concat3(wq_ptr, sq_ptr, Nq, wk_ptr, sk_ptr, Nk, wv_ptr, sv_ptr, Nv, K, &dW3, &dS3);
+      CUdeviceptr dAq = cuda_get_or_quant_fp8_act(dH, M * K);
+      int64_t Ntot = Nq + Nk + Nv;
+      unsigned int gx64 = (unsigned int)((Ntot + 63) / 64), gy64 = (unsigned int)((M + 63) / 64);
+      int split_k = 1, mode = 1, bz = 1;
+      void *ps[17] = {&dAq, &p_lda, &dW3, &p_ldw, &dS3, &p_lds,
+                      &dQ, &dK, &dV, &M, &Ntot, &Nq, &Nk, &K, &split_k, &mode, &bz};
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_mma_m64n32_f32in, gx64, gy64, 1,
+                                          128, 1, 1, 0, g_cuda.stream, ps, NULL);
+      if (rc != 0) cuda_die("cuLaunchKernel(fused_fp8_qkv_mma_v2)", rc);
+      g_cuda.stats.launch_count += 2;
+      return;
     } else if (g_cuda.use_mma) {
       CUdeviceptr dW3 = 0, dS3 = 0;
       get_or_pack_fp8_concat3(wq_ptr, sq_ptr, Nq, wk_ptr, sk_ptr, Nk, wv_ptr, sv_ptr, Nv, K, &dW3, &dS3);
@@ -215,13 +244,13 @@ void _mlir_ciface_aether_cuda_fused_fp8_qkv(
       g_cuda.cuLaunchKernel(g_cuda.fn_f32_to_fp8_e4m3, (unsigned int)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, g_cuda.stream, pc, NULL);
       int64_t Ntot = Nq + Nk + Nv;
       unsigned int gx64 = (unsigned int)((Ntot + 63) / 64), gy64 = (unsigned int)((M + 63) / 64);
-      int split_k = (g_cuda.use_splitk && M <= 64 && gx64 * gy64 < 160 && K >= 1024) ? ((gx64 * gy64 <= 48) ? 4 : 2) : 1;
-      size_t need_sk = (size_t)split_k * (size_t)M * (size_t)Ntot * sizeof(float);
+      int split_k = 1;
+      size_t need_sk = (size_t)M * (size_t)Ntot * sizeof(float);
       if (g_cuda.d_splitk_scratch_cap < need_sk && g_cuda.step_capturing) g_cuda.step_abort_capture = 1;
       CUdeviceptr dSk = cuda_ensure_raw(&g_cuda.d_splitk_scratch, &g_cuda.d_splitk_scratch_cap, need_sk);
       int p_ue = 0;
       void *ps[13] = {&dAq, &p_lda, &sc_a, &dW3, &p_ldw, &dS3, &p_lds, &p_ue, &dSk, &M, &Ntot, &K, &split_k};
-      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_mma_m64_splitk, gx64, gy64, (unsigned int)split_k,
+      CUresult rc = g_cuda.cuLaunchKernel(g_cuda.fn_gemm_fp8_mma_m64_splitk, gx64, gy64, 1,
                                           128, 1, 1, 0, g_cuda.stream, ps, NULL);
       if (rc != 0) cuda_die("cuLaunchKernel(fused_fp8_qkv_mma)", rc);
       int mode = 1, bz = 1;

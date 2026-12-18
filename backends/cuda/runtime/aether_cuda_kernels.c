@@ -13,6 +13,7 @@
 
 #include "kernels/ptx_common.h"
 #include "kernels/gemm_mma.c.inc"
+#include "kernels/gemm_fp8_mma_v2.c.inc"
 #include "kernels/gemv_fp8.c.inc"
 #include "kernels/attention_kv.c.inc"
 #include "kernels/elementwise_norm.c.inc"

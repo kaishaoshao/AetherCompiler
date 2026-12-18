@@ -18,7 +18,7 @@
   ══ Contract #2: model.mid.mlir + midend_manifest.json   (+ targets/{cpu,gpu,npu}/*.json)
         │
         ▼  Layer 3: Pluggable Backends (backends/registry.py)
-        ├── cuda     -> 单一动态 .so (37 PTX 8.5 内核 + CUDA Graph)
+        ├── cuda     -> 单一动态 .so (42 PTX 8.5 内核 + CUDA Graph)
         ├── riscv    -> 裸机静态 ELF (RV64GC / RVV 1.0 手写微核)
         ├── x86_cpu  -> 原生 x86_64 AVX2 .so
         ├── npu_isa  -> AetherNPU-64 v1.0 二进制 (.anpu) + C99 比特级 ISS
@@ -33,7 +33,7 @@
 
 | 维度 | 实测指标与验证结果 |
 | :--- | :--- |
-| **NVIDIA Blackwell (`sm_120`)** | 真实 28L **`Qwen3-0.6B-FP8`** 单一动态 `.so` (`T=?, B=?`)：`B=1` Decode **`1.5555 ms/tok` (`642.9 tok/s` = `100.8%` 官方 `vLLM 0.32.0`)**，65/65 Token 比特级一致；单次 Prefill `2.23 ms` (`4.28×`)；`B=64` `15,565 tok/s`；37 个 PTX 8.5 内核全部 `0 B` Spill |
+| **NVIDIA Blackwell (`sm_120`)** | 真实 28L **`Qwen3-0.6B-FP8`** 单一动态 `.so` (`T=?, B=?`)：`B=1` Decode **`1.4300 ms/tok` (`699.3 tok/s` = `109.6%` 官方 `vLLM 0.32.0`)**，65/65 Token 比特级一致；`B=64` **`2.1703 ms/step` (`29,489 tok/s` = `88.6%` vLLM)**；单次 Prefill `2.08 ms`；42 个 PTX 8.5 内核全部 `0 B` Spill |
 | **RISC-V (`RV64GCV` RVV 1.0)** | 零依赖裸机静态 ELF + 手写 RVV 1.0 `4×16` 微核 + 多核 `clone()` 线程池，真实 28L `Qwen3-0.6B-FP8` 在 QEMU 8.2.2 端到端正确续写 |
 | **自研 NPU 双轨验证** | 固定 64-bit `AetherNPU-64 v1.0` ISA + 纯 C99 比特级 ISS（与 x86 对拍 `CosSim > 0.999999`）+ 多核 NoC 周期精确仿真与 DSE |
 | **前沿模型全栈覆盖** | 稠密 LLM / FP8 / W4A16 AWQ / 32E–256E MoE / Whisper / ViT / Mamba SSM / SmolVLM / DeepSeek-V4 / Qwen4-MoE / Kimi-K3，Golden 对拍 `CosSim = 1.000000` |

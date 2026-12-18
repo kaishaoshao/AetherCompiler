@@ -813,3 +813,180 @@ void aether_ptx_mlir_paged_attention_bf16(
     }
   }
 }
+
+
+// ============================================================================
+// Kernel 38: ZERO-SPILL GQA-Grouped Vectorized (256B Coalesced) BF16 PagedAttention (hd=128)
+//   - Pure scalar register fast-path for gqa==2 (Qwen3) & gqa==4 (Llama3) -> 0 B local spill!
+//   - Grid: (num_tokens, n_kv, 1), Block: (32, 8, 1) -> 512 CTAs at B=64, 2x less KV HBM traffic!
+//   - Contiguous per-warp KV block slicing -> zero inner integer div & zero per-token bt[] loads!
+// ============================================================================
+__attribute__((address_space(3))) static float g_gqaM[8][4];
+__attribute__((address_space(3))) static float g_gqaL[8][4];
+__attribute__((address_space(3), aligned(16))) static float g_gqaO[8][4][128];
+
+__attribute__((nvptx_kernel))
+void aether_ptx_mlir_paged_attention_bf16_gqa128(
+    const float *Q, i64 q_st, i64 q_sh,
+    const u16 *K_cache, i64 kc_sb, i64 kc_so, i64 kc_sh,
+    const u16 *V_cache, i64 vc_sb, i64 vc_so, i64 vc_sh,
+    const int *block_tables, i64 bt_sr,
+    const int *context_lens,
+    const int *cu_seqlens_q,
+    float *O, i64 o_st, i64 o_sh,
+    u8 *O_fp8,
+    int num_tokens, int num_seqs, int n_heads, int n_kv,
+    int block_size, float scale, int is_causal) {
+  int tok = (int)__nvvm_read_ptx_sreg_ctaid_x();
+  int kv_h = (int)__nvvm_read_ptx_sreg_ctaid_y();
+  int lane = (int)__nvvm_read_ptx_sreg_tid_x();
+  int wy = (int)__nvvm_read_ptx_sreg_tid_y();
+  if (tok >= num_tokens || kv_h >= n_kv) return;
+
+  int seq = tok;
+  int q_len = 1, qi = 0;
+  if (num_tokens != num_seqs) {
+    seq = 0;
+    for (int s = 0; s < num_seqs; ++s) {
+      int s0 = cu_seqlens_q[s];
+      int s1 = cu_seqlens_q[s + 1];
+      if (tok >= s0 && tok < s1) {
+        seq = s; q_len = s1 - s0; qi = tok - s0; break;
+      }
+    }
+  }
+  int ctx_len = context_lens[seq];
+  int max_k = is_causal ? (ctx_len - q_len + qi + 1) : ctx_len;
+  if (max_k > ctx_len) max_k = ctx_len;
+  if (max_k < 0) max_k = 0;
+
+  int gqa = n_heads / n_kv;
+  int h_base = kv_h * gqa;
+  int d4 = lane * 4;
+  const int *bt = block_tables + (i64)seq * bt_sr;
+
+  float scale_l2 = scale * 1.4426950408889634f;
+  int chunk = (max_k + 7) >> 3;
+  int p0 = wy * chunk;
+  int p1 = p0 + chunk;
+  if (p1 > max_k) p1 = max_k;
+
+  // Specialized zero-spill scalar-register path for gqa == 2 (Qwen3!)
+  if (gqa == 2) {
+    f32x4 q0 = *(const f32x4 *)(Q + (i64)tok * q_st + (i64)(h_base + 0) * q_sh + d4);
+    f32x4 q1 = *(const f32x4 *)(Q + (i64)tok * q_st + (i64)(h_base + 1) * q_sh + d4);
+    f32x4 o0 = {0.0f, 0.0f, 0.0f, 0.0f};
+    f32x4 o1 = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m0 = -1.0e30f, l0 = 0.0f;
+    float m1 = -1.0e30f, l1 = 0.0f;
+
+    int pos = p0;
+    while (pos < p1) {
+      int lb = pos / block_size;
+      int bo = pos - lb * block_size;
+      int pb = bt[lb];
+      int blk_end = (lb + 1) * block_size;
+      if (blk_end > p1) blk_end = p1;
+      int steps = blk_end - pos;
+      pos = blk_end;
+      if (pb < 0) continue;
+
+      const u16 *kp = K_cache + (i64)pb * kc_sb + (i64)bo * kc_so + (i64)kv_h * kc_sh + d4;
+      const u16 *vp = V_cache + (i64)pb * vc_sb + (i64)bo * vc_so + (i64)kv_h * vc_sh + d4;
+      for (int st = 0; st < steps; ++st) {
+        f32x4 kv = ptx_bf16x4_to_f32x4(*(const u32x2 *)kp);
+        f32x4 vv = ptx_bf16x4_to_f32x4(*(const u32x2 *)vp);
+        kp += kc_so;
+        vp += vc_so;
+
+        float d0 = q0.x * kv.x + q0.y * kv.y + q0.z * kv.z + q0.w * kv.w;
+        float d1 = q1.x * kv.x + q1.y * kv.y + q1.z * kv.z + q1.w * kv.w;
+        float s0 = ptx_warp_reduce_sum(d0) * scale_l2;
+        float s1 = ptx_warp_reduce_sum(d1) * scale_l2;
+
+        float m0n = (s0 > m0) ? s0 : m0;
+        float a0 = (l0 > 0.0f) ? ptx_ex2_f32(m0 - m0n) : 0.0f;
+        float e0 = ptx_ex2_f32(s0 - m0n);
+        l0 = l0 * a0 + e0; m0 = m0n;
+        o0.x = o0.x * a0 + e0 * vv.x; o0.y = o0.y * a0 + e0 * vv.y;
+        o0.z = o0.z * a0 + e0 * vv.z; o0.w = o0.w * a0 + e0 * vv.w;
+
+        float m1n = (s1 > m1) ? s1 : m1;
+        float a1 = (l1 > 0.0f) ? ptx_ex2_f32(m1 - m1n) : 0.0f;
+        float e1 = ptx_ex2_f32(s1 - m1n);
+        l1 = l1 * a1 + e1; m1 = m1n;
+        o1.x = o1.x * a1 + e1 * vv.x; o1.y = o1.y * a1 + e1 * vv.y;
+        o1.z = o1.z * a1 + e1 * vv.z; o1.w = o1.w * a1 + e1 * vv.w;
+      }
+    }
+
+    if (lane == 0) {
+      g_gqaM[wy][0] = m0; g_gqaL[wy][0] = l0;
+      g_gqaM[wy][1] = m1; g_gqaL[wy][1] = l1;
+    }
+    *(f32x4 __attribute__((address_space(3))) *)(&g_gqaO[wy][0][d4]) = o0;
+    *(f32x4 __attribute__((address_space(3))) *)(&g_gqaO[wy][1][d4]) = o1;
+  } else {
+    // General zero-spill path for gqa == 1, 3, 4 (processes each head in scalar regs)
+    for (int g = 0; g < gqa; ++g) {
+      f32x4 q0 = *(const f32x4 *)(Q + (i64)tok * q_st + (i64)(h_base + g) * q_sh + d4);
+      f32x4 o0 = {0.0f, 0.0f, 0.0f, 0.0f};
+      float m0 = -1.0e30f, l0 = 0.0f;
+      int pos = p0;
+      while (pos < p1) {
+        int lb = pos / block_size;
+        int bo = pos - lb * block_size;
+        int pb = bt[lb];
+        int blk_end = (lb + 1) * block_size;
+        if (blk_end > p1) blk_end = p1;
+        int steps = blk_end - pos;
+        pos = blk_end;
+        if (pb < 0) continue;
+        const u16 *kp = K_cache + (i64)pb * kc_sb + (i64)bo * kc_so + (i64)kv_h * kc_sh + d4;
+        const u16 *vp = V_cache + (i64)pb * vc_sb + (i64)bo * vc_so + (i64)kv_h * vc_sh + d4;
+        for (int st = 0; st < steps; ++st) {
+          f32x4 kv = ptx_bf16x4_to_f32x4(*(const u32x2 *)kp);
+          f32x4 vv = ptx_bf16x4_to_f32x4(*(const u32x2 *)vp);
+          kp += kc_so; vp += vc_so;
+          float d0 = q0.x * kv.x + q0.y * kv.y + q0.z * kv.z + q0.w * kv.w;
+          float s0 = ptx_warp_reduce_sum(d0) * scale_l2;
+          float m0n = (s0 > m0) ? s0 : m0;
+          float a0 = (l0 > 0.0f) ? ptx_ex2_f32(m0 - m0n) : 0.0f;
+          float e0 = ptx_ex2_f32(s0 - m0n);
+          l0 = l0 * a0 + e0; m0 = m0n;
+          o0.x = o0.x * a0 + e0 * vv.x; o0.y = o0.y * a0 + e0 * vv.y;
+          o0.z = o0.z * a0 + e0 * vv.z; o0.w = o0.w * a0 + e0 * vv.w;
+        }
+      }
+      if (lane == 0) { g_gqaM[wy][g] = m0; g_gqaL[wy][g] = l0; }
+      *(f32x4 __attribute__((address_space(3))) *)(&g_gqaO[wy][g][d4]) = o0;
+    }
+  }
+
+  __asm__ volatile("bar.sync 0;" ::: "memory");
+
+  if (wy < gqa) {
+    int g = wy;
+    float mg = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_gqaL[w][g] > 0.0f && g_gqaM[w][g] > mg) mg = g_gqaM[w][g];
+    }
+    float lg = 0.0f;
+    f32x4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (g_gqaL[w][g] > 0.0f) {
+        float sc = ptx_ex2_f32(g_gqaM[w][g] - mg);
+        lg += g_gqaL[w][g] * sc;
+        f32x4 tmp = *(const f32x4 __attribute__((address_space(3))) *)(&g_gqaO[w][g][d4]);
+        acc.x += tmp.x * sc; acc.y += tmp.y * sc; acc.z += tmp.z * sc; acc.w += tmp.w * sc;
+      }
+    }
+    float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+    acc.x *= inv_l; acc.y *= inv_l; acc.z *= inv_l; acc.w *= inv_l;
+    i64 out_off = (i64)tok * o_st + (i64)(h_base + g) * o_sh + d4;
+    *(f32x4 *)(O + out_off) = acc;
+    if (O_fp8) *(u32 *)(O_fp8 + out_off) = ptx_f32x4_to_fp8x4(acc);
+  }
+}

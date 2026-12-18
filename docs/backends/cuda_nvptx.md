@@ -9,7 +9,7 @@ CUDA 后端位于 **`compiler/lib/Backends/CUDA/`**（C++ Outlining & Fusion Pas
 AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行链为：
 1. **Contract #2 (`.mid.mlir`)** → `aether-opt --aether-outline-cuda-kernels`：将 Bufferize 后的 `linalg` / `scf` 计算图模式匹配并 Outline 为目标 GPU ABI 调用；
 2. **MLIR LLVM Lowering** → `mlir-opt` + `mlir-translate` + `clang-19 -O3`：将宿主侧控制流、动态维度推导、地址偏移与内核调度编译为原生 x86_64 宿主胶水代码；
-3. **模块化 CUDA Driver + 37 个内嵌 PTX 8.5 内核**（`backends/cuda/runtime/`）：链接为**单一动态共享库 `lib<model>.so`**，在运行期通过原生 `libcuda.so` Driver API (`cuModuleLoadDataEx`) JIT 编译 PTX 8.5 为目标架构 SASS（例如 Blackwell `sm_120` 原生指令）。
+3. **模块化 CUDA Driver + 42 个内嵌 PTX 8.5 内核**（`backends/cuda/runtime/`）：链接为**单一动态共享库 `lib<model>.so`**，在运行期通过原生 `libcuda.so` Driver API (`cuModuleLoadDataEx`) JIT 编译 PTX 8.5 为目标架构 SASS（例如 Blackwell `sm_120` 原生指令）。
 
 ---
 
@@ -23,9 +23,9 @@ AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行�
 
 ---
 
-## 3. 37 个内嵌 PTX 8.5 高性能内核 (`backends/cuda/runtime/kernels/`)
+## 3. 42 个内嵌 PTX 8.5 高性能内核 (`backends/cuda/runtime/kernels/`)
 
-所有内核均以纯内联 PTX 8.5 汇编/模块形式按域拆分在 4 个 `.c.inc` 文件中，经 `ptxas -v` 实测全部满足 **`0 bytes stack frame / 0 bytes spill stores / 0 bytes spill loads`**：
+所有内核均以纯内联 PTX 8.5 汇编/模块形式按域拆分在 5 个 `.c.inc` 文件中（含 `gemm_fp8_mma_v2.c.inc`），经 `ptxas -v` 实测全部满足 **`0 bytes stack frame / 0 bytes spill stores / 0 bytes spill loads`**：
 
 | 文件 | 包含内核与底层微架构优化 |
 | :--- | :--- |
@@ -53,6 +53,6 @@ AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行�
 
 | 指标 | AetherCompiler (单动态 `.so`) | 官方 `vLLM 0.32.0` | 对比结论 |
 | :--- | :---: | :---: | :--- |
-| **Prefill (`T=5`)** | **`2.23 ms`** | — | 单次并行 Prefill 较逐 Token 提速 **`4.28×`** |
-| **Decode (`B=1`)** | **`1.5555 ms/tok` (`642.9 tok/s`)** | `1.5677 ms/tok` (`637.9 tok/s`) | **`100.8%` of vLLM（正式反超）**，65/65 Token 比特级一致 |
-| **Decode (`B=64`)** | **`4.1117 ms/step` (`15,565 tok/s`)** | `1.924 ms/step` (`33,264 tok/s`) | `46.8%` of vLLM（`+81.5%` 较 FP32 `lm_head`） |
+| **Prefill (`T=5`)** | **`2.0829 ms`** | — | 单次并行 Prefill 较逐 Token 提速 **`4.58×`** |
+| **Decode (`B=1`)** | **`1.4300 ms/tok` (`699.3 tok/s`)** | `1.5677 ms/tok` (`637.9 tok/s`) | **`109.6%` of vLLM（领先 +9.6%）**，65/65 Token 比特级一致 |
+| **Decode (`B=64`)** | **`2.1703 ms/step` (`29,489 tok/s`)** | `1.924 ms/step` (`33,264 tok/s`) | **`88.6%` of vLLM**（GQA-128 注意力 + 融合 FP8 产出 + 零 `DtoD` 拷贝，提速 `1.895×`） |

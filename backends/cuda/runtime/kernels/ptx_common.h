@@ -207,3 +207,34 @@ static __inline__ __attribute__((always_inline)) float ptx_lg2_f32(float x) {
   __asm__("lg2.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
   return r;
 }
+
+typedef struct __attribute__((aligned(8))) { u32 x, y; } u32x2;
+
+static __inline__ __attribute__((always_inline)) u32
+ptx_f32x4_to_fp8x4(f32x4 v) {
+  u16 lo, hi;
+  __asm__("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v.y), "f"(v.x));
+  __asm__("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v.w), "f"(v.z));
+  return (u32)lo | (((u32)hi) << 16);
+}
+
+static __inline__ __attribute__((always_inline)) f32x4
+ptx_bf16x4_to_f32x4(u32x2 b4) {
+  f32x4 out;
+  u32 u0 = (b4.x & 0xFFFFu) << 16;
+  u32 u1 = (b4.x & 0xFFFF0000u);
+  u32 u2 = (b4.y & 0xFFFFu) << 16;
+  u32 u3 = (b4.y & 0xFFFF0000u);
+  __asm__("mov.b32 %0, %1;" : "=f"(out.x) : "r"(u0));
+  __asm__("mov.b32 %0, %1;" : "=f"(out.y) : "r"(u1));
+  __asm__("mov.b32 %0, %1;" : "=f"(out.z) : "r"(u2));
+  __asm__("mov.b32 %0, %1;" : "=f"(out.w) : "r"(u3));
+  return out;
+}
+
+static __inline__ __attribute__((always_inline)) u16
+ptx_f32x2_to_fp8x2(float a, float b) {
+  u16 r;
+  __asm__("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(b), "f"(a));
+  return r;
+}

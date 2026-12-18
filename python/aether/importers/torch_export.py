@@ -212,6 +212,278 @@ def _resolve_fx_dim_arg(arg: Any, env: dict[Any, Any]) -> Dim:
     return _fx_dim_to_aether(arg)
 
 
+class _FxCtx:
+    """Mutable lowering context for table-driven ATen FX op handlers."""
+
+    def __init__(self, env: dict[Any, Any], weights: dict[str, Any], dev: DeviceRef, torch_mod: Any):
+        self.env = env
+        self.weights = weights
+        self.dev = dev
+        self.torch = torch_mod
+
+    def scalar_const(self, val: float, dtype: DType, prefix: str = "_const_scalar"):
+        cn = f"{prefix}_{len(self.weights)}"
+        self.weights[cn] = self.torch.tensor([float(val)], dtype=self.torch.float32)
+        return ops.constant_external(Weight(cn, dtype, (1,), device=self.dev))
+
+    def to_tensor_val(self, arg_v: Any, ref_dt: DType):
+        if isinstance(arg_v, (int, float)):
+            return self.scalar_const(float(arg_v), ref_dt)
+        return self.env[arg_v]
+
+
+def _aten_linear(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    y = ops.matmul(ctx.env[a[0]], ops.transpose(ctx.env[a[1]], [1, 0]))
+    if len(a) > 2 and a[2] is not None:
+        y = ops.add(y, ctx.env[a[2]])
+    return y
+
+
+def _aten_add_sub(op_fn):
+    def _h(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+        ref_dt = ctx.env[a[0]].type.dtype if not isinstance(a[0], (int, float)) else ctx.env[a[1]].type.dtype
+        return op_fn(ctx.to_tensor_val(a[0], ref_dt), ctx.to_tensor_val(a[1], ref_dt))
+    return _h
+
+
+def _aten_mul(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    if isinstance(a[1], (int, float)):
+        return ops.scale(ctx.env[a[0]], float(a[1]))
+    if isinstance(a[0], (int, float)):
+        return ops.scale(ctx.env[a[1]], float(a[0]))
+    return ops.mul(ctx.env[a[0]], ctx.env[a[1]])
+
+
+def _aten_div(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    if isinstance(a[1], (int, float)):
+        return ops.scale(ctx.env[a[0]], 1.0 / float(a[1]))
+    if isinstance(a[0], (int, float)):
+        rhs = ctx.env[a[1]]
+        return ops.div(ctx.scalar_const(float(a[0]), rhs.type.dtype), rhs)
+    return ops.div(ctx.env[a[0]], ctx.env[a[1]])
+
+
+def _aten_layer_norm(wrap_tuple: bool):
+    def _h(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+        w = ctx.env[a[2]] if len(a) > 2 and a[2] is not None else None
+        b = ctx.env[a[3]] if len(a) > 3 and a[3] is not None else None
+        eps = float(a[4]) if len(a) > 4 else 1e-5
+        if w is None:
+            raise NotImplementedError("layer_norm without affine weight not yet lowered")
+        res = ops.layer_norm(ctx.env[a[0]], w, b, eps=eps)
+        return (res,) if wrap_tuple else res
+    return _h
+
+
+def _aten_reduce(op_fn):
+    def _h(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+        cur = ctx.env[a[0]]
+        dims_arg = list(a[1]) if isinstance(a[1], (list, tuple)) else [int(a[1])]
+        keepdim = bool(a[2]) if len(a) > 2 else False
+        for ax in sorted([int(d) if int(d) >= 0 else int(d) + cur.type.rank for d in dims_arg], reverse=True):
+            cur = op_fn(cur, axis=ax, keepdims=keepdim)
+        return cur
+    return _h
+
+
+def _aten_slice(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    axis = int(a[1]) if len(a) > 1 else 0
+    start = int(a[2]) if len(a) > 2 and a[2] is not None else 0
+    end_raw = a[3] if len(a) > 3 else None
+    norm_axis = axis + x.type.rank if axis < 0 else axis
+    if end_raw is None or (isinstance(end_raw, int) and end_raw > 2**60):
+        dim = x.type.shape[norm_axis]
+        if not isinstance(dim, StaticDim):
+            raise NotImplementedError("Dynamic open-ended slice end not yet supported")
+        end = dim.value
+    else:
+        end = int(end_raw)
+    return ops.slice_axis(x, norm_axis, start, end)
+
+
+def _aten_unsqueeze(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    dim = int(a[1])
+    norm = dim + x.type.rank + 1 if dim < 0 else dim
+    shp = list(x.type.shape)
+    shp.insert(norm, StaticDim(1))
+    return ops.reshape(x, shp)
+
+
+def _aten_squeeze(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    dim = int(a[1])
+    norm = dim + x.type.rank if dim < 0 else dim
+    return ops.reshape(x, [d for i, d in enumerate(x.type.shape) if i != norm])
+
+
+def _aten_reshape(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    dims = _fx_shape_to_dims(node.meta["val"].shape) if "val" in node.meta else [_resolve_fx_dim_arg(d, ctx.env) for d in a[1]]
+    return ops.reshape(ctx.env[a[0]], dims)
+
+
+def _aten_transpose_int(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    rank = x.type.rank
+    d0 = int(a[1]) + rank if int(a[1]) < 0 else int(a[1])
+    d1 = int(a[2]) + rank if int(a[2]) < 0 else int(a[2])
+    perm = list(range(rank))
+    perm[d0], perm[d1] = perm[d1], perm[d0]
+    return ops.transpose(x, perm)
+
+
+def _aten_conv2d(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    b = ctx.env[a[2]] if len(a) > 2 and a[2] is not None else None
+    return ops.conv2d(
+        ctx.env[a[0]], ctx.env[a[1]], b,
+        stride=tuple(a[3]) if len(a) > 3 else (1, 1),
+        padding=tuple(a[4]) if len(a) > 4 else (0, 0),
+        dilation=tuple(a[5]) if len(a) > 5 else (1, 1),
+        groups=int(a[6]) if len(a) > 6 else 1,
+    )
+
+
+def _aten_convolution(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x, w = ctx.env[a[0]], ctx.env[a[1]]
+    b = ctx.env[a[2]] if len(a) > 2 and a[2] is not None else None
+    stride, padding, dilation, groups = tuple(a[3]), tuple(a[4]), tuple(a[5]), int(a[8])
+    if x.type.rank == 4:
+        return ops.conv2d(x, w, b, stride=stride, padding=padding, dilation=dilation, groups=groups)
+    if x.type.rank == 3:
+        return ops.conv1d(x, w, b, stride=stride[0], padding=padding[0], dilation=dilation[0], groups=groups)
+    raise NotImplementedError(f"aten.convolution rank {x.type.rank} not supported")
+
+
+def _aten_to_copy(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    dst_dt = _torch_dtype_to_aether(kw["dtype"]) if kw.get("dtype") is not None else x.type.dtype
+    return ops.cast(x, dst_dt) if dst_dt != x.type.dtype else x
+
+
+def _aten_rms_norm(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    w = ctx.env[a[2]] if len(a) > 2 and a[2] is not None else None
+    eps = float(a[3]) if len(a) > 3 and a[3] is not None else 1e-6
+    if w is None:
+        last_d = x.type.shape[-1]
+        if not isinstance(last_d, StaticDim):
+            raise NotImplementedError("rms_norm without weight requires static last dim")
+        wn = f"_const_rmsnorm_ones_{len(ctx.weights)}"
+        ctx.weights[wn] = ctx.torch.ones((last_d.value,), dtype=ctx.torch.float32)
+        w = ops.constant_external(Weight(wn, x.type.dtype, (last_d.value,), device=ctx.dev))
+    return ops.rms_norm(x, w, eps=eps)
+
+
+def _aten_pow_scalar(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x, exp_v = ctx.env[a[0]], float(a[1])
+    if abs(exp_v - 2.0) < 1e-6:
+        return ops.mul(x, x)
+    if abs(exp_v - 0.5) < 1e-6:
+        return ops.sqrt(x)
+    if abs(exp_v + 0.5) < 1e-6:
+        return ops.div(ctx.scalar_const(1.0, x.type.dtype, "_const_one"), ops.sqrt(x))
+    if abs(exp_v - 1.0) < 1e-6:
+        return x
+    raise NotImplementedError(f"aten.pow.Tensor_Scalar exponent {exp_v} not supported")
+
+
+def _aten_expand(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+    x = ctx.env[a[0]]
+    raw_dims = list(a[1])
+    in_off = len(raw_dims) - x.type.rank
+    target_dims = [
+        x.type.shape[idx_d - in_off] if (isinstance(d_arg, int) and d_arg == -1) else _resolve_fx_dim_arg(d_arg, ctx.env)
+        for idx_d, d_arg in enumerate(raw_dims)
+    ]
+    return ops.broadcast_to(x, target_dims)
+
+
+def _aten_split_or_chunk(is_chunk: bool):
+    def _h(ctx: _FxCtx, node: Any, a: tuple, kw: dict) -> Any:
+        x = ctx.env[a[0]]
+        axis = int(a[2]) if len(a) > 2 else 0
+        norm_ax = axis + x.type.rank if axis < 0 else axis
+        dim_obj = x.type.shape[norm_ax]
+        if not isinstance(dim_obj, StaticDim):
+            raise NotImplementedError(f"{node.target} on dynamic dim is not yet supported")
+        total_len = dim_obj.value
+        if is_chunk:
+            chunks = int(a[1])
+            step = (total_len + chunks - 1) // chunks
+            sizes = [min(step, total_len - i * step) for i in range(chunks) if i * step < total_len]
+        else:
+            spec = a[1]
+            sizes = [min(spec, total_len - off) for off in range(0, total_len, spec)] if isinstance(spec, int) else [int(s) for s in spec]
+        pieces, off = [], 0
+        for sz in sizes:
+            pieces.append(ops.slice_axis(x, norm_ax, off, off + sz))
+            off += sz
+        return tuple(pieces)
+    return _h
+
+
+def _aten_unary(fn):
+    return lambda ctx, node, a, kw: fn(ctx.env[a[0]])
+
+
+_ATEN_OP_HANDLERS: dict[str, Any] = {
+    "_operator.getitem": lambda c, n, a, kw: c.env[a[0]][int(a[1])],
+    "<built-in function getitem>": lambda c, n, a, kw: c.env[a[0]][int(a[1])],
+    "aten.linear.default": _aten_linear,
+    "aten.addmm.default": lambda c, n, a, kw: ops.add(ops.matmul(c.env[a[1]], c.env[a[2]]), c.env[a[0]]),
+    "aten.mm.default": lambda c, n, a, kw: ops.matmul(c.env[a[0]], c.env[a[1]]),
+    "aten.bmm.default": lambda c, n, a, kw: ops.matmul(c.env[a[0]], c.env[a[1]]),
+    "aten.matmul.default": lambda c, n, a, kw: ops.matmul(c.env[a[0]], c.env[a[1]]),
+    "aten.add.Tensor": _aten_add_sub(ops.add),
+    "aten.add.Scalar": _aten_add_sub(ops.add),
+    "aten.sub.Tensor": _aten_add_sub(ops.sub),
+    "aten.sub.Scalar": _aten_add_sub(ops.sub),
+    "aten.mul.Tensor": _aten_mul,
+    "aten.mul.Scalar": _aten_mul,
+    "aten.div.Tensor": _aten_div,
+    "aten.div.Scalar": _aten_div,
+    "aten.silu.default": _aten_unary(ops.silu),
+    "aten.relu.default": _aten_unary(ops.relu),
+    "aten.gelu.default": lambda c, n, a, kw: ops.gelu(c.env[a[0]], approximate=str(kw.get("approximate", "none"))),
+    "aten.sigmoid.default": _aten_unary(ops.sigmoid),
+    "aten.tanh.default": _aten_unary(ops.tanh),
+    "aten.exp.default": _aten_unary(ops.exp),
+    "aten.sqrt.default": _aten_unary(ops.sqrt),
+    "aten.neg.default": _aten_unary(ops.neg),
+    "aten.layer_norm.default": _aten_layer_norm(False),
+    "aten.native_layer_norm.default": _aten_layer_norm(True),
+    "aten.mean.dim": _aten_reduce(ops.reduce_mean),
+    "aten.sum.dim_IntList": _aten_reduce(ops.reduce_sum),
+    "aten.cat.default": lambda c, n, a, kw: ops.concat([c.env[t] for t in a[0]], axis=int(a[1]) if len(a) > 1 else 0),
+    "aten.slice.Tensor": _aten_slice,
+    "aten.unsqueeze.default": _aten_unsqueeze,
+    "aten.squeeze.dim": _aten_squeeze,
+    "aten.reshape.default": _aten_reshape,
+    "aten.view.default": _aten_reshape,
+    "aten.permute.default": lambda c, n, a, kw: ops.transpose(c.env[a[0]], [int(p) for p in a[1]]),
+    "aten.transpose.int": _aten_transpose_int,
+    "aten._softmax.default": lambda c, n, a, kw: ops.softmax(c.env[a[0]], axis=int(a[1])),
+    "aten.softmax.int": lambda c, n, a, kw: ops.softmax(c.env[a[0]], axis=int(a[1])),
+    "aten.embedding.default": lambda c, n, a, kw: ops.embedding(c.env[a[1]], c.env[a[0]]),
+    "aten.conv2d.default": _aten_conv2d,
+    "aten.convolution.default": _aten_convolution,
+    "aten._to_copy.default": _aten_to_copy,
+    "aten.clone.default": lambda c, n, a, kw: c.env[a[0]],
+    "aten.contiguous.default": lambda c, n, a, kw: c.env[a[0]],
+    "aten.alias.default": lambda c, n, a, kw: c.env[a[0]],
+    "aten.rms_norm.default": _aten_rms_norm,
+    "aten.rsqrt.default": lambda c, n, a, kw: ops.div(
+        c.scalar_const(1.0, c.env[a[0]].type.dtype, "_const_one"), ops.sqrt(c.env[a[0]])
+    ),
+    "aten.pow.Tensor_Scalar": _aten_pow_scalar,
+    "aten.expand.default": _aten_expand,
+    "aten.broadcast_to.default": _aten_expand,
+    "aten.split.Tensor": _aten_split_or_chunk(False),
+    "aten.chunk.default": _aten_split_or_chunk(True),
+}
+
+
 def from_torch_export(
     module: Any,
     example_args: tuple[Any, ...],
@@ -232,21 +504,13 @@ def from_torch_export(
     param_and_buf_inputs.update(graph_sig.inputs_to_parameters)
     param_and_buf_inputs.update(graph_sig.inputs_to_buffers)
 
-    user_input_nodes = []
     input_types: list[TensorType] = []
     for node in ep.graph.nodes:
-        if node.op != "placeholder":
-            continue
-        if node.name in param_and_buf_inputs:
+        if node.op != "placeholder" or node.name in param_and_buf_inputs:
             continue
         val_meta = node.meta["val"]
-        user_input_nodes.append(node)
         input_types.append(
-            TensorType(
-                _torch_dtype_to_aether(val_meta.dtype),
-                _fx_shape_to_dims(val_meta.shape),
-                device=dev,
-            )
+            TensorType(_torch_dtype_to_aether(val_meta.dtype), _fx_shape_to_dims(val_meta.shape), device=dev)
         )
 
     weights: dict[str, Any] = {}
@@ -255,6 +519,7 @@ def from_torch_export(
     with Graph(graph_name, input_types) as g:
         env: dict[Any, Any] = {}
         user_in_iter = iter(g.inputs)
+        ctx = _FxCtx(env, weights, dev, torch)
 
         for node in ep.graph.nodes:
             if node.op == "placeholder":
@@ -280,264 +545,16 @@ def from_torch_export(
                 raise NotImplementedError(f"Unsupported FX node op: {node.op}")
 
             target_name = str(node.target)
-            a = node.args
-            kw = node.kwargs
-
-            # 跳过纯 SymInt 元数据计算节点（如 aten.sym_size / operator.mul on SymInt）
             if target_name in ("aten.sym_size.int", "aten.sym_numel.default") or (
                 "val" in node.meta and isinstance(node.meta["val"], (int, torch.SymInt))
             ):
                 continue
 
-            if target_name in ("_operator.getitem", "<built-in function getitem>"):
-                env[node] = env[a[0]][int(a[1])]
-                continue
-
-            if target_name == "aten.linear.default":
-                x, w = env[a[0]], env[a[1]]
-                y = ops.matmul(x, ops.transpose(w, [1, 0]))
-                if len(a) > 2 and a[2] is not None:
-                    y = ops.add(y, env[a[2]])
-                env[node] = y
-            elif target_name == "aten.addmm.default":
-                bias, x, w = env[a[0]], env[a[1]], env[a[2]]
-                y = ops.matmul(x, w)
-                env[node] = ops.add(y, bias)
-            elif target_name in ("aten.mm.default", "aten.bmm.default", "aten.matmul.default"):
-                env[node] = ops.matmul(env[a[0]], env[a[1]])
-            elif target_name in ("aten.add.Tensor", "aten.add.Scalar"):
-                def _to_tv(arg_v, ref_dt):
-                    if isinstance(arg_v, (int, float)):
-                        cn = f"_const_scalar_{len(weights)}"
-                        weights[cn] = torch.tensor([float(arg_v)], dtype=torch.float32)
-                        return ops.constant_external(Weight(cn, ref_dt, (1,), device=dev))
-                    return env[arg_v]
-                ref_dt = env[a[0]].type.dtype if not isinstance(a[0], (int, float)) else env[a[1]].type.dtype
-                env[node] = ops.add(_to_tv(a[0], ref_dt), _to_tv(a[1], ref_dt))
-            elif target_name in ("aten.sub.Tensor", "aten.sub.Scalar"):
-                def _to_tv_sub(arg_v, ref_dt):
-                    if isinstance(arg_v, (int, float)):
-                        cn = f"_const_scalar_{len(weights)}"
-                        weights[cn] = torch.tensor([float(arg_v)], dtype=torch.float32)
-                        return ops.constant_external(Weight(cn, ref_dt, (1,), device=dev))
-                    return env[arg_v]
-                ref_dt = env[a[0]].type.dtype if not isinstance(a[0], (int, float)) else env[a[1]].type.dtype
-                env[node] = ops.sub(_to_tv_sub(a[0], ref_dt), _to_tv_sub(a[1], ref_dt))
-            elif target_name in ("aten.mul.Tensor", "aten.mul.Scalar"):
-                if isinstance(a[1], (int, float)):
-                    env[node] = ops.scale(env[a[0]], float(a[1]))
-                elif isinstance(a[0], (int, float)):
-                    env[node] = ops.scale(env[a[1]], float(a[0]))
-                else:
-                    env[node] = ops.mul(env[a[0]], env[a[1]])
-            elif target_name in ("aten.div.Tensor", "aten.div.Scalar"):
-                if isinstance(a[1], (int, float)):
-                    env[node] = ops.scale(env[a[0]], 1.0 / float(a[1]))
-                elif isinstance(a[0], (int, float)):
-                    rhs = env[a[1]]
-                    cn = f"_const_scalar_{len(weights)}"
-                    weights[cn] = torch.tensor([float(a[0])], dtype=torch.float32)
-                    c = ops.constant_external(Weight(cn, rhs.type.dtype, (1,), device=dev))
-                    env[node] = ops.div(c, rhs)
-                else:
-                    env[node] = ops.div(env[a[0]], env[a[1]])
-            elif target_name == "aten.silu.default":
-                env[node] = ops.silu(env[a[0]])
-            elif target_name == "aten.relu.default":
-                env[node] = ops.relu(env[a[0]])
-            elif target_name == "aten.gelu.default":
-                approx = str(kw.get("approximate", "none"))
-                env[node] = ops.gelu(env[a[0]], approximate=approx)
-            elif target_name == "aten.sigmoid.default":
-                env[node] = ops.sigmoid(env[a[0]])
-            elif target_name == "aten.tanh.default":
-                env[node] = ops.tanh(env[a[0]])
-            elif target_name == "aten.exp.default":
-                env[node] = ops.exp(env[a[0]])
-            elif target_name == "aten.sqrt.default":
-                env[node] = ops.sqrt(env[a[0]])
-            elif target_name == "aten.neg.default":
-                env[node] = ops.neg(env[a[0]])
-            elif target_name in ("aten.layer_norm.default", "aten.native_layer_norm.default"):
-                x = env[a[0]]
-                w = env[a[2]] if len(a) > 2 and a[2] is not None else None
-                b = env[a[3]] if len(a) > 3 and a[3] is not None else None
-                eps = float(a[4]) if len(a) > 4 else 1e-5
-                if w is None:
-                    raise NotImplementedError("layer_norm without affine weight not yet lowered")
-                res = ops.layer_norm(x, w, b, eps=eps)
-                env[node] = (res,) if target_name == "aten.native_layer_norm.default" else res
-            elif target_name == "aten.mean.dim":
-                x = env[a[0]]
-                dims_arg = list(a[1]) if isinstance(a[1], (list, tuple)) else [int(a[1])]
-                keepdim = bool(a[2]) if len(a) > 2 else False
-                cur = x
-                for ax in sorted([int(d) if int(d) >= 0 else int(d) + cur.type.rank for d in dims_arg], reverse=True):
-                    cur = ops.reduce_mean(cur, axis=ax, keepdims=keepdim)
-                env[node] = cur
-            elif target_name == "aten.sum.dim_IntList":
-                x = env[a[0]]
-                dims_arg = list(a[1]) if isinstance(a[1], (list, tuple)) else [int(a[1])]
-                keepdim = bool(a[2]) if len(a) > 2 else False
-                cur = x
-                for ax in sorted([int(d) if int(d) >= 0 else int(d) + cur.type.rank for d in dims_arg], reverse=True):
-                    cur = ops.reduce_sum(cur, axis=ax, keepdims=keepdim)
-                env[node] = cur
-            elif target_name == "aten.cat.default":
-                tensors = [env[t] for t in a[0]]
-                axis = int(a[1]) if len(a) > 1 else 0
-                env[node] = ops.concat(tensors, axis=axis)
-            elif target_name == "aten.slice.Tensor":
-                x = env[a[0]]
-                axis = int(a[1]) if len(a) > 1 else 0
-                start = int(a[2]) if len(a) > 2 and a[2] is not None else 0
-                end_raw = a[3] if len(a) > 3 else None
-                rank = x.type.rank
-                norm_axis = axis + rank if axis < 0 else axis
-                if end_raw is None or (isinstance(end_raw, int) and end_raw > 2**60):
-                    dim = x.type.shape[norm_axis]
-                    if not isinstance(dim, StaticDim):
-                        raise NotImplementedError("Dynamic open-ended slice end not yet supported")
-                    end = dim.value
-                else:
-                    end = int(end_raw)
-                env[node] = ops.slice_axis(x, norm_axis, start, end)
-            elif target_name == "aten.unsqueeze.default":
-                x = env[a[0]]
-                dim = int(a[1])
-                rank = x.type.rank
-                norm = dim + rank + 1 if dim < 0 else dim
-                shp = list(x.type.shape)
-                shp.insert(norm, StaticDim(1))
-                env[node] = ops.reshape(x, shp)
-            elif target_name == "aten.squeeze.dim":
-                x = env[a[0]]
-                dim = int(a[1])
-                rank = x.type.rank
-                norm = dim + rank if dim < 0 else dim
-                shp = [d for i, d in enumerate(x.type.shape) if i != norm]
-                env[node] = ops.reshape(x, shp)
-            elif target_name in ("aten.reshape.default", "aten.view.default"):
-                x = env[a[0]]
-                if "val" in node.meta:
-                    dims = _fx_shape_to_dims(node.meta["val"].shape)
-                else:
-                    dims = [_resolve_fx_dim_arg(d, env) for d in a[1]]
-                env[node] = ops.reshape(x, dims)
-            elif target_name == "aten.permute.default":
-                env[node] = ops.transpose(env[a[0]], [int(p) for p in a[1]])
-            elif target_name == "aten.transpose.int":
-                x = env[a[0]]
-                rank = x.type.rank
-                d0 = int(a[1]) + rank if int(a[1]) < 0 else int(a[1])
-                d1 = int(a[2]) + rank if int(a[2]) < 0 else int(a[2])
-                perm = list(range(rank))
-                perm[d0], perm[d1] = perm[d1], perm[d0]
-                env[node] = ops.transpose(x, perm)
-            elif target_name in ("aten._softmax.default", "aten.softmax.int"):
-                env[node] = ops.softmax(env[a[0]], axis=int(a[1]))
-            elif target_name == "aten.embedding.default":
-                env[node] = ops.embedding(env[a[1]], env[a[0]])
-            elif target_name == "aten.conv2d.default":
-                x, w = env[a[0]], env[a[1]]
-                b = env[a[2]] if len(a) > 2 and a[2] is not None else None
-                stride = tuple(a[3]) if len(a) > 3 else (1, 1)
-                padding = tuple(a[4]) if len(a) > 4 else (0, 0)
-                dilation = tuple(a[5]) if len(a) > 5 else (1, 1)
-                groups = int(a[6]) if len(a) > 6 else 1
-                env[node] = ops.conv2d(x, w, b, stride=stride, padding=padding, dilation=dilation, groups=groups)
-            elif target_name == "aten.convolution.default":
-                x, w = env[a[0]], env[a[1]]
-                b = env[a[2]] if len(a) > 2 and a[2] is not None else None
-                stride = tuple(a[3])
-                padding = tuple(a[4])
-                dilation = tuple(a[5])
-                groups = int(a[8])
-                if x.type.rank == 4:
-                    env[node] = ops.conv2d(x, w, b, stride=stride, padding=padding, dilation=dilation, groups=groups)
-                elif x.type.rank == 3:
-                    env[node] = ops.conv1d(x, w, b, stride=stride[0], padding=padding[0], dilation=dilation[0], groups=groups)
-                else:
-                    raise NotImplementedError(f"aten.convolution rank {x.type.rank} not supported")
-            elif target_name == "aten._to_copy.default":
-                x = env[a[0]]
-                dst_dt = _torch_dtype_to_aether(kw["dtype"]) if "dtype" in kw and kw["dtype"] is not None else x.type.dtype
-                env[node] = ops.cast(x, dst_dt) if dst_dt != x.type.dtype else x
-            elif target_name in ("aten.clone.default", "aten.contiguous.default", "aten.alias.default"):
-                env[node] = env[a[0]]
-            elif target_name == "aten.rms_norm.default":
-                x = env[a[0]]
-                w = env[a[2]] if len(a) > 2 and a[2] is not None else None
-                eps = float(a[3]) if len(a) > 3 and a[3] is not None else 1e-6
-                if w is None:
-                    last_d = x.type.shape[-1]
-                    if not isinstance(last_d, StaticDim):
-                        raise NotImplementedError("rms_norm without weight requires static last dim")
-                    wn = f"_const_rmsnorm_ones_{len(weights)}"
-                    weights[wn] = torch.ones((last_d.value,), dtype=torch.float32)
-                    w = ops.constant_external(Weight(wn, x.type.dtype, (last_d.value,), device=dev))
-                env[node] = ops.rms_norm(x, w, eps=eps)
-            elif target_name == "aten.rsqrt.default":
-                x = env[a[0]]
-                cn = f"_const_one_{len(weights)}"
-                weights[cn] = torch.tensor([1.0], dtype=torch.float32)
-                one = ops.constant_external(Weight(cn, x.type.dtype, (1,), device=dev))
-                env[node] = ops.div(one, ops.sqrt(x))
-            elif target_name == "aten.pow.Tensor_Scalar":
-                x = env[a[0]]
-                exp_v = float(a[1])
-                if abs(exp_v - 2.0) < 1e-6:
-                    env[node] = ops.mul(x, x)
-                elif abs(exp_v - 0.5) < 1e-6:
-                    env[node] = ops.sqrt(x)
-                elif abs(exp_v + 0.5) < 1e-6:
-                    cn = f"_const_one_{len(weights)}"
-                    weights[cn] = torch.tensor([1.0], dtype=torch.float32)
-                    one = ops.constant_external(Weight(cn, x.type.dtype, (1,), device=dev))
-                    env[node] = ops.div(one, ops.sqrt(x))
-                elif abs(exp_v - 1.0) < 1e-6:
-                    env[node] = x
-                else:
-                    raise NotImplementedError(f"aten.pow.Tensor_Scalar exponent {exp_v} not supported")
-            elif target_name in ("aten.expand.default", "aten.broadcast_to.default"):
-                x = env[a[0]]
-                raw_dims = list(a[1])
-                in_off = len(raw_dims) - x.type.rank
-                target_dims = []
-                for idx_d, d_arg in enumerate(raw_dims):
-                    if isinstance(d_arg, int) and d_arg == -1:
-                        target_dims.append(x.type.shape[idx_d - in_off])
-                    else:
-                        target_dims.append(_resolve_fx_dim_arg(d_arg, env))
-                env[node] = ops.broadcast_to(x, target_dims)
-            elif target_name in ("aten.split.Tensor", "aten.chunk.default"):
-                x = env[a[0]]
-                axis = int(a[2]) if len(a) > 2 else 0
-                norm_ax = axis + x.type.rank if axis < 0 else axis
-                dim_obj = x.type.shape[norm_ax]
-                if not isinstance(dim_obj, StaticDim):
-                    raise NotImplementedError(f"{target_name} on dynamic dim is not yet supported")
-                total_len = dim_obj.value
-                if target_name == "aten.chunk.default":
-                    chunks = int(a[1])
-                    step = (total_len + chunks - 1) // chunks
-                    sizes = [min(step, total_len - i * step) for i in range(chunks) if i * step < total_len]
-                else:
-                    spec = a[1]
-                    if isinstance(spec, int):
-                        sizes = [min(spec, total_len - off) for off in range(0, total_len, spec)]
-                    else:
-                        sizes = [int(s) for s in spec]
-                pieces = []
-                off = 0
-                for sz in sizes:
-                    pieces.append(ops.slice_axis(x, norm_ax, off, off + sz))
-                    off += sz
-                env[node] = tuple(pieces)
-            else:
+            handler = _ATEN_OP_HANDLERS.get(target_name)
+            if handler is None:
                 raise NotImplementedError(
                     f"ATen op '{target_name}' is not yet lowered by Aether torch_export importer"
                 )
+            env[node] = handler(ctx, node, node.args, node.kwargs)
 
-    compiled = CompiledModel(g.build_ir(run_pipeline=True))
-    return compiled, weights
+    return CompiledModel(g.build_ir(run_pipeline=True)), weights

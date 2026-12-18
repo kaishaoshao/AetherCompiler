@@ -6,7 +6,7 @@ AetherCompiler 采用**插件化、物理隔离的多后端架构**。所有后�
 
 | 后端 | 注册名 | C++ MLIR Pass 库 (`compiler/lib/Backends/`) | 底层目标代码 / 指令集 | 交付产物与运行时 | 详细技术手册 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA CUDA** | `cuda` | `CUDA/` (`AetherOutlineCUDAKernels`, `CUDAPatternMatchers`, `CUDAHorizontalFusion`) | **PTX 8.5**（Driver JIT → `sm_80..sm_120` Blackwell SASS） | 单一动态 `.so` (`T=?, B=?`) + 37 个内嵌 PTX 内核 + Shape-Bucketed CUDA Graph | [cuda_nvptx.md](cuda_nvptx.md) |
+| **NVIDIA CUDA** | `cuda` | `CUDA/` (`AetherOutlineCUDAKernels`, `CUDAPatternMatchers`, `CUDAHorizontalFusion`) | **PTX 8.5**（Driver JIT → `sm_80..sm_120` Blackwell SASS） | 单一动态 `.so` (`T=?, B=?`) + 42 个内嵌 PTX 内核 + Shape-Bucketed CUDA Graph | [cuda_nvptx.md](cuda_nvptx.md) |
 | **RISC-V 64-bit** | `riscv_gc`, `riscv_gcv` | `RISCV/` (`AetherOutlineMicrokernel`) | **RV64GC** / **RVV 1.0** (`VLEN=256`, `4×16` 手写微核) | 零依赖裸机静态 ELF + Linux `clone()` 多核线程池 + QEMU 8.2.2 运行器 | [riscv_rvv.md](riscv_rvv.md) |
 | **x86_64 CPU** | `x86_cpu` | 纯 LLVM-19 管线 | **x86_64 AVX2 / FMA** | 原生共享库 `lib<name>.so` (`_mlir_ciface_*` ABI) + `libaether_rt.a` `dlopen` | [x86_cpu.md](x86_cpu.md) |
 | **AetherNPU-64 ISA** | `npu_isa` | 复用 `AetherMidend` 静态布局 | 固定 64-bit **`AetherNPU-64 v1.0`** 指令集 | 二进制指令包 `.anpu` + 纯 C99 比特级指令集仿真器 `aether-npu-iss` | [npu_isa_and_sim.md](npu_isa_and_sim.md) |

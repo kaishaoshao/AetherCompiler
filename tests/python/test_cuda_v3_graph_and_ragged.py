@@ -144,7 +144,22 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
         check=True,
     )
     ptx = ptx_out.read_text(encoding="utf-8")
-    assert ptx.count(".visible .entry ") == 37
+    assert ptx.count(".visible .entry ") == 42
+    for sym in (
+        "aether_ptx_mlir_paged_attention_bf16_gqa128",
+        "aether_ptx_gemm_fp8_mma_m64n32_f32in",
+        "aether_ptx_gemm_fp8_mma_m64n16_swiglu_f32in",
+        "aether_ptx_rmsnorm_d128_warp_f32",
+        "aether_ptx_add_rmsnorm_out_f32_fp8",
+    ):
+        assert sym in ptx, f"Missing Blackwell B=64 optimized kernel {sym}"
+    # Verify ZERO local stack frame spills across all 42 PTX 8.5 kernels
+    spills = [
+        seg.splitlines()[0].split("(")[0].strip()
+        for seg in ptx.split(".visible .entry ")[1:]
+        if ".local" in seg
+    ]
+    assert not spills, f"Found .local register spills in PTX kernels: {spills}"
     assert "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" in ptx
     assert "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32" in ptx
     assert "cp.async.cg.shared.global" in ptx

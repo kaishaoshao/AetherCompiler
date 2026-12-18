@@ -6,7 +6,7 @@
 
 | 后端目录 | 注册名 (`registry.py`) | C++ Pass 库 | 交付产物 |
 | :--- | :--- | :--- | :--- |
-| [cuda/](cuda/README.md) | `cuda` | `compiler/lib/Backends/CUDA/libAetherBackendCUDA.a` | 单一动态 `lib<name>.so` + 37 个内嵌 PTX 8.5 内核 + Shape-Bucketed CUDA Graph |
+| [cuda/](cuda/README.md) | `cuda` | `compiler/lib/Backends/CUDA/libAetherBackendCUDA.a` | 单一动态 `lib<name>.so` + 42 个内嵌 PTX 8.5 内核 + Shape-Bucketed CUDA Graph |
 | [riscv/](riscv/README.md) | `riscv_gc`, `riscv_gcv` | `compiler/lib/Backends/RISCV/libAetherBackendRISCV.a` | 裸机静态 `RV64GC`/`RV64GCV` ELF + 手写 RVV 1.0 微核 + 多核 `clone()` 运行时 |
 | [x86_cpu/](x86_cpu/README.md) | `x86_cpu` | 纯 LLVM-19 | 原生 `x86_64` 共享库 `lib<name>.so` + `ctypes` / `libaether_rt.a` 统一 ABI |
 | [npu_isa/](npu_isa/README.md) | `npu_isa` | 复用 `AetherMidend` 静态布局 | 固定 64-bit `AetherNPU-64 v1.0` 二进制程序 `.anpu`（供 `aether-npu-iss` 比特级执行） |
