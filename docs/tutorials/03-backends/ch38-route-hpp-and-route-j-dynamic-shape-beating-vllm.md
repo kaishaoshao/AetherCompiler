@@ -9,8 +9,8 @@
 ## 1. 核心编译器与运行时机制
 
 ### 1.1 路线 H++：消灭 `lm_head` FP32 墙与 `38.9 MB` Logits DtoH 墙
-- **前端契约** (`python/aether/models/qwen3/paged_model.py`)：`PagedQwen3ForCausalLM(..., return_argmax=True)` 在 `lm_head` 后追加 `aether.custom "aether.argmax_last_dim"(logits[T, V]) -> tensor<[T], i32>`；
-- **中端跨端下降** (`compiler/lib/Midend/AetherToLinalgAttentionNorm.cpp`)：`LowerArgmaxLastDimCustomOp` 对内层 `vLoop` 同步打标 `argmax_last_dim_inner`，100% 免疫 `T == 1` 的 `canonicalize` 循环折叠，x86 / RISC-V / CUDA 三端原生可执行；
+- **前端契约** (`src/frontend/python/aether/models/qwen3/paged_model.py`)：`PagedQwen3ForCausalLM(..., return_argmax=True)` 在 `lm_head` 后追加 `aether.custom "aether.argmax_last_dim"(logits[T, V]) -> tensor<[T], i32>`；
+- **中端跨端下降** (`src/midend/lib/Conversion/AetherToLinalgAttentionNorm.cpp`)：`LowerArgmaxLastDimCustomOp` 对内层 `vLoop` 同步打标 `argmax_last_dim_inner`，100% 免疫 `T == 1` 的 `canonicalize` 循环折叠，x86 / RISC-V / CUDA 三端原生可执行；
 - **CUDA 外提与拷贝消除** (`AetherOutlineCUDAKernels.cpp`)：外提 `@aether_cuda_argmax_f32_i32` 时直接识别并穿透消除尾随 `memref.copy %alloc, %arg_out`，零拷贝写入最终输出张量；
 - **37 核零溢出 PTX 8.5**：
   - `#37 aether_ptx_argmax_f32_i32`（`36 regs, 64 B smem, 0 B spill` on `sm_120`）：8 Warp / Token 行、`f32x4` 合并扫描 + Warp Butterfly 归约；

@@ -1,6 +1,6 @@
 # Chapter 17：前后端零依赖交接闭环（`.aetherbc` → `AetherToLinalg` → LLVM x86_64 `.so` 真机执行）
 
-> 本章对应路线 2（**Midend/Backend Decoupled Handoff**）的完整工程样板，全部代码位于严格隔离的 `compiler/lib/Conversion/AetherToLinalg/` 与 `midend-demo/`，证明**未来 NPU 中后端团队无需接触前端 Python SDK 或 PyTorch，仅消费冻结的 `.aetherbc` (ABI v1.0) + `weights_plan.json` 即可一路编成原生可执行机器码并比特级对齐前端参考结果**。
+> 本章对应路线 2（**Midend/Backend Decoupled Handoff**）的完整工程样板，全部代码位于严格隔离的 `src/midend/lib/Conversion/` 与 `midend-demo/`，证明**未来 NPU 中后端团队无需接触前端 Python SDK 或 PyTorch，仅消费冻结的 `.aetherbc` (ABI v1.0) + `weights_plan.json` 即可一路编成原生可执行机器码并比特级对齐前端参考结果**。
 
 ---
 
@@ -13,7 +13,7 @@
 
 ---
 
-## 2. 核心 C++ 降级设计（`compiler/lib/Conversion/AetherToLinalg/AetherToLinalg.cpp`）
+## 2. 核心 C++ 降级设计（`src/midend/lib/Conversion/AetherToLinalg.cpp`）
 
 ### 2.1 Pre-Pass：外部权重参数提升与 `!aether.chain` 剥离（`hoistExternalWeightsToGraphArgs`）
 

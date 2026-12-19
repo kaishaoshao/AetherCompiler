@@ -2,13 +2,13 @@
 
 > **本章定位**：完成面向未来自研 NPU 芯片落地的两项最高复用价值基建：
 > 1. **中端通用分块 FlashAttention（`--aether-to-linalg=flash-attention=true`）**：**不修改已冻结的 v0.1.0 前端 `.aetherbc` 契约**，在中端自动识别标准 `matmul(Q, K^T) → [scale] → [add(broadcast_to(mask))] → softmax(axis=-1) → matmul(P, V)` 子图并融合为 Dao et al. Online-Softmax 分块实现，把 $O(S^2)$ 巨型得分矩阵压成 **`4.25 KB` 栈/SRAM 瓦片**（`H=8, S=512, D=64` 实测静态工作区从 **`9,216 KB → 1,024 KB`（`-88.9%` / `9.0×` 压缩）**，`CosSim = 1.000000`, `MaxDiff = 5.96e-08`），无论未来自研 NPU 长什么样都能 100% 吃到 SRAM 红利；
-> 2. **统一商业编译入口（`aether-compile --backend=...`）与纯 C99 运行时库（`runtime/libaether_rt.a`）**：一套部署包标准（`aether_package.json`）+ 一套零 Python、零 MLIR、零第三方依赖的 C 运行时接口（`aether_session_create / set_weight / run / destroy`），实测同一份纯 C 推理程序零修改同时驱动 **`x86_cpu`（`dlopen` `.so`）** 与 **`riscv_gcv`（4 核 RVV 1.0 UKernel ELF）**，推理精度 `MaxDiff = 1.49e-08 / 1.86e-08`。
+> 2. **统一商业编译入口（`aether-compile --backend=...`）与纯 C99 运行时库（`build/lib/libaether_rt.a`）**：一套部署包标准（`aether_package.json`）+ 一套零 Python、零 MLIR、零第三方依赖的 C 运行时接口（`aether_session_create / set_weight / run / destroy`），实测同一份纯 C 推理程序零修改同时驱动 **`x86_cpu`（`dlopen` `.so`）** 与 **`riscv_gcv`（4 核 RVV 1.0 UKernel ELF）**，推理精度 `MaxDiff = 1.49e-08 / 1.86e-08`。
 
 ---
 
 ## 1. 中端 Online-Softmax Tiled FlashAttention 融合
 
-核心实现位于 [`compiler/lib/Midend/AetherToLinalg.cpp`](../../compiler/lib/Midend/AetherToLinalg.cpp) 中的 `LowerFlashAttentionOp`（参数注册在 [`compiler/include/aether/Midend/Passes.td`](../../compiler/include/aether/Midend/Passes.td)）：
+核心实现位于 [`src/midend/lib/Conversion/AetherToLinalg.cpp`](../../src/midend/lib/Conversion/AetherToLinalg.cpp) 中的 `LowerFlashAttentionOp`（参数注册在 [`src/midend/include/aether/Midend/Passes.td`](../../src/midend/include/aether/Midend/Passes.td)）：
 
 ### 1.1 为什么放在中端、且零改动前端 `.aetherbc`？
 - 所有主流模型（Qwen / Llama / ViT / Whisper / Granite / ONNX / `torch.export`）在冻结前端里都自然落成 `matmul(Q, K^T) → scale → add(broadcast_to(mask)) → softmax → matmul(P, V)`；
@@ -29,7 +29,7 @@
 
 ### 2.1 单条命令端到端输出标准部署包（`aether_package.json`）
 
-[`python/aether/cli.py`](../../python/aether/cli.py) 现已统一支持 `--model`（从模型构图直达部署包）与 `--bytecode`（从冻结 `.aetherbc` 直达部署包）及 `--backend {x86_cpu, riscv_gc, riscv_gcv, npu_sim}`：
+[`src/frontend/python/aether/cli.py`](../../src/frontend/python/aether/cli.py) 现已统一支持 `--model`（从模型构图直达部署包）与 `--bytecode`（从冻结 `.aetherbc` 直达部署包）及 `--backend {x86_cpu, riscv_gc, riscv_gcv, npu_sim}`：
 
 ```bash
 # 一键编译为原生 x86_64 `.so` 部署包（开启中端 FlashAttention + 零 malloc 静态规划）
@@ -42,12 +42,12 @@ aether-compile --bytecode model.aetherbc --out-dir /tmp/pkg_rvv \
 
 # 一键编译并运行 NPU 周期精确仿真包
 aether-compile --bytecode model.aetherbc --out-dir /tmp/pkg_npu \
-  --backend npu_sim --target-json targets/custom_npu_256k.json --fuse --static-plan
+  --backend npu_sim --target-json src/midend/profiles/npu/custom_npu_256k.json --fuse --static-plan
 ```
 
-### 2.2 零 Python 依赖 C99 运行时（[`runtime/include/aether/runtime.h`](../../runtime/include/aether/runtime.h) + [`runtime/src/aether_runtime.c`](../../runtime/src/aether_runtime.c)）
+### 2.2 零 Python 依赖 C99 运行时（[`src/runtime/include/aether/runtime.h`](../../src/runtime/include/aether/runtime.h) + [`src/runtime/lib/Core/aether_runtime.c`](../../src/runtime/lib/Core/aether_runtime.c)）
 
-编译产物：`build/runtime/libaether_rt.a` 与纯 C 检查工具 `build/runtime/aether-run`。
+编译产物：`build/build/lib/libaether_rt.a` 与纯 C 检查工具 `build/build/bin/aether-run`。
 
 核心生命周期与可插拔 `aether_backend_vtable_t` 架构：
 - **`aether_session_create(pkg_dir, &opts, &sess)`**：解析 `aether_package.json` 与 `runtime_abi.json`，为 `x86_cpu` 执行 `dlopen()` 并一次性 `posix_memalign(64)` 预分配静态 `sram/ddr` 工作区；

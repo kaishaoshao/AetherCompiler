@@ -7,13 +7,13 @@
 ```text
 Step 1: 下载模型到 /home/kaikai/learn/models/Qwen3-0.6B 并读懂 config.json 的 3 个陷阱参数
    │
-Step 2: 编写 python/aether/weights/safetensors_loader.py  (零拷贝加载 + 转置 + 词表共享 + IR 契约预检)
+Step 2: 编写 src/frontend/python/aether/weights/safetensors_loader.py  (零拷贝加载 + 转置 + 词表共享 + IR 契约预检)
    │
-Step 3: 编写 python/aether/interpreter/torch_backend.py   (PyTorch 强契约后端 + float64 精度对比)
+Step 3: 编写 src/frontend/python/aether/interpreter/torch_backend.py   (PyTorch 强契约后端 + float64 精度对比)
    │
-Step 4: 编写 python/aether/models/qwen3/ 全部 4 个文件    (config / custom_ops / model / weight_adapter)
+Step 4: 编写 src/frontend/python/aether/models/qwen3/ 全部 4 个文件    (config / custom_ops / model / weight_adapter)
    │
-Step 5: 编写并运行 tutorials/ch05-real-models/run_qwen3_0_6b.py (编译 -> Roofline -> 吐字 -> Golden 对拍)
+Step 5: 编写并运行 benchmarks/examples/frontend/run_qwen3_0_6b.py (编译 -> Roofline -> 吐字 -> Golden 对拍)
 ```
 
 ---
@@ -41,9 +41,9 @@ done
 
 ---
 
-## Step 2：实现零拷贝 SafeTensors 注册表（`python/aether/weights/safetensors_loader.py`）
+## Step 2：实现零拷贝 SafeTensors 注册表（`src/frontend/python/aether/weights/safetensors_loader.py`）
 
-新建 `python/aether/weights/safetensors_loader.py`，完整写入以下代码：
+新建 `src/frontend/python/aether/weights/safetensors_loader.py`，完整写入以下代码：
 
 ```python
 """Zero-copy SafeTensors WeightRegistry with IR contract verification."""
@@ -137,9 +137,9 @@ class WeightRegistry:
 
 ---
 
-## Step 3：实现高性能 PyTorch 解释器后端（`python/aether/interpreter/torch_backend.py`）
+## Step 3：实现高性能 PyTorch 解释器后端（`src/frontend/python/aether/interpreter/torch_backend.py`）
 
-新建 `python/aether/interpreter/torch_backend.py`，完整写入以下代码：
+新建 `src/frontend/python/aether/interpreter/torch_backend.py`，完整写入以下代码：
 
 ```python
 from __future__ import annotations
@@ -282,9 +282,9 @@ class AetherTorchInterpreter:
 
 ---
 
-## Step 4：按 Modular MAX 风格实现 `python/aether/models/qwen3/` 全部 4 个文件
+## Step 4：按 Modular MAX 风格实现 `src/frontend/python/aether/models/qwen3/` 全部 4 个文件
 
-### 4.1 `python/aether/models/qwen3/config.py`
+### 4.1 `src/frontend/python/aether/models/qwen3/config.py`
 
 ```python
 from __future__ import annotations
@@ -333,7 +333,7 @@ class Qwen3Config:
         )
 ```
 
-### 4.2 `python/aether/models/qwen3/custom_ops.py`（QK-Norm + NeoX RoPE + KV Cache + GQA）
+### 4.2 `src/frontend/python/aether/models/qwen3/custom_ops.py`（QK-Norm + NeoX RoPE + KV Cache + GQA）
 
 ```python
 from __future__ import annotations
@@ -421,10 +421,10 @@ def _aether_qwen3_qk_norm_rope_gqa_handler(
     return [out, f"{in_chain}->qwen3_attn"]
 ```
 
-### 4.3 `python/aether/models/qwen3/model.py` 与 `weight_adapter.py`
+### 4.3 `src/frontend/python/aether/models/qwen3/model.py` 与 `weight_adapter.py`
 
 ```python
-# python/aether/models/qwen3/model.py
+# src/frontend/python/aether/models/qwen3/model.py
 from __future__ import annotations
 
 from aether.dtype import DType, DeviceRef
@@ -501,7 +501,7 @@ class Qwen3ForCausalLM(Module):
 ```
 
 ```python
-# python/aether/models/qwen3/weight_adapter.py
+# src/frontend/python/aether/models/qwen3/weight_adapter.py
 from __future__ import annotations
 from pathlib import Path
 from typing import Any
@@ -522,14 +522,14 @@ def load_qwen3_weights(model_dir: str | Path, cfg: Qwen3Config, *, dtype: Any = 
 
 ---
 
-## Step 5：编写并运行端到端验证脚本（`tutorials/ch05-real-models/run_qwen3_0_6b.py`）
+## Step 5：编写并运行端到端验证脚本（`benchmarks/examples/frontend/run_qwen3_0_6b.py`）
 
-完整脚本已在仓库 `tutorials/ch05-real-models/run_qwen3_0_6b.py` 中就绪，直接运行：
+完整脚本已在仓库 `benchmarks/examples/frontend/run_qwen3_0_6b.py` 中就绪，直接运行：
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch05-real-models/run_qwen3_0_6b.py
+  .venv/bin/python3 -B benchmarks/examples/frontend/ch05-real-models/run_qwen3_0_6b.py
 ```
 
 **本机实测输出**：

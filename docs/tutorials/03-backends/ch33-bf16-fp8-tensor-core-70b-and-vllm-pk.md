@@ -1,7 +1,7 @@
 # 第 33 章：路线 G（BF16/FP8 原生 Tensor Core + `cp.async` + FlashDecoding + 0.6B 至 70B 整网实机对决 vLLM 0.32.0）
 
 > **本章核心成果（路线 G 端到端闭环，零 `nvcc` / 零 cuBLAS / 零 PyTorch）**：
-> 1. **20 核零 `nvcc` LLVM-19 NVPTX64 PTX 8.5 算子库（[`aether_cuda_kernels.c`](../../backends/cuda/runtime/aether_cuda_kernels.c)）**：
+> 1. **20 核零 `nvcc` LLVM-19 NVPTX64 PTX 8.5 算子库（[`aether_cuda_kernels.c`](../../src/backends/cuda/runtime/aether_cuda_kernels.c)）**：
 >    - **BF16 原生 Tensor Core GEMM**（`aether_ptx_gemm_bf16_mma`）：`128×128` CTA、`32` 条展开 `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` + 2 级 `cp.async.cg.shared.global` 异步双缓冲（`128 regs / 40,960 B smem / 0 B spill`），RTX PRO 6000 实测 **`227.73 TFLOPS`**（较路线 A TF32 MMA 跃升 **`24.6×`**，`CosSim = 1.0000000`）！
 >    - **FP8 E4M3FN 原生 Tensor Core GEMM**（`aether_ptx_gemm_fp8_e4m3_mma`）：`128×64` CTA、`16` 条展开 `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` + 2 级 `cp.async` + DeepSeek-V4/Qwen3 原生 Block-128 / UE8M0 缩放（`127 regs / 30,720 B smem / 0 B spill`），实测 **`172.50 TFLOPS`**（较路线 A FP8 跃升 **`42.5×`**，`CosSim = 1.0000000, max_err = 0.00e+00` 比特精确）！
 >    - **128-bit `uint4` 合并访存 HBM3e 满带宽 Decode GEMV**（`aether_ptx_gemv_f32_bf16` & `aether_ptx_gemv_f32_fp8_b128`）：在 Llama-3-70B Gate/Up（`28672×8192 = 448 MB`）实测 **`1,628.7 GB/s`**（打到 RTX PRO 6000 `1,792 GB/s` 物理峰值的 **`91.0%`**！）；在真实 2026 前沿模型 **`Qwen4-35B-A3B` (212 GB)** BF16 safetensors 权重上跑出 `CosSim = 1.0000000, max_err = 5.17e-08`！
@@ -55,7 +55,7 @@
 
 ## 3. 诚实根因诊断：为什么 `B=1` 大模型已经追到 vLLM 的 `92.2%`，而 `B=64` 还有 `3.3×` 差距？
 
-这份同机实测把剩余差距定位到了**精确的 3 个纯后端微核细节**（均在 `backends/cuda/runtime/` 内，0 前端/中端改动）：
+这份同机实测把剩余差距定位到了**精确的 3 个纯后端微核细节**（均在 `src/backends/cuda/runtime/` 内，0 前端/中端改动）：
 1. **`M = 64` 命中 `128×128` CTA 浪费一半算力（约 `1.8×`）**：当前 `aether_ptx_gemm_bf16_mma` 固定 `128×128` CTA，在 `B = 64` 时有一半行是补零计算；增加 `64×128` / `32×128` Decode-Batch 专用 MMA 模板可直接砍掉近一半 `B=64` GEMM 耗时。
 2. **KV Cache 仍存 FP32 而非 BF16/FP8（约 `1.4×`）**：vLLM KV Cache 存 BF16（`2 B`），当前 `K_slab`/`V_slab` 存 FP32（`4 B`），在 `B=64` 带来 `2×` 额外 KV 带宽与显存占用。
 3. **未做 QKV / Gate+Up 权重拼接融合（约 `1.25×`）**：当前每层发 7 次独立 Linear + 单独 `f32→bf16` 转换核；将 `Q+K+V` 合并为 1 次 GEMM、`Gate+Up` 合并为 1 次 GEMM 并把 `RMSNorm` 直接输出 BF16/FP8，可把小模型 `Qwen3-0.6B` 的核数砍半、单步压到 `~1.5 ms` 内。

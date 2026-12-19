@@ -15,7 +15,7 @@
 1. **单一汇聚契约（Single Convergence Contract）**：所有模型入口统一收敛到唯一的前端输出层——**`aether` 强类型图方言**及其带 `BytecodeDialectInterface`（ABI v1.0）的稳定二进制产物 **`.aetherbc`（MLIR Bytecode）**。
 2. **真单源直连构图（Single Source of Truth）**：Python `Graph(..., native_direct=True)` 在构图期直接驱动 C++ MLIR-19 `mlir::OpBuilder` 发射节点，并通过 `PyGraphBuilder::exportArtifact` 在 C++ 侧克隆 `ModuleOp` 执行 Pass 与导出，彻底消除双轨漂移与二次翻译开销。
 3. **显式语义与零隐式魔法**：广播、跨设备传输（`aether.transfer`）、多卡集合通信（`aether.collective.*`）、状态修改副作用（`!aether.chain`）、控制流区域（`aether.cond`/`aether.while`）与权重重排计划（`aether.weight_plan`）全部在 Layer 1 显式建模。
-4. **单向依赖隔离（Strict One-Way Dependency DAG）**：中后端参考模板（`compiler/lib/Conversion/AetherToLinalg/`）严格单向依赖 `AetherDialect`，前端 L0–L4 与 `bindings/` 对中后端实现零反向依赖。
+4. **单向依赖隔离（Strict One-Way Dependency DAG）**：中后端参考模板（`src/midend/lib/Conversion/`）严格单向依赖 `AetherDialect`，前端 L0–L4 与 `bindings/` 对中后端实现零反向依赖。
 5. **教程化与商业验证双闭环**：每一层代码均配套逐行精讲教程（`Ch00`–`Ch16` + 附录 A）与全自动 CTest / ASan+UBSan / Pytest / 200 轮 Fuzz / 真实权重 Golden 对拍门禁。
 
 ---
@@ -43,7 +43,7 @@ flowchart TB
     L2["Layer 2: 宽松前端方言 aether_r<br/>隐式广播 · -1 维度推导 · 负轴规范化"]
     L1["Layer 1: 前后端唯一契约 aether + .aetherbc<br/>36+ 强类型算子 · BytecodeDialectInterface v1.0 · aether.weight_plan · cond/while/call/assume"]
     L0["Layer 0: 自包含符号形状方言 aether_sh<br/>ConstDim / SymDim / ExprDim(规范化+公因子消元) / ShapeAttr"]
-    MID["[严格隔离 · 单向依赖] 参考中后端模板<br/>compiler/lib/Conversion/AetherToLinalg (--aether-to-linalg)"]
+    MID["[严格隔离 · 单向依赖] 参考中后端模板<br/>src/midend/lib/Conversion (--aether-to-linalg)"]
 
     L7 --> L6 --> L5 --> L4 --> L3
     L3 --> L2 --> L1 --> L0
@@ -90,7 +90,7 @@ AetherCompiler/
 │   ├── lib/Conversion/AetherToLinalg/      # 严格隔离的参考中后端 Lowering 模板
 │   └── tools/{aether-opt, aether-contract-test}/
 ├── bindings/src/aether_core.cpp            # L4 nanobind 单源核心（含 ScopedDiagCapture & inspect_bytecode）
-├── python/aether/
+├── src/frontend/python/aether/
 │   ├── graph/                              # L5 直连构图、IR 容器、单源分派表、符号维度代数
 │   ├── tensor/                             # RealizationContext (Eager / Lazy / GraphCompile)
 │   ├── nn/                                 # Module 框架、通用积木 blocks.py、量化层 quant.py

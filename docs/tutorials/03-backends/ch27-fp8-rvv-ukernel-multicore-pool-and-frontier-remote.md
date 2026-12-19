@@ -1,6 +1,6 @@
 # 第 27 章：FP8 融合 RVV 1.0 微核自动外提、常驻 `clone()` 多核线程池与 2026 前沿大模型实测
 
-> **本章定位**：在 [第 26 章](../ch26-three-layer-midend-backend-separation/README.md) 完成前端 / 硬件参数化中端 / 可插拔三后端物理切分后，本章深入 RISC-V 后端（`compiler/lib/Backends/RISCV/` 与 `backends/riscv/`）完成两项商业级硬核升级，并在 **64 核 Linux 服务器真实 2026 前沿大模型权重** 上跑通端到端验证：
+> **本章定位**：在 [第 26 章](../ch26-three-layer-midend-backend-separation/README.md) 完成前端 / 硬件参数化中端 / 可插拔三后端物理切分后，本章深入 RISC-V 后端（`src/backends/riscv/lib/` 与 `src/backends/riscv/`）完成两项商业级硬核升级，并在 **64 核 Linux 服务器真实 2026 前沿大模型权重** 上跑通端到端验证：
 > 1. **FP8 E4M3FN Block-128 融合微核自动外提**（`--aether-outline-rvv-microkernel` 扩展至 `@aether_ukernel_fp8_e4m3_gemm_b128`），跑通 **完整 28 层真实 `Qwen3-0.6B-FP8`（440.8 MB 权重，196 次/token FP8 RVV 微核调用，0 malloc）LIVE QEMU 8.2.2 `RV64GCV VLEN=256` 自回归生成**（`CosSim = 1.000000`，151,936 词表精准输出 `'The capital of France is Paris'`）；
 > 2. **裸机常驻 `clone()` 1T/2T/4T 线程池直接并入 FP32 & FP8 RVV 微核**（零 glibc / 零 libpthread，环境变量 `AETHER_RV_THREADS=1|2|4` 动态切换，单份 ELF 实测 **FP8 Prefill `3.96x`、FP32 GEMM `3.43x–3.87x`** 4 核加速）；
 > 3. **1 份中端契约 #2 → 双后端（原生 x86_64 `.so` + 4 核 LIVE RVV 1.0 ELF）真实超大模型验证**：在 64 核远程服务器上直接加载真实 **`Qwen4-35B-A3B`**、**`DeepSeek-V4-Flash-0731`（真实 `F8_E4M3` + `F8_E8M0` 微缩放权重）** 与 **`Kimi-K3.1-Pro`（7168 维 KDA 层）** 实测全部 `CosSim = 1.000000`、`3.03x–3.69x` 4 核加速、`0 malloc`。
@@ -9,7 +9,7 @@
 
 ## 1. FP8 E4M3FN Block-128 融合微核自动外提（中端语义打标 + 后端无侵入匹配）
 
-### 1.1 中端零污染原则（[`compiler/lib/Midend/AetherToLinalg.cpp`](../../compiler/lib/Midend/AetherToLinalg.cpp)）
+### 1.1 中端零污染原则（[`src/midend/lib/Conversion/AetherToLinalg.cpp`](../../src/midend/lib/Conversion/AetherToLinalg.cpp)）
 
 为了严格守住第 26 章确立的“中端不含任何后端代码”红线，`LowerFusedDequantMatmulOp` 在生成零物化 512 B 栈行解码循环 `kbLoop` 时，仅附加 3 个纯语义元数据属性：
 
@@ -21,10 +21,10 @@ if (isFP8Weight && !isUE8M0Scale && scTy.getElementType().isF32() && scTy.getRan
 }
 ```
 
-- 在 `backends/x86_cpu` 或不启用 UKernel 的路径下，`kbLoop` 保持标准 `scf.for + memref` 正常执行；
-- 在 `backends/riscv` 启用 `--aether-outline-rvv-microkernel` 时，[`compiler/lib/Backends/RISCV/AetherOutlineMicrokernel.cpp`](../../compiler/lib/Backends/RISCV/AetherOutlineMicrokernel.cpp) 的 `matchFusedFP8Block128Loop()` 精准识别该 `scf.for`，抽取 `(A, QW, Sc, C)` 4 个行主序 rank-2 MemRef，原地替换为 `func.call @aether_ukernel_fp8_e4m3_gemm_b128(...)` 并自动清理已失效的 512 B 局部 `memref.alloca`！
+- 在 `src/backends/x86` 或不启用 UKernel 的路径下，`kbLoop` 保持标准 `scf.for + memref` 正常执行；
+- 在 `src/backends/riscv` 启用 `--aether-outline-rvv-microkernel` 时，[`src/backends/riscv/lib/AetherOutlineMicrokernel.cpp`](../../src/backends/riscv/lib/AetherOutlineMicrokernel.cpp) 的 `matchFusedFP8Block128Loop()` 精准识别该 `scf.for`，抽取 `(A, QW, Sc, C)` 4 个行主序 rank-2 MemRef，原地替换为 `func.call @aether_ukernel_fp8_e4m3_gemm_b128(...)` 并自动清理已失效的 512 B 局部 `memref.alloca`！
 
-### 1.2 手写 RVV 1.0 FP8 双向微核（[`backends/riscv/runtime/rvv_microkernel.c`](../../backends/riscv/runtime/rvv_microkernel.c)）
+### 1.2 手写 RVV 1.0 FP8 双向微核（[`src/backends/riscv/runtime/rvv_microkernel.c`](../../src/backends/riscv/runtime/rvv_microkernel.c)）
 
 `fp8_e4m3_gemm_b128_strided_range()` 针对 LLM 推理的两大阶段做了双路径特化：
 - **Decode GEMV（`M == 1`）**：每个 128 列块将 `acc` 锁在 `vfloat32m2_t` 寄存器内贯穿整个 `K` 循环，内层仅做 `vle8.v` → `rvv_decode_fp8_e4m3_f32m2`（无分支正常数 + 次正规数位级解码）→ `vfmacc.vf`；
@@ -35,7 +35,7 @@ if (isFP8Weight && !isUE8M0Scale && scTy.getElementType().isF32() && scTy.getRan
 
 ## 2. 完整 28 层真实 `Qwen3-0.6B-FP8` LIVE RVV 1.0 自回归实测
 
-执行脚本：[`backends/riscv/run_qwen3_28l_fp8_generate_riscv.py`](../../backends/riscv/run_qwen3_28l_fp8_generate_riscv.py)
+执行脚本：[`src/backends/riscv/run_qwen3_28l_fp8_generate_riscv.py`](../../src/backends/riscv/run_qwen3_28l_fp8_generate_riscv.py)
 
 在 QEMU 8.2.2 `-cpu rv64,v=true,vlen=256`（`AETHER_RV_THREADS=4`）上端到端实跑完整 28 层真实 `Qwen3-0.6B-FP8`（440.8 MB 28 层 FP8 权重，零中间 `[K,N]` FP32 权重物化）：
 
@@ -53,18 +53,18 @@ if (isFP8Weight && !isUE8M0Scale && scTy.getElementType().isF32() && scTy.getRan
 
 ### 3.1 零 glibc 环境变量解析与 `SYS_exit_group` 避坑
 
-在 [`backends/riscv/runtime/riscv_freestanding_rt.c`](../../backends/riscv/runtime/riscv_freestanding_rt.c) 中实现了两项关键底层机制：
+在 [`src/backends/riscv/runtime/riscv_freestanding_rt.c`](../../src/backends/riscv/runtime/riscv_freestanding_rt.c) 中实现了两项关键底层机制：
 1. **裸机 `_start` 读取 `AETHER_RV_THREADS`**：通过 `__attribute__((naked)) void _start(void)` 将 Linux 初始栈指针 `sp` 传入 `aether_rv_start_c(long *init_sp)`，沿 `envp = sp + 2 + argc` 解析 `AETHER_RV_THREADS=1|2|4`（默认 `1`），无需改动任何 stdin/stdout 二进制协议，**单份 ELF 运行期动态切换 1T/2T/4T**；
 2. **`rv_exit()` 必须调用 `SYS_exit_group (94)` 而非 `SYS_exit (93)`**：因为常驻 `CLONE_THREAD` 工作线程处于自旋等待状态，主线程退出时必须用 `exit_group` 一次性干净回收全进程所有线程，避免进程挂起。
 
 ### 3.2 常驻线程池与“不要在多核 UKernel 外层过度 L1 分块”的工程教训
 
-在 [`backends/riscv/runtime/rvv_microkernel.c`](../../backends/riscv/runtime/rvv_microkernel.c) 中，`uk_pool_run()` 在首次多核调用时按需拉起最多 3 个常驻 `CLONE_THREAD` 工作线程，之后每次 GEMM/GEMV 通过原子 `epoch` + 短自旋退让 `SYS_sched_yield` 零 syscall 唤醒：
+在 [`src/backends/riscv/runtime/rvv_microkernel.c`](../../src/backends/riscv/runtime/rvv_microkernel.c) 中，`uk_pool_run()` 在首次多核调用时按需拉起最多 3 个常驻 `CLONE_THREAD` 工作线程，之后每次 GEMM/GEMV 通过原子 `epoch` + 短自旋退让 `SYS_sched_yield` 零 syscall 唤醒：
 - **FP32 微核**：`M >= 4 * nt` 时按 4 行块切分 `M` 维，否则 `M=1..3` 时按 16 列块切分 `N` 维；
 - **FP8 微核**：`M >= 4 * nt` 时切 `M` 维，`M == 1` 解码时按 **128 列量化块对齐**切分 `N` 维（每个核独占完整 `128×128` scale 块，零伪共享）；
 - **避坑记录**：若同时在 MLIR 层用 `--aether-linalg-tile` 把大矩阵切成上千个极小 `16×64×128` L1 分块再外提多核 UKernel，会引发高频栅栏同步开销；因此在微核内设置了 `vol >= 1,048,576`（1M MACs）并行阈值，且配合 `outline_ukernel=True` 时建议直接外提完整矩阵，将寄存器分块与多核切分交给手写 UKernel 统一调度！
 
-### 3.3 本地 QEMU 8.2.2（`VLEN=256`）1T / 2T / 4T 实测（[`benchmark_ukernel_multicore_rvv.py`](../../backends/riscv/benchmark_ukernel_multicore_rvv.py)）
+### 3.3 本地 QEMU 8.2.2（`VLEN=256`）1T / 2T / 4T 实测（[`benchmark_ukernel_multicore_rvv.py`](../../src/backends/riscv/benchmark_ukernel_multicore_rvv.py)）
 
 | 工作负载（单 ELF 动态切换 `AETHER_RV_THREADS`） | 1T (ms) | 2T (ms) | 4T (ms) | 4T 加速比 | CosSim (`0 malloc`) | MaxDiff |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -79,7 +79,7 @@ if (isFP8Weight && !isUE8M0Scale && scTy.getElementType().isF32() && scTy.getRan
 
 ## 4. 64 核远程服务器真实 2026 前沿旗舰大模型跨双后端实测
 
-在 64 核 x86_64 服务器（Ubuntu 24.04, 62 GiB RAM，零额外依赖安装）上，由本地 AetherCompiler 从 **唯一一份中端契约 #2（`.mid.mlir`）** 同时编译出 **原生 x86_64 `.so`（`backends/x86_cpu`）** 与 **静态 4 核 RV64GCV RVV 1.0 UKernel ELF（`backends/riscv`）**，直接加载三套真实前沿大模型 `.safetensors` 权重实跑交叉验证：
+在 64 核 x86_64 服务器（Ubuntu 24.04, 62 GiB RAM，零额外依赖安装）上，由本地 AetherCompiler 从 **唯一一份中端契约 #2（`.mid.mlir`）** 同时编译出 **原生 x86_64 `.so`（`src/backends/x86`）** 与 **静态 4 核 RV64GCV RVV 1.0 UKernel ELF（`src/backends/riscv`）**，直接加载三套真实前沿大模型 `.safetensors` 权重实跑交叉验证：
 
 | 真实旗舰模型与验证子图（`batch/seq = 32`） | ELF / `.bss` / 外提微核 | 原生 x86_64 `.so` | LIVE RVV 1.0 (1T) | LIVE RVV 1.0 (4T) | 4T 加速 | x86 vs RVV 精度 (`0 malloc`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |

@@ -163,6 +163,10 @@ if(FILECHECK_BIN)
       NAME mlir_conv_aether_gpu_auto_codegen
       COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_gpu_auto_codegen.mlir --aether-gpu-auto-codegen | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_gpu_auto_codegen.mlir"
     )
+    add_test(
+      NAME mlir_conv_aether_gpu_auto_codegen_reduce
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_gpu_auto_codegen_reduce.mlir --aether-gpu-auto-codegen | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_gpu_auto_codegen_reduce.mlir"
+    )
   endif()
 
   add_test(
@@ -173,6 +177,11 @@ if(FILECHECK_BIN)
   add_test(
     NAME mlir_conv_aether_to_linalg_full_llm
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_to_linalg_full_llm.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_to_linalg_full_llm.mlir"
+  )
+
+  add_test(
+    NAME mlir_conv_aether_conv_reduce_transfer
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_conv_reduce_transfer.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_conv_reduce_transfer.mlir"
   )
 
   # --- 4. Negative Diagnostic & Verifier Tests ---

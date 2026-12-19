@@ -1,6 +1,6 @@
 # NVIDIA GPU 后端技术手册（CUDA / NVPTX64 PTX 8.5）
 
-CUDA 后端位于 **`compiler/lib/Backends/CUDA/`**（C++ Outlining & Fusion Pass）与 **`backends/cuda/`**（编译驱动 + 模块化纯 C99 CUDA Runtime 与 PTX 8.5 内核库），目标覆盖 NVIDIA Ampere (`sm_80`) / Ada (`sm_89`) / Hopper (`sm_90`) / **Blackwell (`sm_120`)** 全系列 GPU。
+CUDA 后端位于 **`src/backends/cuda/lib/`**（C++ Outlining & Fusion Pass）与 **`src/backends/cuda/`**（编译驱动 + 模块化纯 C99 CUDA Runtime 与 PTX 8.5 内核库），目标覆盖 NVIDIA Ampere (`sm_80`) / Ada (`sm_89`) / Hopper (`sm_90`) / **Blackwell (`sm_120`)** 全系列 GPU。
 
 ---
 
@@ -9,11 +9,11 @@ CUDA 后端位于 **`compiler/lib/Backends/CUDA/`**（C++ Outlining & Fusion Pas
 AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行链为：
 1. **Contract #2 (`.mid.mlir`)** → `aether-opt --aether-outline-cuda-kernels`：将 Bufferize 后的 `linalg` / `scf` 计算图模式匹配并 Outline 为目标 GPU ABI 调用；
 2. **MLIR LLVM Lowering** → `mlir-opt` + `mlir-translate` + `clang-19 -O3`：将宿主侧控制流、动态维度推导、地址偏移与内核调度编译为原生 x86_64 宿主胶水代码；
-3. **模块化 CUDA Driver + 48 个内嵌零 Spill PTX 8.5 内核**（`backends/cuda/runtime/`）：链接为**单一动态共享库 `lib<model>.so`**，在运行期通过原生 `libcuda.so` Driver API (`cuModuleLoadDataEx`) JIT 编译 PTX 8.5 为目标架构 SASS（例如 Blackwell `sm_120` 原生指令）。
+3. **模块化 CUDA Driver + 48 个内嵌零 Spill PTX 8.5 内核**（`src/backends/cuda/runtime/`）：链接为**单一动态共享库 `lib<model>.so`**，在运行期通过原生 `libcuda.so` Driver API (`cuModuleLoadDataEx`) JIT 编译 PTX 8.5 为目标架构 SASS（例如 Blackwell `sm_120` 原生指令）。
 
 ---
 
-## 2. C++ MLIR Pass 技术细节 (`compiler/lib/Backends/CUDA/`)
+## 2. C++ MLIR Pass 技术细节 (`src/backends/cuda/lib/`)
 
 | 源文件 | 核心技术 |
 | :--- | :--- |
@@ -23,7 +23,7 @@ AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行�
 
 ---
 
-## 3. 48 个内嵌零 Spill PTX 8.5 高性能内核 (`backends/cuda/runtime/kernels/`)
+## 3. 48 个内嵌零 Spill PTX 8.5 高性能内核 (`src/backends/cuda/runtime/kernels/`)
 
 所有内核均以纯内联 PTX 8.5 汇编/模块形式按域拆分在 5 个 `.c.inc` 文件中（含 `gemm_fp8_mma_v2.c.inc`），经 `ptxas -v` 实测全部满足 **`0 bytes stack frame / 0 bytes spill stores / 0 bytes spill loads`**：
 
@@ -36,7 +36,7 @@ AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行�
 
 ---
 
-## 4. 运行时关键优化 (`backends/cuda/runtime/`)
+## 4. 运行时关键优化 (`src/backends/cuda/runtime/`)
 
 1. **模块化纯 C99 Driver（零 benchmark 污染）**：
    - `cuda_driver_core.c.inc`：原生 `libcuda.so` 动态加载、上下文/Stream/显存高水位工作区管理、`.aetherw` 零拷贝 mmap 加载；

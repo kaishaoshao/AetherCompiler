@@ -646,3 +646,109 @@ void _mlir_ciface_aether_cuda_matmul_argmax_f32_i32(
   _mlir_ciface_aether_cuda_argmax_f32_i32(&mC, Out);
   free(tmpC);
 }
+
+/* ============================================================================
+ * Sparse 3D MoE FP8 E4M3 Block-128 Tensor Core Packer & Launcher (#49)
+ * ============================================================================ */
+static uint8_t host_f32_to_fp8_e4m3(float x) {
+  if (x > 448.0f) x = 448.0f;
+  if (x < -448.0f) x = -448.0f;
+  uint32_t bits;
+  memcpy(&bits, &x, 4);
+  uint32_t sign = (bits >> 24) & 0x80U;
+  int32_t exp = (int32_t)((bits >> 23) & 0xFFU) - 127 + 7;
+  uint32_t mant = bits & 0x7FFFFFU;
+  if (exp >= 15) return (uint8_t)(sign | 0x7EU);
+  if (exp <= 0) {
+    if (exp < -3) return (uint8_t)sign;
+    uint32_t m = (mant | 0x800000U) >> (uint32_t)(1 - exp + 20);
+    return (uint8_t)(sign | (m & 0x7U));
+  }
+  uint32_t qm = (mant + 0x80000U) >> 20;
+  if (qm >= 8U) { qm = 0; exp++; }
+  if (exp >= 15) return (uint8_t)(sign | 0x7EU);
+  return (uint8_t)(sign | ((uint32_t)exp << 3) | (qm & 0x7U));
+}
+
+typedef struct {
+  const float *host_ptr;
+  int64_t E, K, N;
+  CUdeviceptr dW_fp8;
+  CUdeviceptr dS_w;
+} Fp8MoePackEntry;
+
+static Fp8MoePackEntry g_fp8_moe_packed[32];
+static int g_fp8_moe_packed_count = 0;
+
+static void get_or_pack_fp8_moe_b128(
+    const float *w_ekn, int64_t E, int64_t K, int64_t N,
+    CUdeviceptr *out_dW, CUdeviceptr *out_dS) {
+  for (int i = 0; i < g_fp8_moe_packed_count; ++i) {
+    if (g_fp8_moe_packed[i].host_ptr == w_ekn &&
+        g_fp8_moe_packed[i].E == E && g_fp8_moe_packed[i].K == K &&
+        g_fp8_moe_packed[i].N == N) {
+      *out_dW = g_fp8_moe_packed[i].dW_fp8;
+      *out_dS = g_fp8_moe_packed[i].dS_w;
+      return;
+    }
+  }
+  int64_t num_n128 = (N + 127) >> 7;
+  int64_t num_k128 = (K + 127) >> 7;
+  size_t w_elems = (size_t)E * (size_t)N * (size_t)K;
+  size_t s_elems = (size_t)E * (size_t)num_n128 * (size_t)num_k128;
+  uint8_t *hw = (uint8_t *)malloc(w_elems);
+  float *hs = (float *)malloc(s_elems * sizeof(float));
+  if (!hw || !hs) cuda_die("malloc(fp8_moe_pack)", -1);
+
+  for (int64_t e = 0; e < E; ++e) {
+    const float *we = w_ekn + e * K * N;
+    uint8_t *qe = hw + e * N * K;
+    float *se = hs + e * num_n128 * num_k128;
+    for (int64_t nb = 0; nb < num_n128; ++nb) {
+      int64_t n0 = nb * 128, n1 = (n0 + 128 < N) ? (n0 + 128) : N;
+      for (int64_t kb = 0; kb < num_k128; ++kb) {
+        int64_t k0 = kb * 128, k1 = (k0 + 128 < K) ? (k0 + 128) : K;
+        float amax = 0.0f;
+        for (int64_t k = k0; k < k1; ++k) {
+          for (int64_t n = n0; n < n1; ++n) {
+            float av = fabsf(we[k * N + n]);
+            if (av > amax) amax = av;
+          }
+        }
+        float sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+        float inv = 1.0f / sc;
+        se[nb * num_k128 + kb] = sc;
+        for (int64_t n = n0; n < n1; ++n) {
+          for (int64_t k = k0; k < k1; ++k) {
+            qe[n * K + k] = host_f32_to_fp8_e4m3(we[k * N + n] * inv);
+          }
+        }
+      }
+    }
+  }
+  CUdeviceptr dW = 0, dS = 0;
+  g_cuda.cuMemAlloc(&dW, w_elems);
+  g_cuda.cuMemAlloc(&dS, s_elems * sizeof(float));
+  g_cuda.cuMemcpyHtoD(dW, hw, w_elems);
+  g_cuda.cuMemcpyHtoD(dS, hs, s_elems * sizeof(float));
+  free(hw);
+  free(hs);
+  int slot = g_fp8_moe_packed_count < 32 ? g_fp8_moe_packed_count++ : 31;
+  g_fp8_moe_packed[slot] = (Fp8MoePackEntry){w_ekn, E, K, N, dW, dS};
+  *out_dW = dW;
+  *out_dS = dS;
+}
+
+static CUresult launch_grouped_fp8_e4m3_b128(
+    CUdeviceptr dX, int64_t M, int64_t ldx,
+    const float *w_ptr, int64_t E, int64_t K, int64_t N,
+    CUdeviceptr dOff, int is_i64, CUdeviceptr dY, int64_t ldy) {
+  CUdeviceptr dW_fp8 = 0, dS_w = 0;
+  get_or_pack_fp8_moe_b128(w_ptr, E, K, N, &dW_fp8, &dS_w);
+  CUdeviceptr dAq = cuda_get_or_quant_fp8_act(dX, M * K);
+  float scale_A = 1.0f;
+  unsigned int gx = (unsigned int)((N + 31) / 32);
+  unsigned int gy = (unsigned int)E;
+  void *p[12] = {&dAq, &ldx, &scale_A, &dW_fp8, &dS_w, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
+  return g_cuda.cuLaunchKernel(g_cuda.fn_grouped_fp8_e4m3_mma_b128, gx, gy, 1, 128, 1, 1, 0, g_cuda.stream, p, NULL);
+}

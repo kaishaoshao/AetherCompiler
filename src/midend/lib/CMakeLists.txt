@@ -5,6 +5,7 @@ add_mlir_library(AetherMidend
   Conversion/AetherToLinalgMatmulQuant.cpp
   Conversion/AetherToLinalgAttentionNorm.cpp
   Conversion/AetherToLinalgControlFlow.cpp
+  Conversion/AetherToLinalgConvReduce.cpp
   Transforms/AetherLinalgFuse.cpp
   Transforms/AetherScheduleMinPeak.cpp
   Transforms/AetherLinalgTile.cpp

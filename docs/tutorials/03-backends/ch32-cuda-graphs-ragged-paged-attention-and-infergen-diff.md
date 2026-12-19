@@ -2,11 +2,11 @@
 
 > **本章核心成果（路线 F 端到端闭环，严格 0 前端/中端污染）**：
 > 1. **F1 显存驻留激活 + 64 槽 & 多层链式 CUDA Graphs + 合并访存 Decode GEMV**：
->    - 在 [`AetherOutlineCUDAKernels.cpp`](../../compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp) 新增 **2D 残差 `add`/`mul` 提纲**、**CSE 共享 `linalg.fill(0) + memref.copy` 跨分支零填充融合**（Gate+Up / Q+K+V 全部融合为 `@aether_cuda_gemm_f32_zero`）、**GPU DtoD `@aether_cuda_copy_f32` 提纲** 与 **`aether.cuda_full_graph` 编译期全图判定**，彻底消除任何破坏 GPU 显存驻留的隐式 CPU `llvm.memcpy`。
->    - 在 [`aether_cuda_kernels.c`](../../backends/cuda/runtime/aether_cuda_kernels.c) 扩展至 **12 个零 `nvcc` LLVM-19 PTX 8.5 核函数**（新增 `(32×4)` 合并访存 Decode GEMV `aether_ptx_gemv_f32`、`add`/`mul` 及单 Launch Ragged PagedAttention），经 `ptxas -arch=sm_120 --verbose` 实测 **12/12 核函数全部 `0 bytes stack frame / 0 bytes spill`**！
->    - 在 [`cuda_driver_rt.c`](../../backends/cuda/runtime/cuda_driver_rt.c) 升级至 **CUDA Driver Runtime v3**：1024 槽常驻权重缓存 + 512 槽显存驻留激活池 + 非阻塞 `CUstream` + 64 槽单步 CUDA Graph 缓存 + **多层链式 CUDA Graph（将 28 层 168 个 GPU 算子压进 1 次 `cuGraphLaunch`！）**，并由 [`aether_runtime.c`](../../runtime/src/aether_runtime.c) 通过 `dlsym` 零耦合挂载。
+>    - 在 [`AetherOutlineCUDAKernels.cpp`](../../src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp) 新增 **2D 残差 `add`/`mul` 提纲**、**CSE 共享 `linalg.fill(0) + memref.copy` 跨分支零填充融合**（Gate+Up / Q+K+V 全部融合为 `@aether_cuda_gemm_f32_zero`）、**GPU DtoD `@aether_cuda_copy_f32` 提纲** 与 **`aether.cuda_full_graph` 编译期全图判定**，彻底消除任何破坏 GPU 显存驻留的隐式 CPU `llvm.memcpy`。
+>    - 在 [`aether_cuda_kernels.c`](../../src/backends/cuda/runtime/aether_cuda_kernels.c) 扩展至 **12 个零 `nvcc` LLVM-19 PTX 8.5 核函数**（新增 `(32×4)` 合并访存 Decode GEMV `aether_ptx_gemv_f32`、`add`/`mul` 及单 Launch Ragged PagedAttention），经 `ptxas -arch=sm_120 --verbose` 实测 **12/12 核函数全部 `0 bytes stack frame / 0 bytes spill`**！
+>    - 在 [`cuda_driver_rt.c`](../../src/backends/cuda/runtime/cuda_driver_rt.c) 升级至 **CUDA Driver Runtime v3**：1024 槽常驻权重缓存 + 512 槽显存驻留激活池 + 非阻塞 `CUstream` + 64 槽单步 CUDA Graph 缓存 + **多层链式 CUDA Graph（将 28 层 168 个 GPU 算子压进 1 次 `cuGraphLaunch`！）**，并由 [`aether_runtime.c`](../../src/runtime/lib/Core/aether_runtime.c) 通过 `dlsym` 零耦合挂载。
 > 2. **F2 单 Launch Ragged Continuous Batching GPU PagedAttention**：
->    - 在 [`serving.h`](../../runtime/include/aether/serving.h) & [`aether_serving.c`](../../runtime/src/aether_serving.c) 新增 `aether_kv_pool_ragged_paged_attention_exec()` 与 `aether_kv_pool_sync_to_device()`：同批混部变长 Prefill Chunk 与 Decode Token，支持 GQA、因果掩码、以及 **InferGen $O(w)$ 滑动窗口与 `-1` 驱逐块跳过**，CUDA 后端在常驻 HBM KV 池上以 **1 次 `cuLaunchKernel`** 扫完整个并发批次，x86/RISC-V 无缝回落同语义纯 C99 参考实现。
+>    - 在 [`serving.h`](../../src/runtime/include/aether/serving.h) & [`aether_serving.c`](../../src/runtime/lib/Serving/aether_serving.c) 新增 `aether_kv_pool_ragged_paged_attention_exec()` 与 `aether_kv_pool_sync_to_device()`：同批混部变长 Prefill Chunk 与 Decode Token，支持 GQA、因果掩码、以及 **InferGen $O(w)$ 滑动窗口与 `-1` 驱逐块跳过**，CUDA 后端在常驻 HBM KV 池上以 **1 次 `cuLaunchKernel`** 扫完整个并发批次，x86/RISC-V 无缝回落同语义纯 C99 参考实现。
 > 3. **NVIDIA RTX PRO 6000 Blackwell (`sm_120`, 96 GB) 实机战绩**：
 >    - **F1 28 层 `B=64` 连续批 Tensor Core MMA**：`58.50 ms → 26.54 ms`（**`2.20×` 加速、`2,411.7 tok/s`**，PCIe 往返流量从 `3.73 GB` 暴降至 `10.24 MB`，**压缩 `364×`**，`168×` 更少同步，`CosSim = 1.0000000, max_err = 0.00e+00` 比特一致！）。
 >    - **F2 `B=64` 混部 Ragged GPU PagedAttention（`32Q/8KV, D=128, ctx=1024`）**：`105.21 ms → 1.733 ms`（**`60.71×` 加速、`64,629 tok/s`**，`CosSim = 1.0000000, max_err = 6.98e-09`！）。
@@ -19,7 +19,7 @@
 ```text
   Contract #2: `.mid.mlir` (零修改，与 x86 / RISC-V / NPU 完全同源!)
         │
-        ▼  backends/cuda: `--aether-outline-cuda-kernels`
+        ▼  src/backends/cuda: `--aether-outline-cuda-kernels`
   ┌─────────────────────────────────────────────────────────────────────┐
   │ 1. CSE 跨分支零填充融合: Gate+Up / Q+K+V -> @aether_cuda_gemm_f32_zero │
   │ 2. 残差 Add/Mul + memref.copy -> @aether_cuda_{add,mul,copy}_f32     │

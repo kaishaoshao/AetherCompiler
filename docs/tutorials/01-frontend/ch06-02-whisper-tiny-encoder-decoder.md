@@ -3,11 +3,11 @@
 > **状态标记**：`[已验证]`（已基于真实下载的 `/home/kaikai/learn/models/whisper-tiny` 151 MB SafeTensors 实测通过：`Encoder Cosine Sim = 1.000000, Max Abs Diff = 0.00e+00`，`Decoder Cosine Sim = 1.000000, Max Abs Diff = 0.00e+00`）
 > **前置要求**：完成 [第 6 章 · 小节 01](./01-realization-context-and-onnx-importer.md)
 > **本节源码文件**：
-> - `python/aether/models/whisper/config.py`
-> - `python/aether/models/whisper/custom_ops.py`
-> - `python/aether/models/whisper/model.py`
-> - `python/aether/models/whisper/weight_adapter.py`
-> - `tutorials/ch06-cross-modal-and-onnx/run_whisper_tiny.py`
+> - `src/frontend/python/aether/models/whisper/config.py`
+> - `src/frontend/python/aether/models/whisper/custom_ops.py`
+> - `src/frontend/python/aether/models/whisper/model.py`
+> - `src/frontend/python/aether/models/whisper/weight_adapter.py`
+> - `benchmarks/examples/frontend/run_whisper_tiny.py`
 
 ---
 
@@ -27,7 +27,7 @@
 
 ---
 
-## Step 1：编写配置解析器（`python/aether/models/whisper/config.py`）
+## Step 1：编写配置解析器（`src/frontend/python/aether/models/whisper/config.py`）
 
 ```python
 """Whisper Encoder-Decoder configuration parser (compatible with HuggingFace config.json)."""
@@ -80,7 +80,7 @@ class WhisperConfig:
 
 ---
 
-## Step 2：注册统一的多头自注意 / 交叉注意算子（`python/aether/models/whisper/custom_ops.py`）
+## Step 2：注册统一的多头自注意 / 交叉注意算子（`src/frontend/python/aether/models/whisper/custom_ops.py`）
 
 注意 `whisper_mha_reference` 如何仅凭 `q.shape[1]`（`q_len`）和 `k.shape[1]`（`kv_len`）两个独立长度，就同时覆盖了 Encoder 双向自注意、Decoder 因果自注意和 Cross-Attention 三种模式：
 
@@ -120,7 +120,7 @@ def _whisper_mha_handler(
 
 ---
 
-## Step 3：搭建完整 `WhisperEncoder` 与 `WhisperDecoder`（`python/aether/models/whisper/model.py`）
+## Step 3：搭建完整 `WhisperEncoder` 与 `WhisperDecoder`（`src/frontend/python/aether/models/whisper/model.py`）
 
 ```python
 """Whisper Audio Encoder + Text Decoder (Conv1d + LayerNorm + GELU + Dual-Symbol Cross-Attention)."""
@@ -271,7 +271,7 @@ class WhisperDecoder(Module):
 
 ---
 
-## Step 4：SafeTensors 权重适配器（`python/aether/models/whisper/weight_adapter.py`）
+## Step 4：SafeTensors 权重适配器（`src/frontend/python/aether/models/whisper/weight_adapter.py`）
 
 ```python
 """HuggingFace SafeTensors -> Aether WeightRegistry adapter for Whisper."""
@@ -304,14 +304,14 @@ def load_whisper_weights(model_dir: str | Path, *, dtype: Any = None, device: st
 
 ---
 
-## Step 5：端到端实战脚本与实测验证（`tutorials/ch06-cross-modal-and-onnx/run_whisper_tiny.py`）
+## Step 5：端到端实战脚本与实测验证（`benchmarks/examples/frontend/run_whisper_tiny.py`）
 
 执行命令（确保权重已下载到 `/home/kaikai/learn/models/whisper-tiny`）：
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-/home/kaikai/work/venv-ta/bin/python3 tutorials/ch06-cross-modal-and-onnx/run_whisper_tiny.py
+.venv/bin/python3 -B benchmarks/examples/frontend/ch06-cross-modal-and-onnx/run_whisper_tiny.py
 ```
 
 实测输出：

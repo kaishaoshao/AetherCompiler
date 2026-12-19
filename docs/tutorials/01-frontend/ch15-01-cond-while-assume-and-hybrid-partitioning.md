@@ -9,11 +9,11 @@
 ## 15.1 结构化控制流：`aether.cond` / `aether.while` / `aether.yield`
 
 ### 1. TableGen 区域定义与强契约校验
-在 [AetherOps.td](../../compiler/include/aether/Dialect/Aether/AetherOps.td) 中，我们引入标准 MLIR 多 Region 控制流算子：
+在 [AetherOps.td](../../src/frontend/include/aether/Dialect/Aether/AetherOps.td) 中，我们引入标准 MLIR 多 Region 控制流算子：
 - `aether.cond`：接收标量 `i1/bool` 谓词张量，携带 `thenRegion` 与 `elseRegion` 两个单块区域，均以 `aether.yield` 终结；
 - `aether.while`：接收初始状态列表（`Tensor` / `Buffer` / `!aether.chain`），携带 `condRegion`（yield 单个标量 `i1` 谓词）与 `bodyRegion`（yield 下一轮迭代状态）。
 
-[AetherDialect.cpp](../../compiler/lib/Dialect/Aether/AetherDialect.cpp) 中的 `CondOp::verify()` 与 `WhileOp::verify()` 强制保证：
+[AetherDialect.cpp](../../src/frontend/lib/Dialect/Aether/AetherDialect.cpp) 中的 `CondOp::verify()` 与 `WhileOp::verify()` 强制保证：
 1. 谓词必须是静态元素数为 1 的 `i1/bool` 张量；
 2. `then/else` 或 `body` 的 `aether.yield` 数量与类型必须与外层 Result 类型 1:1 严格一致；
 3. `!aether.chain` 自动贯通分支与循环体，确保 KV Cache / State Buffer 副作用在控制流内绝不乱序。
@@ -30,7 +30,7 @@ final_x, final_cnt = ops.while_loop(
     body_fn=lambda acc, c: [ops.add(acc, x_in), ops.custom("test.inc_one", [c], [step_ty])[0]],
 )
 ```
-以上代码通过 [graph.py](../../python/aether/graph/graph.py) 与 [aether_core.cpp](../../bindings/src/aether_core.cpp)（`begin_cond/switch_cond_else/end_cond`、`begin_while/switch_while_body/end_while`）直接写入原生 C++ MLIR-19 `.aetherbc`，并在 `AetherTorchInterpreter` 与零依赖纯 Python `AetherInterpreter` 中均精确执行。
+以上代码通过 [graph.py](../../src/frontend/python/aether/graph/graph.py) 与 [aether_core.cpp](../../bindings/src/aether_core.cpp)（`begin_cond/switch_cond_else/end_cond`、`begin_while/switch_while_body/end_while`）直接写入原生 C++ MLIR-19 `.aetherbc`，并在 `AetherTorchInterpreter` 与零依赖纯 Python `AetherInterpreter` 中均精确执行。
 
 ---
 
@@ -43,7 +43,7 @@ ops.assume_ge("batch", 1)
 ops.assume_divisible("seq_len", 16)
 ```
 
-配套的 C++ Pass **`SimplifyWithConstraintsPass`**（[FrontendOptPasses.cpp](../../compiler/lib/Transforms/FrontendOptPasses.cpp)）在编译期完成两件事：
+配套的 C++ Pass **`SimplifyWithConstraintsPass`**（[FrontendOptPasses.cpp](../../src/frontend/lib/Transforms/FrontendOptPasses.cpp)）在编译期完成两件事：
 1. **自相矛盾检测**：若同一图内同时声明 `batch >= 32` 与 `batch <= 16`（或 `eq = 10` 与 `divisible_by 16`），直接在编译期报 `contradictory aether.assume bounds` 并终止编译；
 2. **约束驱动符号代数化简**：
    - 当 `seq_len % 16 == 0` 时，自动将 `mul(ceildiv(seq_len, 16), 16) → seq_len`、`mod(seq_len, 16) → 0`、`ceildiv(seq_len, 16) → floordiv(seq_len, 16)`；
@@ -61,7 +61,7 @@ ops.assume_divisible("seq_len", 16)
 
 ## 15.4 黑盒导入器自动子图切分与 CPU Fallback（`HybridPartitionedModel`）
 
-真实客户的 PyTorch / ONNX 模型常夹杂少数后处理或动态稀疏算子（例如 `torch.topk`、`ONNX TopK`、`ArgMax`）。[partitioner.py](../../python/aether/importers/partitioner.py) 实现了全自动拓扑切图器：
+真实客户的 PyTorch / ONNX 模型常夹杂少数后处理或动态稀疏算子（例如 `torch.topk`、`ONNX TopK`、`ArgMax`）。[partitioner.py](../../src/frontend/python/aether/importers/partitioner.py) 实现了全自动拓扑切图器：
 
 ```python
 from aether.importers import from_torch_export_hybrid, from_onnx_hybrid

@@ -18,9 +18,9 @@
 
 ---
 
-## Step 1：实现 DeepSeek-V3 风格稀疏 MoE（`python/aether/models/deepseek_moe/model.py`）
+## Step 1：实现 DeepSeek-V3 风格稀疏 MoE（`src/frontend/python/aether/models/deepseek_moe/model.py`）
 
-新建 `python/aether/models/deepseek_moe/model.py`，完整写入以下代码：
+新建 `src/frontend/python/aether/models/deepseek_moe/model.py`，完整写入以下代码：
 
 ```python
 from __future__ import annotations
@@ -120,9 +120,9 @@ class DeepSeekMoEBlock(Module):
 
 ---
 
-## Step 2：实现 `torch.export` → `aether_r` → `aether` 统一导入器（`python/aether/importers/torch_export.py`）
+## Step 2：实现 `torch.export` → `aether_r` → `aether` 统一导入器（`src/frontend/python/aether/importers/torch_export.py`）
 
-新建 `python/aether/importers/torch_export.py`，完整写入以下代码：
+新建 `src/frontend/python/aether/importers/torch_export.py`，完整写入以下代码：
 
 ```python
 from __future__ import annotations

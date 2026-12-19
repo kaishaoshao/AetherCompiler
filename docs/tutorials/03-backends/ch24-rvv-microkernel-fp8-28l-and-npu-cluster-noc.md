@@ -36,7 +36,7 @@
       连边界尾块（`N % VL != 0`）也自动掩码处理，**零标量尾循环、零重编译**！
 ```
 
-### 1.2 本项目手写 RVV 1.0 微核源码与反汇编审计（[rvv_microkernel.c](../../midend-riscv/runtime/rvv_microkernel.c)）
+### 1.2 本项目手写 RVV 1.0 微核源码与反汇编审计（[rvv_microkernel.c](../../src/backends/riscv/runtime/rvv_microkernel.c)）
 
 我们实现了两个商业级手写 RVV 1.0 微核，并使用 `clang-19 --target=riscv64-unknown-linux-gnu -march=rv64gcv -O3` 编译 + `llvm-objdump-19 -d --mattr=+v` 审计：
 
@@ -50,7 +50,7 @@
 
 ## 2. 路线 3 实测：裸机 `clone()` 多核并行 + 全 28 层 `Qwen3-0.6B-FP8` 零物化自回归
 
-### 2.1 零 glibc 裸机 RISC-V 多核并行（[benchmark_rvv_microkernel_and_multicore.py](../../midend-riscv/benchmark_rvv_microkernel_and_multicore.py)）
+### 2.1 零 glibc 裸机 RISC-V 多核并行（[benchmark_rvv_microkernel_and_multicore.py](../../benchmarks/riscv/benchmark_rvv_microkernel_and_multicore.py)）
 
 在 `-ffreestanding -nostdlib` 裸机环境下，用 14 行 `__attribute__((naked))` RISC-V 汇编跳板直接调用 Linux `SYS_clone = 220`（`CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM`），在 `qemu-riscv64` 上实跑 `[128, 512] × [512, 512]` FP32 GEMM（×3 轮，零误差 `MaxDiff < 1e-4`）：
 
@@ -61,7 +61,7 @@
 | `Mr=4 × Nr=4` + `clone()` 2T 并行 | `215.3 ms` | **`2.66x`**（较 1T **1.97x**） | **`98.5%`** |
 | `Mr=4 × Nr=4` + `clone()` 4T 并行 | **`116.3 ms`** | **`4.93x`**（较 1T **3.65x**） | **`91.3%`** |
 
-### 2.2 完整 28 层真实 `Qwen3-0.6B-FP8` 零物化自回归生成（[run_qwen3_28l_fp8_generate_riscv.py](../../midend-riscv/run_qwen3_28l_fp8_generate_riscv.py)）
+### 2.2 完整 28 层真实 `Qwen3-0.6B-FP8` 零物化自回归生成（[run_qwen3_28l_fp8_generate_riscv.py](../../benchmarks/riscv/run_qwen3_28l_fp8_generate_riscv.py)）
 
 与 Ch23 的 28 层 BF16 版本相比，本实现直接将 1-byte `F8_E4M3` 权重 + `128×128` 块缩放因子零拷贝 `mmap` 后直喂 MLIR 融合算子 `--aether-to-linalg=fuse-dequant-matmul=true`：
 
@@ -76,13 +76,13 @@
 
 ---
 
-## 3. 路线 2 实测：多核 NPU Cluster + 片上 NoC 集合通信仿真（[benchmark_npu_cluster_noc.py](../../midend-riscv/benchmark_npu_cluster_noc.py)）
+## 3. 路线 2 实测：多核 NPU Cluster + 片上 NoC 集合通信仿真（[benchmark_npu_cluster_noc.py](../../benchmarks/npu/benchmark_npu_cluster_noc.py)）
 
 ### 3.1 前端多卡 IR 到 NPU NoC 硬件引擎的贯通
 
-1. **[AetherToLinalg.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherToLinalg.cpp)**：新增 `LowerAllReduceOp`、`LowerAllGatherOp`、`LowerAllToAllOp`（采用真多通道归约/分块路由，避免被 `--canonicalize` 误折叠），在 `linalg.generic` 上保留标准 `aether.collective_kind` / `aether.collective_lanes` / `aether.collective_bytes` 元数据；
-2. **[AetherEmitNPUCmdStream.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherEmitNPUCmdStream.cpp)**：新增 `--num-cores` / `--noc-bw-gbs` / `--noc-latency-cycles` / `--noc-topology=ring|tree`，将显式多卡集合通信及多核 TP 切分发射为 **`NOC_ALLREDUCE` / `NOC_ALLGATHER` / `NOC_ALLTOALL`** 命令；
-3. **[npu_sim.py](../../midend-riscv/npu_sim.py)**：新增第 5 硬件引擎 **`05_NOC_COLLECTIVE`**，精确建模 Ring 与 Tree 通信延迟（含启动跳数 $\alpha$ 与带宽项）并输出 Chrome Tracing 独立轨道。
+1. **[AetherToLinalg.cpp](../../src/midend/lib/Conversion/AetherToLinalg.cpp)**：新增 `LowerAllReduceOp`、`LowerAllGatherOp`、`LowerAllToAllOp`（采用真多通道归约/分块路由，避免被 `--canonicalize` 误折叠），在 `linalg.generic` 上保留标准 `aether.collective_kind` / `aether.collective_lanes` / `aether.collective_bytes` 元数据；
+2. **[AetherEmitNPUCmdStream.cpp](../../src/backends/npu/lib/AetherEmitNPUCmdStream.cpp)**：新增 `--num-cores` / `--noc-bw-gbs` / `--noc-latency-cycles` / `--noc-topology=ring|tree`，将显式多卡集合通信及多核 TP 切分发射为 **`NOC_ALLREDUCE` / `NOC_ALLGATHER` / `NOC_ALLTOALL`** 命令；
+3. **[npu_sim.py](../../src/backends/npu/sim/npu_sim.py)**：新增第 5 硬件引擎 **`05_NOC_COLLECTIVE`**，精确建模 Ring 与 Tree 通信延迟（含启动跳数 $\alpha$ 与带宽项）并输出 Chrome Tracing 独立轨道。
 
 ### 3.2 显式多卡 IR 与 1C→2C→4C→8C 集群扩展实测
 

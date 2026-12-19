@@ -7,8 +7,8 @@
 ```text
 scripts/setup_mlir19.sh (安装 libmlir-19-dev + mlir-19-tools + .venv)
   ──▶ 顶层 CMakeLists.txt (自动探测 /usr/lib/llvm-19/lib/cmake/mlir)
-  ──▶ compiler/include/.../CMakeLists.txt (mlir-tblgen 生成 *.h.inc / *.cpp.inc)
-  ──▶ compiler/lib/.../CMakeLists.txt (按 L0 -> L1 -> L2 -> L3 严格单向编译静态库)
+  ──▶ src/frontend/include/.../CMakeLists.txt (mlir-tblgen 生成 *.h.inc / *.cpp.inc)
+  ──▶ src/frontend/lib/.../CMakeLists.txt (按 L0 -> L1 -> L2 -> L3 严格单向编译静态库)
   ──▶ bindings/CMakeLists.txt (nanobind 编译 aether._core 扩展)
   ──▶ tests/CMakeLists.txt (注册 aether-contract-test + MLIR FileCheck 到 ctest)
 ```
@@ -19,8 +19,8 @@ scripts/setup_mlir19.sh (安装 libmlir-19-dev + mlir-19-tools + .venv)
 | :--- | :--- |
 | `scripts/setup_mlir19.sh` | 一键配置 LLVM 19 apt 源、安装 `libmlir-19-dev` 与初始化 `.venv`。 |
 | `CMakeLists.txt` | 顶层构建入口：探测 MLIR 19、加载 LLVM/MLIR CMake 宏、编排 4 大子目录。 |
-| `compiler/include/aether/Dialect/AetherSH/CMakeLists.txt` | 调用 `mlir_tablegen` 生成 L0 方言头文件并注册并行屏障目标。 |
-| `compiler/lib/Dialect/AetherSH/CMakeLists.txt` | 编译静态库并声明对 TableGen 目标的显式 `DEPENDS`。 |
+| `src/frontend/include/aether/Dialect/AetherSH/CMakeLists.txt` | 调用 `mlir_tablegen` 生成 L0 方言头文件并注册并行屏障目标。 |
+| `src/frontend/lib/Dialect/AetherSH/CMakeLists.txt` | 编译静态库并声明对 TableGen 目标的显式 `DEPENDS`。 |
 
 ### A. 顶层 `CMakeLists.txt`
 
@@ -63,8 +63,8 @@ include(HandleLLVMOptions)
 
 # 必须同时包含源码 include（手写 .h）与构建目录 include（mlir-tblgen 生成的 *.h.inc）！
 include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
-include_directories(${PROJECT_SOURCE_DIR}/compiler/include)
-include_directories(${PROJECT_BINARY_DIR}/compiler/include)
+include_directories(${PROJECT_SOURCE_DIR}/src/frontend/include)
+include_directories(${PROJECT_BINARY_DIR}/src/frontend/include)
 add_definitions(${LLVM_DEFINITIONS})
 
 # ==============================================================================
@@ -100,13 +100,13 @@ enable_testing()
 add_subdirectory(tests)
 ```
 
-### B. TableGen 生成模板：`compiler/include/aether/Dialect/AetherSH/CMakeLists.txt`
+### B. TableGen 生成模板：`src/frontend/include/aether/Dialect/AetherSH/CMakeLists.txt`
 
 ```cmake
 # 1. LLVM TableGen 宏约定读取变量 LLVM_TARGET_DEFINITIONS 作为当前 .td 输入文件。
 set(LLVM_TARGET_DEFINITIONS AetherSHAttrs.td)
 
-# 2. 分别生成方言类声明/定义与属性类声明/定义（产物落在 build/compiler/include/... 下）。
+# 2. 分别生成方言类声明/定义与属性类声明/定义（产物落在 build/src/frontend/include/... 下）。
 mlir_tablegen(AetherSHDialect.h.inc -gen-dialect-decls -dialect=aether_sh)
 mlir_tablegen(AetherSHDialect.cpp.inc -gen-dialect-defs -dialect=aether_sh)
 mlir_tablegen(AetherSHAttrDefs.h.inc -gen-attrdef-decls -attrdefs-dialect=aether_sh)
@@ -116,7 +116,7 @@ mlir_tablegen(AetherSHAttrDefs.cpp.inc -gen-attrdef-defs -attrdefs-dialect=aethe
 add_public_tablegen_target(AetherSHIncGen)
 ```
 
-### C. 静态库链接模板：`compiler/lib/Dialect/AetherSH/CMakeLists.txt`
+### C. 静态库链接模板：`src/frontend/lib/Dialect/AetherSH/CMakeLists.txt`
 
 ```cmake
 add_mlir_dialect_library(AetherSHDialect
@@ -137,7 +137,7 @@ add_mlir_dialect_library(AetherSHDialect
 
 ## 3. 难点与工程注意事项（必看踩坑指南）
 
-1. **为什么必须同时加 `PROJECT_SOURCE_DIR/compiler/include` 和 `PROJECT_BINARY_DIR/compiler/include`？**
+1. **为什么必须同时加 `PROJECT_SOURCE_DIR/src/frontend/include` 和 `PROJECT_BINARY_DIR/src/frontend/include`？**
    - 手写的 `AetherSHDialect.h` 在源码目录，而 `mlir-tblgen` 生成的 `AetherSHDialect.h.inc` 在 `build/` 构建目录（保持源码树绝对干净）。如果漏掉 `PROJECT_BINARY_DIR`，编译会立刻报 `fatal error: 'aether/Dialect/AetherSH/AetherSHDialect.h.inc' file not found`。
 2. **为什么漏写 `DEPENDS AetherSHIncGen` 时单核能编过、多核 Ninja 会偶发失败？**
    - 单核编译可能凑巧先执行了 TableGen；但 Ninja 32 核并行时会同时拉起 `AetherSHDialect.cpp` 与 `mlir-tblgen`，形成典型的构建竞态（Build Race）。凡是 `#include "*.inc"` 的静态库，**必须显式 `DEPENDS` 对应的 `IncGen` 目标**。
@@ -161,6 +161,6 @@ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPython_EXECUTAB
 cmake --build build -j$(nproc)
 
 # 3. 确认 aether-opt 与 aether-contract-test 均成功产出
-./build/compiler/tools/aether-opt/aether-opt --help | grep aether
-./build/compiler/tools/aether-contract-test/aether-contract-test
+./build/src/tools/aether-opt/aether-opt --help | grep aether
+./build/src/frontend/tools/aether-contract-test/aether-contract-test
 ```

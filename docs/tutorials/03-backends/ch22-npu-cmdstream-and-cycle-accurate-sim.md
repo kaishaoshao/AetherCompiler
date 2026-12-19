@@ -24,7 +24,7 @@
         │     • CTRL_SYNC   : SYNC_BARRIER (显式跨阶段生产者-消费者事件同步 DAG)
         │     • Ping-Pong   : 双槽位 SRAM 偏移 (`slot = k % 2`) + `wait_events` / `signal_event`
         │
-        └─► [midend-riscv/npu_sim.py]  周期精确离散事件仿真器 + Chrome Tracing JSON 导出器
+        └─► [src/backends/npu/sim/npu_sim.py]  周期精确离散事件仿真器 + Chrome Tracing JSON 导出器
               • 独立跟踪 DMA / CUBE / VPU / CTRL 队列空闲周期与事件依赖图（自动检测死锁）
               • 精确计算区间并集重叠周期（真实 DMA 掩盖率 %，非拍脑袋估算）
               • 导出标准 Chrome Tracing JSON，直接拖入 chrome://tracing 或 https://ui.perfetto.dev 查看甘特图！
@@ -34,9 +34,9 @@
 
 ## 2. 核心实现详解
 
-### 2.1 硬件无关 NPU 命令流发射 Pass（[AetherEmitNPUCmdStream.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherEmitNPUCmdStream.cpp)）
+### 2.1 硬件无关 NPU 命令流发射 Pass（[AetherEmitNPUCmdStream.cpp](../../src/backends/npu/lib/AetherEmitNPUCmdStream.cpp)）
 
-Pass 名称：`--aether-emit-npu-cmdstream`（定义在 [Passes.td](../../compiler/include/aether/Conversion/Passes.td)），核心机制：
+Pass 名称：`--aether-emit-npu-cmdstream`（定义在 [Passes.td](../../src/midend/include/aether/Midend/Passes.td)），核心机制：
 
 1. **外层 `scf.for` 精确 Tile 恢复**：
    - 不依赖估算公式：直接追踪收缩算子（`linalg.matmul` / `linalg.batch_matmul` / MKN `linalg.generic`）操作数 `memref.subview` 的动态偏移到外层 `scf.for` 归纳变量，100% 精确恢复每个维度 `(M_full, N_full, K_full)` 与分块步长 `(Tm, Tn, Tk)` 以及边界尾块大小。
@@ -50,7 +50,7 @@ Pass 名称：`--aether-emit-npu-cmdstream`（定义在 [Passes.td](../../compil
    - 在 `func.func` 上写入标准 MLIR 遥测属性（`aether.npu_cmd_count` / `aether.npu_dma_cmds` / `aether.npu_cube_cmds` / `aether.npu_vpu_cmds` / `aether.npu_barrier_cmds` / `aether.npu_pingpong_enabled`），便于 FileCheck 回归；
    - 指定 `output-json=<path>` 时使用 LLVM 内置 `llvm::json`（零第三方库依赖）写出规范化命令流 JSON。
 
-### 2.2 周期精确多引擎仿真器与 Chrome Tracing 导出器（[npu_sim.py](../../midend-riscv/npu_sim.py)）
+### 2.2 周期精确多引擎仿真器与 Chrome Tracing 导出器（[npu_sim.py](../../src/backends/npu/sim/npu_sim.py)）
 
 - **单指令延迟建模（全部由 `TargetProfile` JSON 参数驱动）**：
   - **DMA**：`cycles = tier_latency + ceil(bytes / (tier_bw_gbs / clock_ghz))`（区分 DDR 读/写与片上 SRAM 带宽及启动延迟）；
@@ -64,18 +64,18 @@ Pass 名称：`--aether-emit-npu-cmdstream`（定义在 [Passes.td](../../compil
 
 ## 3. 3 档 NPU 目标画像与实测结果
 
-在 [midend-riscv/targets/](../../midend-riscv/targets/) 中提供 3 份纯 JSON 硬件画像（架构师无需改动一行 C++ 代码）：
+在 [src/midend/profiles/](../../src/midend/profiles/) 中提供 3 份纯 JSON 硬件画像（架构师无需改动一行 C++ 代码）：
 
 | 硬件画像文件 | 定位 | 脉动阵列 CUBE | VPU 向量单元 | 片上 SRAM | 片外主存 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [edge_npu_128k.json](../../midend-riscv/targets/edge_npu_128k.json) | 端侧超低功耗 NPU | `1× 16×16×16` (`0.512 TFLOPS @ 1GHz`) | `1× 256-bit` | `128 KB` (`256 GB/s`) | LPDDR5 `32 GB/s` (`120 cyc`) |
-| [custom_npu_256k.json](../../midend-riscv/targets/custom_npu_256k.json) | 中端边缘推理 NPU | `2× 16×16×16` (`1.024 TFLOPS @ 1GHz`) | `2× 512-bit` | `256 KB` (`512 GB/s`) | LPDDR5X `128 GB/s` (`90 cyc`) |
-| [datacenter_npu_2m.json](../../midend-riscv/targets/datacenter_npu_2m.json) | 数据中心 AI 加速卡 | `2× 32×32×32` (`4.096 TFLOPS @ 1GHz`) | `4× 1024-bit` | `2 MB` (`2048 GB/s`) | HBM3E `512 GB/s` (`70 cyc`) |
+| [edge_npu_128k.json](../../src/midend/profiles/npu/edge_npu_128k.json) | 端侧超低功耗 NPU | `1× 16×16×16` (`0.512 TFLOPS @ 1GHz`) | `1× 256-bit` | `128 KB` (`256 GB/s`) | LPDDR5 `32 GB/s` (`120 cyc`) |
+| [custom_npu_256k.json](../../src/midend/profiles/npu/custom_npu_256k.json) | 中端边缘推理 NPU | `2× 16×16×16` (`1.024 TFLOPS @ 1GHz`) | `2× 512-bit` | `256 KB` (`512 GB/s`) | LPDDR5X `128 GB/s` (`90 cyc`) |
+| [datacenter_npu_2m.json](../../src/midend/profiles/npu/datacenter_npu_2m.json) | 数据中心 AI 加速卡 | `2× 32×32×32` (`4.096 TFLOPS @ 1GHz`) | `4× 1024-bit` | `2 MB` (`2048 GB/s`) | HBM3E `512 GB/s` (`70 cyc`) |
 
 ### 一键运行 4 大模型 × 3 档芯片架构探索（零 PyTorch，约 2 秒完成）
 
 ```bash
-.venv/bin/python -B midend-riscv/benchmark_npu_dse.py
+.venv/bin/python -B benchmarks/npu/benchmark_npu_dse.py
 ```
 
 ### 3.1 Ping-Pong 双缓冲消融实验（`Qwen3-0.6B Layer-0, seq=64 @ custom_npu_256k`）

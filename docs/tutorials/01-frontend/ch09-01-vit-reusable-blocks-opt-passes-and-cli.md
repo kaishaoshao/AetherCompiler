@@ -3,11 +3,11 @@
 > **状态标记**：`[已验证]`（已通过 Clang 19.1.7 + `libmlir-19-dev` 编译、`ctest 11/11` 以及真实 `WinKawaks/vit-tiny-patch16-224` 端到端对拍：`573 ops`, `.aetherbc = 17.7 KB`, `Batch=1 Cosine Sim = 1.000000 / Max Abs Diff = 0.00e+00`, `Batch=2 Cosine Sim = 1.000000`）
 > **前置要求**：完成 [第 8 章 · 小节 01](../ch08-native-mlir-and-quantization/01-native-mlir-bridge-and-fp8-awq.md)
 > **本节源码文件**：
-> - `compiler/lib/Transforms/FrontendOptPasses.cpp`（L3 恒等消除、连续转置融合与符号形状特化 Pass）
-> - `python/aether/nn/blocks.py`（可复用积木：`PatchEmbedding2d`、`BidirectionalMHA`、`SwiGLUMLP`）
-> - `python/aether/models/vit/{config,model,weight_adapter}.py`（真实 ImageNet-1k Vision Transformer）
-> - `python/aether/cli.py`（商业 `aether-compile` CLI 打包工具）
-> - `tutorials/ch09-vision-and-frontend-opt/run_vit_tiny_and_cli.py`
+> - `src/frontend/lib/Transforms/FrontendOptPasses.cpp`（L3 恒等消除、连续转置融合与符号形状特化 Pass）
+> - `src/frontend/python/aether/nn/blocks.py`（可复用积木：`PatchEmbedding2d`、`BidirectionalMHA`、`SwiGLUMLP`）
+> - `src/frontend/python/aether/models/vit/{config,model,weight_adapter}.py`（真实 ImageNet-1k Vision Transformer）
+> - `src/frontend/python/aether/cli.py`（商业 `aether-compile` CLI 打包工具）
+> - `benchmarks/examples/frontend/run_vit_tiny_and_cli.py`
 
 ---
 
@@ -15,19 +15,19 @@
 
 在商业 AI 编译器前端中，**接入新模型的边际成本**与**硬件无关前端优化能力**直接决定了团队能否支撑客户源源不断的新架构。本节展示四项核心工程能力：
 
-1. **L3 硬件无关图优化 Pass（`compiler/lib/Transforms/FrontendOptPasses.cpp`）**：
+1. **L3 硬件无关图优化 Pass（`src/frontend/lib/Transforms/FrontendOptPasses.cpp`）**：
    - `EliminateIdentityOpsPass`（`--aether-elim-identity`）：自动消除冗余 `broadcast_to` / `reshape` / `cast` / `scale(1.0)` / 恒等 `transpose`，并将连续两次转置 `transpose(transpose(x, p1), p2)` 融合为单次 `transpose(x, p1[p2])`（若抵消则直接替换为 `x`）！
    - `SpecializeShapesPass`（`--aether-specialize-shapes="bindings=batch=1,seq_len=1"`）：将通用符号图一键特化为静态 Decode / Batch=1 专版图，同步折叠代数表达式 `#aether_sh.expr` 并清理退化出来的恒等广播，为未来 NPU 静态内存规划省下大量运行时开销。
-2. **可复用公共积木库（`python/aether/nn/blocks.py`）**：
+2. **可复用公共积木库（`src/frontend/python/aether/nn/blocks.py`）**：
    - 沉淀 `PatchEmbedding2d`、`BidirectionalMHA`、`SwiGLUMLP` 三大跨模型积木，让新接入一个完整的 12 层 Vision Transformer（`ViTForImageClassification`）仅需不到 **90 行**代码！
 3. **真实视觉模型 `WinKawaks/vit-tiny-patch16-224` 全栈闭环**：
    - 验证 `aether.conv2d`（Patch Embedding）+ `aether.broadcast_to` + `aether.concat`（拼接 CLS Token）+ 12 层 `BidirectionalMHA` + `aether.slice`（提取 CLS Token）经原生 C++ MLIR-19 编译产出 `17.7 KB` `.aetherbc`。
-4. **商业 `aether-compile` CLI（`python/aether/cli.py`）**：
+4. **商业 `aether-compile` CLI（`src/frontend/python/aether/cli.py`）**：
    - 一条命令产出交付给中后端的标准三件套：`<name>.aetherbc` + `<name>.mlir` + `<name>.manifest.json`（含 SHA-256 指纹、算子直方图与权重精度分布）。
 
 ---
 
-## Step 1：编写 L3 硬件无关图优化 Pass（`compiler/lib/Transforms/FrontendOptPasses.cpp`）
+## Step 1：编写 L3 硬件无关图优化 Pass（`src/frontend/lib/Transforms/FrontendOptPasses.cpp`）
 
 ```cpp
 #include "aether/Transforms/Passes.h"
@@ -261,7 +261,7 @@ struct SpecializeShapesPass
 
 ---
 
-## Step 2：沉淀公共模型积木（`python/aether/nn/blocks.py`）
+## Step 2：沉淀公共模型积木（`src/frontend/python/aether/nn/blocks.py`）
 
 ```python
 """P2 Reusable High-Level Building Blocks (drastically lowering the cost of onboarding new models)."""
@@ -371,7 +371,7 @@ class SwiGLUMLP(Module):
 
 ---
 
-## Step 3：用积木 90 行搭建真实 Vision Transformer（`python/aether/models/vit/model.py`）
+## Step 3：用积木 90 行搭建真实 Vision Transformer（`src/frontend/python/aether/models/vit/model.py`）
 
 ```python
 """Vision Transformer (ViTForImageClassification) built concisely on Aether Reusable Blocks."""
@@ -487,7 +487,7 @@ PYTHONPATH=python python3 -m aether.cli \
 
 # 实测运行 ViT-tiny 端到端动态多 Batch 对拍
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch09-vision-and-frontend-opt/run_vit_tiny_and_cli.py
+  .venv/bin/python3 -B benchmarks/examples/frontend/ch09-vision-and-frontend-opt/run_vit_tiny_and_cli.py
 ```
 
 实测输出：

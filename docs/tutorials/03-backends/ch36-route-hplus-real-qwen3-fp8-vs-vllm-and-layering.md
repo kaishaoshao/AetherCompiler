@@ -13,10 +13,10 @@
 
 | 层次 | 新增/升级机制 | 代码位置 | 解决的瓶颈 |
 | :--- | :--- | :--- | :--- |
-| **Midend (`AetherToLinalg`)** | `LowerEmbeddingOp` 打标 `aether.semantic_op="embedding"`；新增 `LowerRaggedNeoXRoPECustomOp`（带 `T==1`/`H==1` canonicalize 免疫） | `compiler/lib/Midend/AetherToLinalg.cpp` | 补齐真实 `PagedQwen3ForCausalLM` 的词表查表与 NeoX RoPE 算子，保证 `B=1` 编译期不被折叠 |
-| **CUDA Backend Pass** | `--fuse-horizontal-qkv`；3D `rms_norm`（Qwen3 `q_norm`/`k_norm`）；`embedding` & `ragged_neox_rope` 外提；水平 **FP8 `Q+K+V`** 与 **FP8 `Gate+Up+SwiGLU`** 自动融合 | `compiler/include/aether/Backends/CUDA/Passes.td`, `compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp` | 真实 28L `Qwen3-0.6B-FP8` 全图调用数从 **`451 → 339`（-24.8%）**，`cuda_full_graph=True, rem_cpu=0` |
-| **NVPTX64 36 核 PTX 8.5** | 硬件指令 `cvt.rn.f16x2.e4m3x2` + 128B Warp 合并访存（步长严格对齐 Block-128）+ `39–40` 低寄存器 FP8 GEMV；Split-K `m64` FP8 MMA；原生 BF16 4D Paged KV/Attn；Embed & NeoX RoPE | `backends/cuda/runtime/aether_cuda_kernels.c` | `ptxas -arch=sm_120` 全部 **36/36 核 `0 B` spill**；三个 FP8 GEMV 寄存器从 `66/75/99 → 40/39/40`（SM 占用率翻倍至 3×） |
-| **商业零拷贝权重包 `.aetherw`** | 64B 对齐 `AETHERW1` 二进制格式 + POSIX `mmap(MAP_PRIVATE)` 零拷贝加载 + `aether_weights_bind_all()` | `runtime/include/aether/weights.h`, `runtime/src/aether_weights.c`, `runtime/tools/aether_weight_pack.py` | 507 个真实张量（含 `#transpose_1_0` 正方阵显式转置）单文件零拷贝加载，C99 推理二进制彻底脱离 Python/Safetensors |
+| **Midend (`AetherToLinalg`)** | `LowerEmbeddingOp` 打标 `aether.semantic_op="embedding"`；新增 `LowerRaggedNeoXRoPECustomOp`（带 `T==1`/`H==1` canonicalize 免疫） | `src/midend/lib/Conversion/AetherToLinalg.cpp` | 补齐真实 `PagedQwen3ForCausalLM` 的词表查表与 NeoX RoPE 算子，保证 `B=1` 编译期不被折叠 |
+| **CUDA Backend Pass** | `--fuse-horizontal-qkv`；3D `rms_norm`（Qwen3 `q_norm`/`k_norm`）；`embedding` & `ragged_neox_rope` 外提；水平 **FP8 `Q+K+V`** 与 **FP8 `Gate+Up+SwiGLU`** 自动融合 | `src/backends/cuda/include/aether/Backends/CUDA/Passes.td`, `src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp` | 真实 28L `Qwen3-0.6B-FP8` 全图调用数从 **`451 → 339`（-24.8%）**，`cuda_full_graph=True, rem_cpu=0` |
+| **NVPTX64 36 核 PTX 8.5** | 硬件指令 `cvt.rn.f16x2.e4m3x2` + 128B Warp 合并访存（步长严格对齐 Block-128）+ `39–40` 低寄存器 FP8 GEMV；Split-K `m64` FP8 MMA；原生 BF16 4D Paged KV/Attn；Embed & NeoX RoPE | `src/backends/cuda/runtime/aether_cuda_kernels.c` | `ptxas -arch=sm_120` 全部 **36/36 核 `0 B` spill**；三个 FP8 GEMV 寄存器从 `66/75/99 → 40/39/40`（SM 占用率翻倍至 3×） |
+| **商业零拷贝权重包 `.aetherw`** | 64B 对齐 `AETHERW1` 二进制格式 + POSIX `mmap(MAP_PRIVATE)` 零拷贝加载 + `aether_weights_bind_all()` | `src/runtime/include/aether/weights.h`, `src/runtime/lib/Core/aether_weights.c`, `tools/aether_weight_pack.py` | 507 个真实张量（含 `#transpose_1_0` 正方阵显式转置）单文件零拷贝加载，C99 推理二进制彻底脱离 Python/Safetensors |
 
 ### 1.1 关键坑位复盘：为什么 FP8 GEMV 寄存器压降带来 2.69× 暴涨？
 
@@ -72,16 +72,16 @@ AetherCompiler 纯 C99 编译产物在 3 条中英文/数学 Prompt 上均输出
 ### 3.1 已经守住的“硬边界”（架构健康）
 - **C++ 编译器头文件 DAG 零反向依赖**：`Backends → Midend → Dialect`、`Transforms → Dialect` 严格单向，无任何 `Midend` 或 `Dialect` 引用 `Backends`；
 - **编译期三层物理隔离持续通过**：`-DAETHER_ENABLE_BACKEND_{RISCV,NPU,CUDA}=OFF` 可独立编译并 100% 通过 `39/39` 中端 CTest；
-- **`backends/cuda` Python 层零污染**：仅依赖 `midend`，不导入 `aether.models` 或 `aether.interpreter`。
+- **`src/backends/cuda` Python 层零污染**：仅依赖 `midend`，不导入 `aether.models` 或 `aether.interpreter`。
 
 ### 3.2 真实存在的“代码膨胀与分层混乱”（建议下一阶段 Route I 治理）
 1. **4 个单文件“巨石”（God Files）职责混杂**：
-   - `backends/cuda/runtime/aether_cuda_kernels.c`（约 2,800 行）：同时塞入了编译器外提的 PTX 核与 Route G/G+ 遗留的手写 benchmark 核；
-   - `backends/cuda/runtime/cuda_driver_rt.c`（约 2,400 行）：把通用 MLIR CUDA 驱动运行时与 `aether_cuda_llm_*` 手写评测 harness 混在一起，导致每个编译出的 `.so` 都携带无用的 benchmark 代码；
-   - `compiler/lib/Midend/AetherToLinalg.cpp`（约 2,600 行）：全部 35+ 算子 Lowering 挤在单文件；
-   - `compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp`（约 1,400 行）：基础外提、水平融合与语义算子匹配耦合在同一 Pass 实现体。
-2. **约 3,800 行评测/演示脚本直接放在 `backends/riscv/` 与 `backends/npu_sim/` 内**：导致 `backends.riscv`、`backends.npu_sim` 反向 `import aether.models` 和 `aether.interpreter`，破坏了后端目录的纯净性。
-3. **`python/aether/cli.py` 硬编码导入 4 个后端**：应重构为基于后端注册表（Plugin/Registry）的懒加载机制；`aether.nn` 与 `aether.models` 存在轻度循环引用。
+   - `src/backends/cuda/runtime/aether_cuda_kernels.c`（约 2,800 行）：同时塞入了编译器外提的 PTX 核与 Route G/G+ 遗留的手写 benchmark 核；
+   - `src/backends/cuda/runtime/cuda_driver_rt.c`（约 2,400 行）：把通用 MLIR CUDA 驱动运行时与 `aether_cuda_llm_*` 手写评测 harness 混在一起，导致每个编译出的 `.so` 都携带无用的 benchmark 代码；
+   - `src/midend/lib/Conversion/AetherToLinalg.cpp`（约 2,600 行）：全部 35+ 算子 Lowering 挤在单文件；
+   - `src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp`（约 1,400 行）：基础外提、水平融合与语义算子匹配耦合在同一 Pass 实现体。
+2. **约 3,800 行评测/演示脚本直接放在 `src/backends/riscv/` 与 `src/backends/npu/sim/` 内**：导致 `backends.riscv`、`backends.npu_sim` 反向 `import aether.models` 和 `aether.interpreter`，破坏了后端目录的纯净性。
+3. **`src/frontend/python/aether/cli.py` 硬编码导入 4 个后端**：应重构为基于后端注册表（Plugin/Registry）的懒加载机制；`aether.nn` 与 `aether.models` 存在轻度循环引用。
 
 ---
 

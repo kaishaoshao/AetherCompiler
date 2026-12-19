@@ -36,7 +36,7 @@
 
 ---
 
-## 2. 第一步：声明式硬件画像（`compiler/include/aether/Conversion/TargetSpec.h`）
+## 2. 第一步：声明式硬件画像（`src/midend/include/aether/Midend/TargetSpec.h`）
 
 `TargetProfile` 只描述**计算微核粒度**与**存储层次约束**，不包含任何具体指令名：
 
@@ -96,7 +96,7 @@ $$(T_M T_K + T_K T_N + T_M T_N) \cdot 	ext{elemBytes} \cdot (	ext{supportsAsyncD
 
 ## 4. 实测数据：同一 `.aetherbc` 跨 RISC-V 零 `malloc` 真机与未来 NPU SRAM
 
-在 `midend-riscv/demo_riscv_e2e.py`（Workload `#8`：4 层深 `Matmul + SiLU` 链）中，对比动态基线与静态内存规划：
+在 `benchmarks/examples/riscv/demo_riscv_e2e.py`（Workload `#8`：4 层深 `Matmul + SiLU` 链）中，对比动态基线与静态内存规划：
 
 | 编译模式 / 目标画像 | 模型内 `malloc` 次数 | 模型动态峰值堆 | 静态工作区（对比未规划） | 对齐 / SRAM 适配 | `qemu-riscv64` 对拍 & RVV 1.0 |
 | :--- | :---: | :---: | :--- | :---: | :--- |
@@ -114,7 +114,7 @@ $$(T_M T_K + T_K T_N + T_M T_N) \cdot 	ext{elemBytes} \cdot (	ext{supportsAsyncD
 吸收 `origin/feat/learn` 的中端抽象精华并以原生 C++ MLIR-19 重构落地后，中端具备以下三项进阶能力：
 
 1. **多异构引擎 + 多级存储 + 零依赖 LLVM JSON 加载（`TargetSpec.cpp` / `--target-json=...`）**：
-   - `TargetProfile` 扩展 `EngineKind`（`Scalar` / `Vector` / `SystolicCube` / `FixedASIC` / `PIM`）与多级 `MemorySpaceSpec`（支持读写非对称带宽与延迟），通过 `llvm::json::parse` 直接加载外部配置文件（示例见 `midend-riscv/targets/custom_npu_256k.json`），架构师无需改一行 C++ 代码即可评估新 NPU 规格。
+   - `TargetProfile` 扩展 `EngineKind`（`Scalar` / `Vector` / `SystolicCube` / `FixedASIC` / `PIM`）与多级 `MemorySpaceSpec`（支持读写非对称带宽与延迟），通过 `llvm::json::parse` 直接加载外部配置文件（示例见 `src/midend/profiles/npu/custom_npu_256k.json`），架构师无需改一行 C++ 代码即可评估新 NPU 规格。
 2. **Sethi-Ullman 最小峰值内存 DAG 调度（`AetherScheduleMinPeak.cpp` / `--aether-schedule-min-peak`）**：
    - 在 Bufferization 之前对入口块内无副作用张量 DAG 按「严格释放内存 (`da < 0`) → 活跃子链延续 (`da <= 0`) → Sethi-Ullman 高峰值子树优先」重排，并自动排除跨分支共享的 `linalg.fill` 零初始化常量。
 3. **SRAM / DDR 双层静态工作区自动溢出（`--aether-static-memory-plan="enable-tier-spill=true"`）**：
@@ -122,7 +122,7 @@ $$(T_M T_K + T_K T_N + T_M T_N) \cdot 	ext{elemBytes} \cdot (	ext{supportsAsyncD
 
 ### 实测 A/B 对比 #1：真实 60 MB `Qwen3-0.6B` DecoderLayer（`H=1024, I=3072, 16Q/8KV, hd=128, seq=8`）
 
-使用本地真实 SafeTensors 权重（`midend-riscv/run_qwen3_0_6b_layer_riscv.py`）在 `qemu-riscv64` 上实测（所有配置均达成 **`CosSim = 1.000000`, `MaxAbsDiff = 2.38e-06`**, `KV_written = 8192 floats`）：
+使用本地真实 SafeTensors 权重（`benchmarks/riscv/run_qwen3_0_6b_layer_riscv.py`）在 `qemu-riscv64` 上实测（所有配置均达成 **`CosSim = 1.000000`, `MaxAbsDiff = 2.38e-06`**, `KV_written = 8192 floats`）：
 
 | 编译配置 | `qemu-riscv64` 耗时 | 模型 `malloc` | 静态 `.bss` 工作区（SRAM / DDR） | Linalg Kernel | `RV64GCV` RVV 1.0 |
 | :--- | :---: | :---: | :--- | :---: | :---: |
@@ -155,10 +155,10 @@ $$(T_M T_K + T_K T_N + T_M T_N) \cdot 	ext{elemBytes} \cdot (	ext{supportsAsyncD
 ctest --test-dir build --output-on-failure
 
 # 2. 运行全部 8 大 RISC-V 64-bit（含 #8 零 malloc 静态工作区 + NPU 目标预演）真机对拍
-.venv/bin/python -B midend-riscv/demo_riscv_e2e.py
+.venv/bin/python -B benchmarks/examples/riscv/demo_riscv_e2e.py
 
 # 3. 手动用目标画像 + 静态工作区交叉编译任意 `.aetherbc`
-python3 -B midend-riscv/compile_bc_to_riscv.py --bytecode model.aetherbc --out-dir out_rv --arch rv64gcv --fuse --target rv64gcv-v256 --static-plan
+python3 -B src/backends/riscv/compile_bc_to_riscv.py --bytecode model.aetherbc --out-dir out_rv --arch rv64gcv --fuse --target rv64gcv-v256 --static-plan
 
 # 4. 运行全部 10 项 RISC-V 64-bit Pytest（含真实 Qwen3-0.6B Layer 0） 自动化门禁
 .venv/bin/python -B -m pytest tests/python/test_riscv64_rvv_backend.py -v

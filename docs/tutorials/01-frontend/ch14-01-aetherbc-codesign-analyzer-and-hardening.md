@@ -12,7 +12,7 @@
 真实场景中，芯片架构师拿到的往往只有一份 `.aetherbc` 二进制文件，而不是 Python 模型源码。我们在 [bindings/src/aether_core.cpp](../../bindings/src/aether_core.cpp) 中新增 `inspect_bytecode(ctx, bc_bytes)`：直接反序列化 `.aetherbc` 并验证 `mlir::verify`，随后遍历全部 `aether.graph` 导出每个 SSA Value 的符号维度、数据类型、逻辑设备与 Op 属性。
 
 ### 2. SSA Liveness 峰值激活显存 + 权重视图剥离
-在 [python/aether/analysis/analyzer.py](../../python/aether/analysis/analyzer.py) 中，`analyze_aetherbc(...)` 按拓扑序计算每个 SSA Value 的最后使用点（`last_use`），精确统计运行期活跃激活显存峰值 `peak_activation_bytes`，并与 `TargetSpec.sram_capacity_mb` 对比判断是否产生 SRAM 溢出（`FITS` vs `SPILL`）。
+在 [src/frontend/python/aether/analysis/analyzer.py](../../src/frontend/python/aether/analysis/analyzer.py) 中，`analyze_aetherbc(...)` 按拓扑序计算每个 SSA Value 的最后使用点（`last_use`），精确统计运行期活跃激活显存峰值 `peak_activation_bytes`，并与 `TargetSpec.sram_capacity_mb` 对比判断是否产生 SRAM 溢出（`FITS` vs `SPILL`）。
 
 > **实战踩坑与关键细节**：在 Layer 1 严格 IR 中，3D `matmul` 会把 2D 外部权重经 `aether.broadcast_to` 视图广播到 `[batch, K, N]`（例如 `lm_head` 权重广播后达 594 MB）。如果不做权重视图传播标记，`PeakAct` 会把权重视图误算成动态激活！通过在分析器中将 `broadcast_to / transpose / reshape / quant.dequantize` 作用于权重的结果继续标记为 `is_weight_val`，即可还原出真实的片上动态激活工作集大小。
 
@@ -53,7 +53,7 @@ aether-analyze --bytecode qwen3.aetherbc --bind batch=1,seq_len=1 --kv-len 512 -
 
 过去 C++ MLIR Verifier / Pass 失败时只向 stderr 打字并抛一个笼统的 `RuntimeError("Aether frontend pipeline failed")`。现在：
 1. C++ 侧在 [aether_core.cpp](../../bindings/src/aether_core.cpp) 中用 `ScopedDiagCapture`（基于 `mlir::ScopedDiagnosticHandler`）精准拦截 `FileLineColLoc` 与报错正文并写入异常消息；
-2. Python 侧 [diagnostics.py](../../python/aether/diagnostics.py) 将其包装为 `AetherCompileError`，自动读取对应用户 Python 源码并渲染波浪线高亮与修复建议：
+2. Python 侧 [diagnostics.py](../../src/frontend/python/aether/diagnostics.py) 将其包装为 `AetherCompileError`，自动读取对应用户 Python 源码并渲染波浪线高亮与修复建议：
    ```text
    error[C++ MLIR-19 Direct]: Aether direct C++ export pipeline failed
    /path/to/my_model.py:42:0: error: 'aether.add' op cross-device operand detected: expected #aether.device<"npu", 0>, got #aether.device<"npu", 1>; insert explicit aether.transfer
@@ -71,9 +71,9 @@ aether-analyze --bytecode qwen3.aetherbc --bind batch=1,seq_len=1 --kv-len 512 -
 
 ## 14.3 构图百倍提速、缓存配额管理、纯 Python 解释器对齐与 Clang-19 ASan/UBSan
 
-1. **零磁盘 I/O 帧回溯（构图提速 >100×）**：将 [graph.py](../../python/aether/graph/graph.py) 中的 `capture_user_loc()` 从 `inspect.stack()[2:]`（每个算子触发磁盘源码 `stat/open`）改为纯内存 `sys._getframe(2)` 链表遍历，28 层 `Qwen3-0.6B` 完整构图 + 导出 `.aetherbc` 仅需 **0.13 秒**。
-2. **`CompileCache` ABI 失效与 LRU 磁盘配额**（[cache.py](../../python/aether/cache.py)）：缓存键自动绑定 `get_dialect_abi_version()`，支持 `max_size_mb` LRU 自动淘汰、`get_stats()` 与 `clear()`。
-3. **纯 Python 零依赖解释器算子全对齐**（[engine.py](../../python/aether/interpreter/engine.py)）：完整同步 `sub / div / scale / relu / gelu / sigmoid / tanh / exp / sqrt / neg / reduce_mean / reduce_sum / cast / concat / slice / layer_norm / all_reduce / all_gather / all_to_all / call` 及仿射 `AlgebraicDim` 求解，在无 PyTorch 的 `.venv` 即可执行全部新算子。
+1. **零磁盘 I/O 帧回溯（构图提速 >100×）**：将 [graph.py](../../src/frontend/python/aether/graph/graph.py) 中的 `capture_user_loc()` 从 `inspect.stack()[2:]`（每个算子触发磁盘源码 `stat/open`）改为纯内存 `sys._getframe(2)` 链表遍历，28 层 `Qwen3-0.6B` 完整构图 + 导出 `.aetherbc` 仅需 **0.13 秒**。
+2. **`CompileCache` ABI 失效与 LRU 磁盘配额**（[cache.py](../../src/frontend/python/aether/cache.py)）：缓存键自动绑定 `get_dialect_abi_version()`，支持 `max_size_mb` LRU 自动淘汰、`get_stats()` 与 `clear()`。
+3. **纯 Python 零依赖解释器算子全对齐**（[engine.py](../../src/frontend/python/aether/interpreter/engine.py)）：完整同步 `sub / div / scale / relu / gelu / sigmoid / tanh / exp / sqrt / neg / reduce_mean / reduce_sum / cast / concat / slice / layer_norm / all_reduce / all_gather / all_to_all / call` 及仿射 `AlgebraicDim` 求解，在无 PyTorch 的 `.venv` 即可执行全部新算子。
 4. **Clang-19 ASan + UBSan 内存安全 CI**（[.github/workflows/ci.yml](../../.github/workflows/ci.yml)）：
    - **重要工程踩坑**：链接系统预编译（非 ASan）的 `libmlir-19-dev` 时，ASan 头文件在 `llvm::BumpPtrAllocator::StartNewSlab()` 中手动调用 `__asan_poison_memory_region`，而预编译 `libMLIRIR.a` 分配时不解毒，会触发 `use-after-poison` 误报。
    - 在运行时设置 `ASAN_OPTIONS="allow_user_poisoning=0:detect_leaks=0:halt_on_error=1"` 即可保留全部真实堆/栈越界与 UAF 检查并消除预编译 MLIR 误报，实测 **ASan + UBSan 17/17 CTest 全绿（1.07s）**！

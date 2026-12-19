@@ -23,7 +23,7 @@
 
 ## 2. 第一步：在 MLIR-19 方言中扩展 `!aether.fp8_e8m0fnu` 与 `!aether.fp4_e2m1fn`
 
-### 2.1 TableGen 类型定义（`compiler/include/aether/Dialect/Aether/AetherTypes.td`）
+### 2.1 TableGen 类型定义（`src/frontend/include/aether/Dialect/Aether/AetherTypes.td`）
 
 因为 `Aether_TensorType` 的元素类型参数是开放的 `"mlir::Type":$elementType`，我们无需魔改 LLVM 源码，直接在 `aether` 方言中定义两个零参数一等标量类型即可，自动继承 MLIR 文本印刷/解析与 ABI v1.0 `.aetherbc` 二进制往返能力：
 
@@ -44,7 +44,7 @@ def Aether_Float4E2M1FNType : TypeDef<Aether_Dialect, "Float4E2M1FN"> {
 ### 2.2 绑定映射与亚字节显存统计（`aether_core.cpp` / `dtype.py` / `analyzer.py`）
 
 - **`bindings/src/aether_core.cpp`**：在 `parseElementType` 与 `elemTypeToString` 中成对映射 `aether::Float8E8M0FNUType` ↔ `"fp8_e8m0fnu"` 和 `aether::Float4E2M1FNType` ↔ `"fp4_e2m1fn"`（同时补齐 `f8e5m2` 与 `i4`）。
-- **注意事项（亚字节精度陷阱）**：`python/aether/analysis/analyzer.py` 中的 `_DTYPE_BYTES` 必须使用 `float`（`"fp4_e2m1fn": 0.5`, `"i4": 0.5`），否则 4-bit 权重的 HBM 容量会被错误放大 2× 甚至 8×！
+- **注意事项（亚字节精度陷阱）**：`src/frontend/python/aether/analysis/analyzer.py` 中的 `_DTYPE_BYTES` 必须使用 `float`（`"fp4_e2m1fn": 0.5`, `"i4": 0.5`），否则 4-bit 权重的 HBM 容量会被错误放大 2× 甚至 8×！
 
 ---
 
@@ -97,7 +97,7 @@ $$\text{FLOPs}_{\text{MoE}} = 2 \cdot M \cdot K \cdot N$$
 
 $$\big(\text{dequant}(Q, S, [b_h, b_w])^T\big)_{j, i} = Q_{i, j} \cdot S_{\lfloor i / b_h \rfloor, \lfloor j / b_w \rfloor} = (Q^T)_{j, i} \cdot (S^T)_{\lfloor j / b_w \rfloor, \lfloor i / b_h \rfloor} = \text{dequant}(Q^T, S^T, [b_w, b_h])_{j, i}$$
 
-### 4.2 C++ 重写模式核心逻辑（`compiler/lib/Transforms/FrontendOptPasses.cpp`）
+### 4.2 C++ 重写模式核心逻辑（`src/frontend/lib/Transforms/FrontendOptPasses.cpp`）
 
 ```cpp
 // FoldQuantDequantizeTransposePattern 核心变换：
@@ -110,13 +110,13 @@ $$\big(\text{dequant}(Q, S, [b_h, b_w])^T\big)_{j, i} = Q_{i, j} \cdot S_{\lfloo
 
 **注意事项**：
 - 必须**同步交换 `group_shape` 的两维**（`[bh, bw] -> [bw, bh]`），对于非对称块（如 `[128, 64]`）尤为关键，单元测试 `tests/mlir/opt_fold_quant_transpose.mlir` 与 `test_fp8_ue8m0_quant_transpose_folding_and_packer_native` 专门验证了这一点！
-- 该变换与 `python/aether/weights/packer.py` 的 `apply_weight_plan()` 无缝协同：打包器会对原始 `F8_E4M3` 权重与 `F8_E8M0` scale 同步执行 `.permute(1, 0).contiguous()`，运行时零转置开销。
+- 该变换与 `src/frontend/python/aether/weights/packer.py` 的 `apply_weight_plan()` 无缝协同：打包器会对原始 `F8_E4M3` 权重与 `F8_E8M0` scale 同步执行 `.permute(1, 0).contiguous()`，运行时零转置开销。
 
 ---
 
 ## 5. 第四步：Python SDK 模块与双解释器参考语义
 
-`python/aether/nn/quant.py` 提供 3 个即插即用的 2026 前沿模块：
+`src/frontend/python/aether/nn/quant.py` 提供 3 个即插即用的 2026 前沿模块：
 
 1. **`FP8BlockLinear(..., scale_dtype=DType.fp8_e8m0fnu)`**：自动选择 `scheme="fp8_ue8m0"`，直接承接 SafeTensors 原生 `torch.float8_e8m0fnu` 张量（PyTorch 2.14+ `.float()` 直接精确解码 $2^{e-127}$；旧环境传 `uint8` 自动按 `2^(e - 127)` 解码）。
 2. **`MXFP4Linear(in_features, out_features, ..., group_size=32, packed_u8=True)`**：内置标准 OCP E2M1FN 4-bit 查找表 `[0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6]`，低 4 位为偶元素、高 4 位为奇元素，同时支持纯 Python `AetherInterpreter` 与 PyTorch `AetherTorchInterpreter`。

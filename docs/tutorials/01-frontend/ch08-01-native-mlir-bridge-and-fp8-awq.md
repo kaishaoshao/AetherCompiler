@@ -4,17 +4,17 @@
 > **前置要求**：完成 [第 7 章 · 小节 01](../ch07-real-moe/01-granite-32-expert-moe-end-to-end.md)
 > **本节源码文件**：
 > - `bindings/src/aether_core.cpp`（全 30+ 算子 + `BufferType` / `ChainType` / `f8E4M3FN` / `CustomOp` / `specialize_shapes`）
-> - `python/aether/graph/native_bridge.py`（Single-Source-of-Truth：任意 Python `GraphModuleIR` → 原生 C++ MLIR-19 `.aetherbc`）
-> - `python/aether/nn/quant.py`（`FP8BlockLinear` & `AWQInt4Linear`）
-> - `python/aether/models/qwen2_awq/{config,model,weight_adapter}.py`
-> - `tutorials/ch08-native-mlir-and-quantization/run_quantized_llms_and_native_bc.py`
+> - `src/frontend/python/aether/graph/native_bridge.py`（Single-Source-of-Truth：任意 Python `GraphModuleIR` → 原生 C++ MLIR-19 `.aetherbc`）
+> - `src/frontend/python/aether/nn/quant.py`（`FP8BlockLinear` & `AWQInt4Linear`）
+> - `src/frontend/python/aether/models/qwen2_awq/{config,model,weight_adapter}.py`
+> - `benchmarks/examples/frontend/run_quantized_llms_and_native_bc.py`
 
 ---
 
 ## 本节学习目标
 
 1. **消除 Python / C++ 双轨 IR（P0 Single Source of Truth）**：
-   - 将 Python SDK 构出的任意全量模型（Qwen3、Granite-3.1 32 专家 MoE、Whisper、ViT、ONNX、`torch.export`）经由 `python/aether/graph/native_bridge.py` 全部下沉到真实 C++ MLIR-19 模块，执行 `aether::buildFrontendPipeline`、`mlir::verify`，并导出通过 `verify_bytecode` 无损往返校验的真实 **`.aetherbc`** 二进制契约！
+   - 将 Python SDK 构出的任意全量模型（Qwen3、Granite-3.1 32 专家 MoE、Whisper、ViT、ONNX、`torch.export`）经由 `src/frontend/python/aether/graph/native_bridge.py` 全部下沉到真实 C++ MLIR-19 模块，执行 `aether::buildFrontendPipeline`、`mlir::verify`，并导出通过 `verify_bytecode` 无损往返校验的真实 **`.aetherbc`** 二进制契约！
 2. **定义硬件无关的低比特量化契约（`aether.quant.dequantize`）**：
    - 不绑死任何一家 NPU 的私有打包格式，用单一标准算子统一表达 **FP8 2D-Block (`[128, 128]`)**、**AWQ INT4 (`group_size=128`)**、**W8 对称量化** 等商业主流方案；
    - 未来支持原生 FP8 / W4A16 TensorCore 的中后端只需把 `aether.quant.dequantize + matmul` 融合为一条硬件指令！
@@ -39,7 +39,7 @@
 
 ---
 
-## Step 1：硬件无关量化模块 `FP8BlockLinear` 与 `AWQInt4Linear`（`python/aether/nn/quant.py`）
+## Step 1：硬件无关量化模块 `FP8BlockLinear` 与 `AWQInt4Linear`（`src/frontend/python/aether/nn/quant.py`）
 
 ```python
 """Hardware-agnostic Quantized NN Modules (FP8 2D-Block & AWQ INT4 W4A16)."""
@@ -156,7 +156,7 @@ class AWQInt4Linear(Module):
 
 ---
 
-## Step 2：FP8 2D-Block 与 AWQ INT4 精确参考反量化（`python/aether/interpreter/torch_backend.py`）
+## Step 2：FP8 2D-Block 与 AWQ INT4 精确参考反量化（`src/frontend/python/aether/interpreter/torch_backend.py`）
 
 ```python
 def dequantize_reference(
@@ -200,7 +200,7 @@ def dequantize_reference(
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-/home/kaikai/work/venv-ta/bin/python3 tutorials/ch08-native-mlir-and-quantization/run_quantized_llms_and_native_bc.py
+.venv/bin/python3 -B benchmarks/examples/frontend/ch08-native-mlir-and-quantization/run_quantized_llms_and_native_bc.py
 ```
 
 实测输出：

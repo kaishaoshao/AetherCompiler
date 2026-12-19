@@ -376,6 +376,7 @@ struct ConvertAetherToLinalgPass
     populateAetherAttentionNormPatterns(converter, patterns, flashAttention,
                                         flashBr, flashBc, &flashTel);
     populateAetherControlFlowPatterns(converter, patterns);
+    populateAetherConvReducePatterns(converter, patterns);
 
     if (failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
       signalPassFailure();

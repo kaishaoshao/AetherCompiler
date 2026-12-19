@@ -3,11 +3,11 @@
 > **状态标记**：`[已验证]`（已基于真实下载的 `/home/kaikai/learn/models/granite-3.1-1b-a400m-instruct` 2.67 GB SafeTensors 实测通过：`657 ops / 219 external weights` 仅 `99.2 ms` 编译完成，`Prefill Cosine Sim = 1.000000 (Max Abs Diff = 1.91e-06)`，`Decode 0 Cosine Sim = 1.000000`，Prompt `'The capital of France is'` 实测续写 `' Paris.\nParagraph 0 states'`）
 > **前置要求**：完成 [第 5 章 · 小节 02](../ch05-real-models/02-deepseek-moe-and-torch-export.md) 与 [第 6 章 · 小节 02](../ch06-cross-modal-and-onnx/02-whisper-tiny-encoder-decoder.md)
 > **本节源码文件**：
-> - `python/aether/models/granite_moe/config.py`
-> - `python/aether/models/granite_moe/custom_ops.py`
-> - `python/aether/models/granite_moe/model.py`
-> - `python/aether/models/granite_moe/weight_adapter.py`
-> - `tutorials/ch07-real-moe/run_granite_moe.py`
+> - `src/frontend/python/aether/models/granite_moe/config.py`
+> - `src/frontend/python/aether/models/granite_moe/custom_ops.py`
+> - `src/frontend/python/aether/models/granite_moe/model.py`
+> - `src/frontend/python/aether/models/granite_moe/weight_adapter.py`
+> - `benchmarks/examples/frontend/run_granite_moe.py`
 
 ---
 
@@ -43,7 +43,7 @@
 
 ---
 
-## Step 1：配置解析器（`python/aether/models/granite_moe/config.py`）
+## Step 1：配置解析器（`src/frontend/python/aether/models/granite_moe/config.py`）
 
 ```python
 """IBM Granite-3.1 MoE configuration parser (compatible with HuggingFace config.json)."""
@@ -108,7 +108,7 @@ class GraniteMoeConfig:
 
 ---
 
-## Step 2：注册 MuP-GQA 与 32-Expert Top-8 Sparse MoE 参考算子（`python/aether/models/granite_moe/custom_ops.py`）
+## Step 2：注册 MuP-GQA 与 32-Expert Top-8 Sparse MoE 参考算子（`src/frontend/python/aether/models/granite_moe/custom_ops.py`）
 
 ```python
 """PyTorch reference custom ops for Granite-3.1 MoE:
@@ -304,7 +304,7 @@ def _granite_moe_topk_swiglu_handler(
 
 ---
 
-## Step 3：搭建紧凑的 24 层 32-Expert MoE 图模型（`python/aether/models/granite_moe/model.py`）
+## Step 3：搭建紧凑的 24 层 32-Expert MoE 图模型（`src/frontend/python/aether/models/granite_moe/model.py`）
 
 ```python
 """IBM Granite-3.1-1B-A400M-Instruct (24-Layer 32-Expert Top-8 Sparse MoE) on Aether Graph IR."""
@@ -469,7 +469,7 @@ class GraniteMoeForCausalLM(Module):
 
 ---
 
-## Step 4：SafeTensors 权重适配器（`python/aether/models/granite_moe/weight_adapter.py`）
+## Step 4：SafeTensors 权重适配器（`src/frontend/python/aether/models/granite_moe/weight_adapter.py`）
 
 ```python
 """HuggingFace SafeTensors -> Aether WeightRegistry adapter for Granite-3.1 MoE."""
@@ -523,7 +523,7 @@ def load_granite_moe_weights(
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-/home/kaikai/work/venv-ta/bin/python3 tutorials/ch07-real-moe/run_granite_moe.py
+.venv/bin/python3 -B benchmarks/examples/frontend/ch07-real-moe/run_granite_moe.py
 ```
 
 实测输出：

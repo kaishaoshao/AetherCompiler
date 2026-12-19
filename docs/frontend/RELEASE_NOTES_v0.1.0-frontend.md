@@ -21,13 +21,13 @@
   - `FoldExternalWeightTranspose`（含 3D 专家权重 `#transpose_0_2_1` 及穿透 `aether.quant.dequantize` 同步折叠量化权重与 `UE8M0` scale 并交换 `group_shape`）
   - `FuseHorizontalMatmul`（QKV / Gate+Up 水平 GEMM 融合）
   - `--aether-auto-mixed-precision="dtype=bf16|f16"` 与 `--aether-specialize-shapes`
-- **离线权重打包器（`python/aether/weights/packer.py`）**：直读 `.aetherbc` 内嵌的 `aether.weight_plan`，离线执行 `transpose` / `concat`（支持 PyTorch Tensor / `float8_e4m3fn` / `float8_e8m0fnu` 与 NumPy ndarray）。
+- **离线权重打包器（`src/frontend/python/aether/weights/packer.py`）**：直读 `.aetherbc` 内嵌的 `aether.weight_plan`，离线执行 `transpose` / `concat`（支持 PyTorch Tensor / `float8_e4m3fn` / `float8_e8m0fnu` 与 NumPy ndarray）。
 
 ### 1.3 工业导入生态、芯片选型分析器与工程基础设施
 - **双黑盒导入 + 自动切图 Fallback**：`torch.export`（含递归 SymPy 复合 `SymInt`）与 `ONNX`（36 算子），以及 `from_torch_export_hybrid` / `from_onnx_hybrid` 黑盒自动子图切分器（遇到不支持算子自动切分为多段 Aether 子图 + CPU Fallback）。
 - **商业双 CLI**：`aether-compile`（含 SHA-256 磁盘缓存 + ABI 失效 + LRU 淘汰）与 **`aether-analyze`**（直读 `.aetherbc` 输出 FLOPs、亚字节权重容量、SSA Liveness 峰值激活 SRAM、多卡通信流量与瓶颈判定）。
 - **源码高亮诊断**：C++ `ScopedDiagCapture` + `AetherCompileError` 精确回指 Python 建模源码行号。
-- **11 套标准化模型库（`python/aether/models/`）**：`qwen3`、`qwen2_awq`、`granite_moe`、`whisper`、`vit`、`mamba`、`smolvlm`、`deepseek_moe`，以及本次新增的 2026 前沿模型参考包 **`qwen4_moe`**、**`deepseek_v4`**、**`kimi_k3`**。
+- **11 套标准化模型库（`src/frontend/python/aether/models/`）**：`qwen3`、`qwen2_awq`、`granite_moe`、`whisper`、`vit`、`mamba`、`smolvlm`、`deepseek_moe`，以及本次新增的 2026 前沿模型参考包 **`qwen4_moe`**、**`deepseek_v4`**、**`kimi_k3`**。
 
 ---
 
@@ -69,4 +69,4 @@
 ## 4. 前后端边界声明（未来 NPU 中后端交接契约）
 
 - **前端永久拥有**：Python 建模 SDK、黑盒导入与自动切图、Layer 2→1 合法化、硬件无关 L3 优化、`.aetherbc` (ABI v1.0) + `weights_plan.json` 导出、静态 Co-Design 分析器、双参考解释器。
-- **未来 NPU 中后端拥有**：仅消费 `.aetherbc` + 打包权重（参考隔离模板 `compiler/lib/Conversion/AetherToLinalg/`），负责 Tiling、SRAM Bufferization、DMA 异步双缓冲、芯片专属算子 Lowering（如 `aether.grouped_matmul` / `aether.quant.dequantize` 融合指令）与最终二进制生成。
+- **未来 NPU 中后端拥有**：仅消费 `.aetherbc` + 打包权重（参考隔离模板 `src/midend/lib/Conversion/`），负责 Tiling、SRAM Bufferization、DMA 异步双缓冲、芯片专属算子 Lowering（如 `aether.grouped_matmul` / `aether.quant.dequantize` 融合指令）与最终二进制生成。

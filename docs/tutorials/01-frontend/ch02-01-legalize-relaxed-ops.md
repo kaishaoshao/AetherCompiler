@@ -25,10 +25,10 @@ aether_r.transpose(%x) {perm = [0, -1, 1]}
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `compiler/include/aether/Transforms/Passes.td` | TableGen 声明 `LegalizeRelaxedOps` 与 `ValidateDevices` Pass 框架。 |
-| `compiler/lib/Transforms/LegalizeRelaxedOps.cpp` | 实现 4 个降级 Pattern 与基于 `DialectConversion` 的 Pass 主体。 |
+| `src/frontend/include/aether/Transforms/Passes.td` | TableGen 声明 `LegalizeRelaxedOps` 与 `ValidateDevices` Pass 框架。 |
+| `src/frontend/lib/Transforms/LegalizeRelaxedOps.cpp` | 实现 4 个降级 Pattern 与基于 `DialectConversion` 的 Pass 主体。 |
 
-### A. Pass 声明：`compiler/include/aether/Transforms/Passes.td`
+### A. Pass 声明：`src/frontend/include/aether/Transforms/Passes.td`
 
 ```tablegen
 include "mlir/Pass/PassBase.td"
@@ -45,7 +45,7 @@ def LegalizeRelaxedOps : Pass<"aether-legalize-relaxed", "mlir::ModuleOp"> {
 }
 ```
 
-### B. C++ 完整实现：`compiler/lib/Transforms/LegalizeRelaxedOps.cpp`
+### B. C++ 完整实现：`src/frontend/lib/Transforms/LegalizeRelaxedOps.cpp`
 
 ```cpp
 #include "aether/Transforms/Passes.h"

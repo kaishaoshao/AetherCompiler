@@ -13,7 +13,7 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `tutorials/ch04-interpreter-and-llm/run_mini_llama.py` | 完整模型定义、Custom RoPE+GQA 参考实现、符号编译、Prefill+Decode 推理与 Golden 对拍。 |
+| `benchmarks/examples/frontend/run_mini_llama.py` | 完整模型定义、Custom RoPE+GQA 参考实现、符号编译、Prefill+Decode 推理与 Golden 对拍。 |
 
 ### A. 自定义融合算子参考实现（RoPE + 原地 KV Cache 写入 + Causal GQA）
 
@@ -182,7 +182,7 @@ def run_mini_llama_demo():
 ## 4. 验证步骤（本机已验证通过）
 
 ```bash
-PYTHONPATH=python python3 tutorials/ch04-interpreter-and-llm/run_mini_llama.py
+.venv/bin/python3 -B benchmarks/examples/frontend/run_mini_llama.py
 # 预期输出：
 # [Roofline] target=virtual_npu_v0, FLOPs=40960, WeightBytes=22848
 # [Contract] digest=b1f47b14b3e579fc...

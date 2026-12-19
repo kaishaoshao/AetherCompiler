@@ -63,6 +63,8 @@ void populateAetherAttentionNormPatterns(mlir::TypeConverter &converter,
                                          FlashAttentionTelemetry *flashTel);
 void populateAetherControlFlowPatterns(mlir::TypeConverter &converter,
                                        mlir::RewritePatternSet &patterns);
+void populateAetherConvReducePatterns(mlir::TypeConverter &converter,
+                                      mlir::RewritePatternSet &patterns);
 
 } // namespace detail
 } // namespace midend

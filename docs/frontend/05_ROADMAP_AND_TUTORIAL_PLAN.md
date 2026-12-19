@@ -12,7 +12,7 @@
 | **Phase 1: 最小编译与解释闭环** | `[已完成]` | CMake + Ninja + LLVM/MLIR-19 + `nanobind`；L0–L2 三层方言；`LegalizeRelaxedOps`；`aether-opt`；`AetherInterpreter`；教程 `Ch00–Ch04` | MLP & Mini-Llama 误差 `< 1e-5`；200 轮随机差分 Fuzz 100% 通过 |
 | **Phase 2: 商业多模态大模型闭环** | `[已完成]` | 8 套真实开源权重端到端闭环（`Qwen3-0.6B` / `Qwen3-FP8` / `Qwen2.5-AWQ` / `Granite-3.1-1B-A400M MoE` / `Whisper-tiny` / `ViT-tiny` / `Mamba-130M SSM` / `SmolVLM-256M`）；`RealizationContext`；`SafeTensors` 零拷贝加载；教程 `Ch05–Ch11` | 全部 8 套真实模型导出原生 `.aetherbc` 且 Golden 对拍 `CosSim = 1.000000` |
 | **Phase 3: 商业工程硬化、进阶 IR 与中后端模板** | `[已完成]` | `BytecodeDialectInterface` ABI v1.0；`aether.weight_plan` + 离线权重打包器；真单源直连 C++ 构图（0.13s/28L）；`aether.call` / `cond` / `while` / `assume`；L3 水平 GEMM 融合与 AMP `bf16`；`torch.export` 复合 SymInt + 36 算子 ONNX + 自动子图切分 Fallback；`aether-compile` + `aether-analyze` 双 CLI；源码高亮诊断；LRU/ABI 缓存；ASan+UBSan CI；隔离的 `AetherToLinalg` 模板；教程 `Ch12–Ch15` + 附录 A | `CTest 22/22` + `ASan/UBSan 22/22` + `Pytest 54/54` 全绿；`scikit-build-core` 零 `PYTHONPATH` 安装通过 |
-| **Phase 4: 对接自研 NPU 中后端与规模化部署** | `[待芯片 ISA 定型]` | 1. 接入真实芯片 `TargetSpec`；<br/>2. 复制 `compiler/lib/Conversion/AetherToLinalg/` 创建 `AetherTo<YourNPU>/` 实现 Tiling/SRAM/DMA/CodeGen；<br/>3. 消费 `.aetherbc` + `aether.weight_plan` 对接 NPU Runtime | **前端方言、API 与模型库零破坏性改动** |
+| **Phase 4: 对接自研 NPU 中后端与规模化部署** | `[待芯片 ISA 定型]` | 1. 接入真实芯片 `TargetSpec`；<br/>2. 复制 `src/midend/lib/Conversion/` 创建 `AetherTo<YourNPU>/` 实现 Tiling/SRAM/DMA/CodeGen；<br/>3. 消费 `.aetherbc` + `aether.weight_plan` 对接 NPU Runtime | **前端方言、API 与模型库零破坏性改动** |
 
 ---
 

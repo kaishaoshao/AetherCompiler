@@ -2,9 +2,9 @@
 
 > **状态标记**：`[已验证]`（已基于真实下载的 `state-spaces/mamba-130m-hf` 与 `HuggingFaceTB/SmolVLM-256M-Instruct` 实测通过：`Mamba-130M` `.aetherbc=15.0 KB`, `CosSim=1.000000`, 续写 `' in the city of Paris'`；`SmolVLM-256M` Vision `.aetherbc=19.8 KB` + Decoder `.aetherbc=26.5 KB`, 双方 `CosSim=1.000000, MaxDiff=0.00e+00`）
 > **本节源码文件**：
-> - `python/aether/models/mamba/{config,custom_ops,model,weight_adapter}.py`
-> - `python/aether/models/smolvlm/{config,model,weight_adapter}.py`
-> - `tutorials/ch11-mamba-ssm-and-smolvlm/run_mamba_and_smolvlm.py`
+> - `src/frontend/python/aether/models/mamba/{config,custom_ops,model,weight_adapter}.py`
+> - `src/frontend/python/aether/models/smolvlm/{config,model,weight_adapter}.py`
+> - `benchmarks/examples/frontend/run_mamba_and_smolvlm.py`
 
 ---
 
@@ -19,7 +19,7 @@
 
 ---
 
-## Step 1：Mamba-130M O(1) 循环状态模型核心代码（`python/aether/models/mamba/model.py`）
+## Step 1：Mamba-130M O(1) 循环状态模型核心代码（`src/frontend/python/aether/models/mamba/model.py`）
 
 ```python
 from __future__ import annotations
@@ -97,7 +97,7 @@ class MambaForCausalLM(Module):
 
 ---
 
-## Step 2：SmolVLM-256M 纯 Layer 1 IR 4×4 Pixel-Shuffle 与跨模态拼接（`python/aether/models/smolvlm/model.py`）
+## Step 2：SmolVLM-256M 纯 Layer 1 IR 4×4 Pixel-Shuffle 与跨模态拼接（`src/frontend/python/aether/models/smolvlm/model.py`）
 
 ```python
 # 1. SigLIP 编码输出 [B, 1024, 768] 经纯 Layer 1 reshape + transpose 压缩为 64 个视觉 Token：
@@ -124,7 +124,7 @@ x = ops.concat(
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch11-mamba-ssm-and-smolvlm/run_mamba_and_smolvlm.py
+  .venv/bin/python3 -B benchmarks/examples/frontend/ch11-mamba-ssm-and-smolvlm/run_mamba_and_smolvlm.py
 ```
 
 实测输出：

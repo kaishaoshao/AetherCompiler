@@ -1,13 +1,13 @@
 # 第 29 章：零 `nvcc` 可插拔 NVIDIA GPU（LLVM-19 NVPTX64）后端与软硬件协同 DSE 架构师报告
 
 > **本章核心成果**：
-> 1. **第四大可插拔后端 `backends/cuda/` + `compiler/lib/Backends/CUDA/`（严格遵守三层物理隔离）**：
+> 1. **第四大可插拔后端 `src/backends/cuda/` + `src/backends/cuda/lib/`（严格遵守三层物理隔离）**：
 >    - 消费完全相同的中端契约 #2（`.mid.mlir` + `.midend_manifest.json`），零污染前端与中端，支持 `-DAETHER_ENABLE_BACKEND_CUDA=ON/OFF` 独立开关。
 >    - **无需本机安装 CUDA Toolkit / `nvcc`**：直接使用 LLVM-19 内置 `clang-19 --target=nvptx64-nvidia-cuda -march=sm_89 -O3 -S` 离线生成 482 行标准 **NVIDIA PTX 8.5**（32×33 防 Bank Conflict 共享内存 FP32 GEMM + 零物化 FP8 E4M3FN Block-128 GEMM），通过 `dlopen("libcuda.so.1")` 在目标 GPU 驱动内实时 JIT 为原生 Blackwell `sm_120` SASS！
 >    - **双 Blackwell 实机实测全绿（`CosSim = 1.0000000`）**：
 >      - **NVIDIA GeForce RTX 5060 Ti（16 GB GDDR7, `sm_120`）**：`ptxas -arch=sm_120` 验证 **36–38 寄存器、0 bytes register spill**；FP32 GEMM `1024³` **`1092.08×`** 加速（`754.9 GFLOPS`）、SwiGLU **`662.30×`**、FP8 B128 **`22.21×`（`828.1 GFLOPS`）**。
 >      - **NVIDIA RTX PRO 6000 Blackwell Workstation（96 GB GDDR7, `sm_120`）真实 2026 前沿模型 Layer-0 权重直出**：`Qwen4-35B-A3B` **`656.39×`**（`1.670 ms`）、`DeepSeek-V4-Flash-0731` 真实 `F8_E4M3` + `F8_E8M0` **`50.14×`（`0.615 ms`, `1745.7 GFLOPS`）**、`Kimi-K3.1-Pro` 7168 维 KDA **`115.21×`**（`4.603 ms`），全数 **`CosSim = 1.0000000`**！
-> 2. **硬件-软件协同设计（Co-Design）DSE 自动扫描与架构师决策报告器（`backends/npu_sim/codesign_dse_report.py`）**：
+> 2. **硬件-软件协同设计（Co-Design）DSE 自动扫描与架构师决策报告器（`src/backends/npu/sim/codesign_dse_report.py`）**：
 >    - 在芯片 RTL 未冻结前，一键将 6 个真实模型原型（`Qwen3-0.6B` / `Qwen4-35B-A3B` / `DeepSeek-V4 FP8` / `Kimi-K3.1 KDA` / `SDPA S=512 Naive vs FlashAttention`）自动扫描 **SRAM（128K–2M）× DDR（64–256 GB/s）× Cube（16×16 / 32×32）× Cluster（1C–8C Ring/Tree）** 4 大维度，5.36 秒自动生成 Pareto 甜点流片建议报告（Markdown + JSON + Perfetto 泳道追踪）！
 
 ---
@@ -37,7 +37,7 @@
 
 ### 1.1 C++ 后端 Pass 逐函数解析：`AetherOutlineCUDAKernels.cpp`
 
-位于 [`compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp`](../../compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp)，与 RISC-V / NPU 后端保持完全平行的独立静态库 `libAetherBackendCUDA.a`：
+位于 [`src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp`](../../src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp)，与 RISC-V / NPU 后端保持完全平行的独立静态库 `libAetherBackendCUDA.a`：
 
 - **`matchFusedFP8Loop(scf::ForOp k0Loop)`（重点工程避坑）**：
   - 匹配中端 `--aether-to-linalg=fuse-dequant-matmul=true` 产出的 `aether.fused_dequant_gemm = "fp8_e4m3_block"`（`gk=128, gn=128`）零物化循环。
@@ -49,7 +49,7 @@
 
 ### 1.2 零 `nvcc` PTX 8.5 设备核函数：`aether_cuda_kernels.c`
 
-位于 [`backends/cuda/runtime/aether_cuda_kernels.c`](../../backends/cuda/runtime/aether_cuda_kernels.c)：
+位于 [`src/backends/cuda/runtime/aether_cuda_kernels.c`](../../src/backends/cuda/runtime/aether_cuda_kernels.c)：
 
 ```c
 // 防 Shared Memory Bank Conflict 的 32x33 Padding 分块（address_space(3) -> .shared）
@@ -91,8 +91,8 @@ void aether_ptx_fp8_e4m3_gemm_b128(const float *A, i64 lda,
 1. **为什么使用 `-march=sm_89` 而不是 `-mcpu=sm_89`？** LLVM-19 的 `clang-19 --target=nvptx64-nvidia-cuda` 仅接受 `-march=sm_89`；且纯 C99 模式下需使用 `__asm__ volatile("bar.sync 0;" ::: "memory");` 替代未声明的 `__nvvm_bar0()`。
 2. **为什么 `cuda_driver_rt.c` 与 `x86_memref_rt.c` 内置了 35 行自包含 `memrefCopy`？** 如果动态库链接宿主机的 `libmlir_c_runner_utils.so.19.1`，部署到未安装 LLVM-19 的纯 GPU 推理服务器时会报 `AETHER_ERR_DLOPEN`。内置 `memrefCopy` 后，`lib<stem>_cuda.so` 与 `lib<stem>.so` 均成为 **100% 零外部编译器依赖的可移植二进制**！
 3. **统一 CLI & C99 Runtime 无缝集成**：
-   - `aether-compile --bytecode model.aetherbc --backend cuda --target-json targets/nvidia_rtx5060ti_sm120.json --out-dir out/` 一键生成 `aether_package.json`（含 `lib*_cuda.so` + `.ptx`）。
-   - `runtime/libaether_rt.a` 新增 `AETHER_BACKEND_CUDA`，纯 C `build/runtime/aether-run out/aether_package.json` 直接识别 `backend : cuda` 并完成 `dlopen` 加载！
+   - `aether-compile --bytecode model.aetherbc --backend cuda --target-json src/midend/profiles/gpu/nvidia_rtx5060ti_sm120.json --out-dir out/` 一键生成 `aether_package.json`（含 `lib*_cuda.so` + `.ptx`）。
+   - `build/lib/libaether_rt.a` 新增 `AETHER_BACKEND_CUDA`，纯 C `build/build/bin/aether-run out/aether_package.json` 直接识别 `backend : cuda` 并完成 `dlopen` 加载！
 
 ---
 
@@ -137,14 +137,14 @@ void aether_ptx_fp8_e4m3_gemm_b128(const float *A, i64 lda,
 3. **脉动阵列（Cube）从 `16×16` 翻倍到 `32×32`（4× 面积）到底值不值？**
 4. **多核扩展到 2/4/8 核时，Ring NoC 还是 Tree NoC 更优？**
 
-[`backends/npu_sim/codesign_dse_report.py`](../../backends/npu_sim/codesign_dse_report.py) 全自动打通真实编译器管道（Frontend `.aetherbc` → Midend `.mid.mlir` 静态双层规划 + FlashAttention → NPU 命令流 + 周期精确仿真器），一键生成：
+[`src/backends/npu/sim/codesign_dse_report.py`](../../src/backends/npu/sim/codesign_dse_report.py) 全自动打通真实编译器管道（Frontend `.aetherbc` → Midend `.mid.mlir` 静态双层规划 + FlashAttention → NPU 命令流 + 周期精确仿真器），一键生成：
 - `codesign_architect_report.md`（含 Pareto 甜点流片建议）
 - `codesign_dse_results.json`（`aether.codesign_dse.v1` 结构化数据集）
 - `traces/<workload>_sweetspot.perfetto.json`（可直接拖入 `https://ui.perfetto.dev` 查看 DMA/Cube/VPU/NoC 并行泳道）
 
 ```bash
 # 5.36 秒跑完 6 大模型原型 × 4 大硬件维度全量扫描
-python3 -B backends/npu_sim/codesign_dse_report.py --out-dir /tmp/aether_dse_full
+python3 -B src/backends/npu/sim/codesign_dse_report.py --out-dir /tmp/aether_dse_full
 ```
 
 ### 3.1 实测全量 Co-Design DSE 关键发现（5.36 秒自动生成）
@@ -179,5 +179,5 @@ ctest --test-dir build --output-on-failure
 
 # 3. 硬件-软件协同 DSE 自动扫描测试与全量报告生成
 .venv/bin/python -B -m pytest tests/python/test_codesign_dse_report.py -v
-.venv/bin/python -B backends/npu_sim/codesign_dse_report.py --out-dir /tmp/aether_dse_full
+.venv/bin/python -B src/backends/npu/sim/codesign_dse_report.py --out-dir /tmp/aether_dse_full
 ```

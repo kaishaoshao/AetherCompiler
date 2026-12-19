@@ -177,6 +177,7 @@ typedef struct {
   CUfunction fn_reduce_argmax_f32_i32;
   CUfunction fn_grouped_gemm_f32;
   CUfunction fn_grouped_gemv_bf16_f32;
+  CUfunction fn_grouped_fp8_e4m3_mma_b128;
   CUfunction auto_fns[256];
   CUdeviceptr d_fp8_buf[2];
   size_t d_fp8_buf_cap[2];
@@ -469,6 +470,7 @@ static void cuda_ensure_init(void) {
   g_cuda.fn_reduce_argmax_f32_i32 = must_get_fn("aether_ptx_reduce_argmax_f32_i32");
   g_cuda.fn_grouped_gemm_f32 = must_get_fn("aether_ptx_grouped_gemm_f32");
   g_cuda.fn_grouped_gemv_bf16_f32 = must_get_fn("aether_ptx_grouped_gemv_bf16_f32");
+  g_cuda.fn_grouped_fp8_e4m3_mma_b128 = must_get_fn("aether_ptx_grouped_fp8_e4m3_mma_b128");
   const char *sk_env = getenv("AETHER_CUDA_SPLITK");
   g_cuda.use_splitk = (sk_env && sk_env[0] == '0') ? 0 : 1;
   const char *kvb_env = getenv("AETHER_CUDA_KV_BF16");

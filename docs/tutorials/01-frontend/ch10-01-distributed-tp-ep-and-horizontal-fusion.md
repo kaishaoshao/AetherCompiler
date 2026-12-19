@@ -2,11 +2,11 @@
 
 > **状态标记**：`[已验证]`（已实测通过 C++ MLIR-19 `CTest 15/15` + 2 卡 TP SwiGLU `CosSim=1.000000 (Diff=5.36e-07)` + 2 卡 EP 32 专家 MoE `CosSim=1.000000 (Diff=3.73e-08)` + L3 3D 水平 GEMM 融合 `.aetherbc`）
 > **本节源码文件**：
-> - `compiler/include/aether/Dialect/Aether/AetherOps.td`（`aether.collective.{all_reduce, all_gather, all_to_all}`）
-> - `compiler/lib/Transforms/ValidateDevices.cpp`（放行显式集合通信跨卡边界）
-> - `compiler/lib/Transforms/FrontendOptPasses.cpp`（`FoldExternalWeightTranspose` + `FuseHorizontalMatmul`）
-> - `python/aether/distributed/sharding.py`（`DeviceMesh` / `TensorParallelSwiGLUMLP` / `ExpertParallelGraniteMoE`）
-> - `tutorials/ch10-distributed-and-fusion/run_distributed_tp_ep_and_fusion.py`
+> - `src/frontend/include/aether/Dialect/Aether/AetherOps.td`（`aether.collective.{all_reduce, all_gather, all_to_all}`）
+> - `src/frontend/lib/Transforms/ValidateDevices.cpp`（放行显式集合通信跨卡边界）
+> - `src/frontend/lib/Transforms/FrontendOptPasses.cpp`（`FoldExternalWeightTranspose` + `FuseHorizontalMatmul`）
+> - `src/frontend/python/aether/distributed/sharding.py`（`DeviceMesh` / `TensorParallelSwiGLUMLP` / `ExpertParallelGraniteMoE`）
+> - `benchmarks/examples/frontend/run_distributed_tp_ep_and_fusion.py`
 
 ---
 
@@ -33,7 +33,7 @@
 
 ---
 
-## Step 1：分布式多卡切分核心模块（`python/aether/distributed/sharding.py`）
+## Step 1：分布式多卡切分核心模块（`src/frontend/python/aether/distributed/sharding.py`）
 
 ```python
 from __future__ import annotations
@@ -118,7 +118,7 @@ ctest --test-dir build -R "collective_all_reduce|opt_fold_weight|opt_fuse_horizo
 
 # 2. 运行 2 卡 TP + 2 卡 EP 32-Expert MoE + L3 水平融合端到端对拍
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python3 tutorials/ch10-distributed-and-fusion/run_distributed_tp_ep_and_fusion.py
+  .venv/bin/python3 -B benchmarks/examples/frontend/ch10-distributed-and-fusion/run_distributed_tp_ep_and_fusion.py
 ```
 
 实测输出：

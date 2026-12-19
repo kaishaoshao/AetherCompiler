@@ -1,11 +1,11 @@
 # AetherCompiler 中端技术手册 (`Midend`)
 
-AetherCompiler 的中端位于 **`compiler/lib/Midend/`**（C++17 / MLIR-19 静态库 `libAetherMidend.a`）与 **`midend/run_midend.py`**（独立契约驱动）。
+AetherCompiler 的中端位于 **`src/midend/lib/`**（C++17 / MLIR-19 静态库 `libAetherMidend.a`）与 **`midend/run_midend.py`**（独立契约驱动）。
 它的核心职责是：**消费硬件无关的契约 #1（`.aetherbc`）+ 外部硬件规格书（`src/midend/profiles/{cpu,gpu,npu,virtual_npu}/*.json`），经过标准化的方言降级、算子融合、最小峰值调度、解析式分块、静态内存规划与异步 DMA 双缓冲标注，输出零 `aether.*` 残留、零后端符号泄漏的契约 #2（`.mid.mlir` + `.midend_manifest.json`）**。
 
 ---
 
-## 1. LLVM 风格模块划分 (`compiler/lib/Midend/`)
+## 1. LLVM 风格模块划分 (`src/midend/lib/`)
 
 | 子目录 | 源文件 | 核心职责 |
 | :--- | :--- | :--- |

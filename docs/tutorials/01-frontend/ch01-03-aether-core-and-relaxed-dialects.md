@@ -19,12 +19,12 @@ Layer 1 (aether):   !aether.tensor<shape, dtype, device, {metadata}>
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `compiler/include/aether/Dialect/Aether/AetherTypes.td` | 定义 `DeviceRefAttr`、`TensorType`、`BufferType`、`ChainType`、`OpaqueType`。 |
-| `compiler/include/aether/Dialect/Aether/AetherOps.td` | 定义 18 个 Phase 1 强契约核心算子（含 Trait 与 `hasVerifier = 1`）。 |
-| `compiler/lib/Dialect/Aether/AetherDialect.cpp` | 实现方言初始化与 6 个强校验 `verify()` 函数。 |
-| `compiler/include/aether/Dialect/AetherR/AetherROps.td` | 定义 5 个 Phase 1 宽松前端算子。 |
+| `src/frontend/include/aether/Dialect/Aether/AetherTypes.td` | 定义 `DeviceRefAttr`、`TensorType`、`BufferType`、`ChainType`、`OpaqueType`。 |
+| `src/frontend/include/aether/Dialect/Aether/AetherOps.td` | 定义 18 个 Phase 1 强契约核心算子（含 Trait 与 `hasVerifier = 1`）。 |
+| `src/frontend/lib/Dialect/Aether/AetherDialect.cpp` | 实现方言初始化与 6 个强校验 `verify()` 函数。 |
+| `src/frontend/include/aether/Dialect/AetherR/AetherROps.td` | 定义 5 个 Phase 1 宽松前端算子。 |
 
-### A. 核心类型定义：`compiler/include/aether/Dialect/Aether/AetherTypes.td`
+### A. 核心类型定义：`src/frontend/include/aether/Dialect/Aether/AetherTypes.td`
 
 ```tablegen
 def Aether_Dialect : Dialect {
@@ -76,7 +76,7 @@ def Aether_ChainType : TypeDef<Aether_Dialect, "Chain"> {
 }
 ```
 
-### B. 关键算子定义片段：`compiler/include/aether/Dialect/Aether/AetherOps.td`
+### B. 关键算子定义片段：`src/frontend/include/aether/Dialect/Aether/AetherOps.td`
 
 ```tablegen
 // 顶层计算图：
@@ -115,7 +115,7 @@ def Aether_CustomOp : Aether_Op<"custom"> {
 }
 ```
 
-### C. Verifier 完整实现：`compiler/lib/Dialect/Aether/AetherDialect.cpp`
+### C. Verifier 完整实现：`src/frontend/lib/Dialect/Aether/AetherDialect.cpp`
 
 ```cpp
 // 1. CastOp::verify — 禁止 cast 顺带改形状或偷偷跨设备拷贝

@@ -15,6 +15,19 @@
 
 ---
 
+## [Unreleased]
+
+### Added (P0 Complete)
+- **Midend Lowerings (`src/midend/lib/Conversion/AetherToLinalgConvReduce.cpp`)**: Implemented full lowering patterns for `aether.conv1d` (NCL, groups/stride/padding/dilation/bias), `aether.conv2d` (NCHW, groups/stride/padding/dilation/bias), `aether.reduce_sum`, `aether.reduce_mean`, and `aether.transfer`, verified via FileCheck (`tests/mlir/Conversion/aether_conv_reduce_transfer.mlir`) and native `x86_64` `.so` numerical parity vs NumPy (`tests/python/test_p0_conv_reduce_codegen.py`).
+- **GPU Auto-Codegen (`src/backends/cuda/lib/AetherGPUAutoCodegen.cpp`)**: Added 1-axis warp-shuffle (`gpu.shuffle xor`, zero-SMEM, zero-barrier) reduction kernels (`addf`/`mulf`/`maximumf`/`maxnumf`/`minimumf`/`minnumf`/`addi` + fused pre-ops such as RMSNorm sum-of-squares) and `f16`/`bf16`/`i64` element type support with automatic `f32` promotion for inline PTX SFU instructions. Verified PTX 8.5 (`sm_89`) output contains `shfl.sync.bfly.b32`, zero `.extern`, and zero `.local` spills (`tests/mlir/Conversion/aether_gpu_auto_codegen_reduce.mlir`).
+- **CUDA FP8 MoE Tensor Core MMA Kernel #49 (`aether_ptx_grouped_fp8_e4m3_mma_b128`)**: Added sparse 3D MoE `m16n8k32` Block-128 FP8 E4M3 Tensor Core kernel with `O(1)` empty-expert skip and 1,728 B SMEM per CTA (`src/backends/cuda/runtime/kernels/moe_grouped.c.inc`), wired via `AETHER_CUDA_MOE_FP8=1` in `cuda_driver_core.c.inc`, `cuda_mlir_fused_fp8_ops.c.inc`, and `cuda_mlir_ops.c.inc`. Verified all **49** NVPTX64 PTX 8.5 kernels compile with **0 `.local` spills**.
+- **Qwen4-MoE End-to-End Compilation Check**: Verified native `qwen4_native_layer` (depthwise `conv1d(groups=64)` + `silu` + 3x `GroupedExpertSwiGLU` `grouped_matmul`) compiles through `.aetherbc` → `.mid.mlir` → CUDA `.so` + PTX 8.5 (`0` dynamic allocs, `0` spills); recorded remaining `aether.custom` / dynamic-leading-batch `broadcast_to` items for full `Qwen4MoeForCausalLM` lowering under P1.
+
+### Changed
+- **Documentation Sync**: Updated 60 markdown files under `docs/` and `README.md` (~460 path replacements) so all file, tutorial, script, profile, and runtime references match the 6-directory Layout B + `src/midend/profiles/` + `aether.analysis/` structure (**0** remaining stale path mentions).
+
+---
+
 ## [v0.3.0]（极简 6 顶层 Layout B + 通用 GPU 自动代码生成 + Blackwell 双超 vLLM + 35B MoE + 全仓零 CC>80） - 2026-12-19
 
 > **版本范围说明**：`v0.3.0` 完成了编译器工程体系的全面收口：采用**极简 6 顶层纵向内聚架构（Layout B）**、新增**摆脱手写 Kernel 依赖的通用 MLIR `linalg.generic -> gpu -> NVVM -> PTX 8.5` 自动代码生成通路**、在 RTX PRO 6000 Blackwell 单一动态 `.so` 上实现 **`B=1` (`118.3%`) 与 `B=64` (`100.6%`) 双双超越官方 `vLLM 0.32.0`**、打通真实 **`Qwen4-35B-A3B` 256 专家稀疏 MoE `grouped_matmul` 三层编译链路**，并将全仓 1,159 个函数的圈复杂度收敛至 **0 个 `CC > 80`**。`main` 分支与 `v0.1.0` / `v0.2.0` 历史 Tag 继续保持冻结。

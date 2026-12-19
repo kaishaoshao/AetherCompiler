@@ -1,6 +1,6 @@
 # 01. 三层核心方言详细规范（`aether_sh` / `aether` / `aether_r`）
 
-> **定位**：本文档与仓库 `compiler/include/aether/Dialect/*/*.td`、`AetherDialect.cpp` 及 `AetherSHDialect.cpp` 保持 100% 同步（ABI **v1.0**），是 C++ TableGen、Python 绑定、解释器与未来中后端对接的**唯一权威规范**。
+> **定位**：本文档与仓库 `src/frontend/include/aether/Dialect/*/*.td`、`AetherDialect.cpp` 及 `AetherSHDialect.cpp` 保持 100% 同步（ABI **v1.0**），是 C++ TableGen、Python 绑定、解释器与未来中后端对接的**唯一权威规范**。
 
 ---
 

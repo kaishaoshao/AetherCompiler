@@ -7,8 +7,7 @@ void _mlir_ciface_aether_cuda_launch_auto_kernel(
     int32_t kid, int64_t total_elems, int32_t n_in, int32_t n_out,
     int32_t rank, int32_t n_meta,
     const MR1DI64 *ptrs_mr, const MR1DI64 *meta_mr) {
-  (void)rank;
-  cuda_ensure_init();
+    cuda_ensure_init();
   if (total_elems <= 0 || kid < 0 || kid >= 256) return;
   if (n_in + n_out > 16 || n_meta > 64) cuda_die("auto_kernel arity overflow", -1);
 
@@ -44,8 +43,10 @@ void _mlir_ciface_aether_cuda_launch_auto_kernel(
       scalars[s] = meta[n_bufs + s];
       kparams[p_idx++] = &scalars[s];
     }
-    unsigned int gx = (unsigned int)((total_elems + 255) / 256);
-    CUresult rc = g_cuda.cuLaunchKernel(fn, gx, 1, 1, 256, 1, 1, 0, g_cuda.stream, kparams, NULL);
+    int is_red = (rank & 0x100) != 0;
+    unsigned int bdx = is_red ? 32U : 256U;
+    unsigned int gx = is_red ? (unsigned int)total_elems : (unsigned int)((total_elems + 255) / 256);
+    CUresult rc = g_cuda.cuLaunchKernel(fn, gx, 1, 1, bdx, 1, 1, 0, g_cuda.stream, kparams, NULL);
     if (rc != 0) cuda_die("cuLaunchKernel(auto_kernel_res)", rc);
     g_cuda.stats.launch_count++;
     return;
@@ -69,8 +70,10 @@ void _mlir_ciface_aether_cuda_launch_auto_kernel(
     scalars[s] = meta[n_bufs + s];
     kparams[p_idx++] = &scalars[s];
   }
-  unsigned int gx = (unsigned int)((total_elems + 255) / 256);
-  CUresult rc = g_cuda.cuLaunchKernel(fn, gx, 1, 1, 256, 1, 1, 0, g_cuda.stream, kparams, NULL);
+  int is_red = (rank & 0x100) != 0;
+  unsigned int bdx = is_red ? 32U : 256U;
+  unsigned int gx = is_red ? (unsigned int)total_elems : (unsigned int)((total_elems + 255) / 256);
+  CUresult rc = g_cuda.cuLaunchKernel(fn, gx, 1, 1, bdx, 1, 1, 0, g_cuda.stream, kparams, NULL);
   if (rc != 0) cuda_die("cuLaunchKernel(auto_kernel)", rc);
   g_cuda.cuCtxSynchronize();
   for (int32_t i = 0; i < n_out; ++i) {

@@ -6,7 +6,7 @@
 
 ## 1. 里程碑一：完整 28 层真实 `Qwen3-0.6B` 在单个 `24.6 KB` 零 Malloc RISC-V ELF 上自回归生成
 
-源码：[midend-riscv/run_qwen3_28l_generate_riscv.py](../../midend-riscv/run_qwen3_28l_generate_riscv.py)
+源码：[benchmarks/riscv/run_qwen3_28l_generate_riscv.py](../../benchmarks/riscv/run_qwen3_28l_generate_riscv.py)
 
 ### 1.1 商业级部署架构：双契约编译 + 零拷贝 `mmap` 权重流 + 28 层静态 Paged KV 池
 
@@ -29,13 +29,13 @@
    qwen3_28l_generate.rv64gc.elf  (总大小仅 24.6 KB！)
 ```
 
-- **裸机零拷贝权重加载**：[riscv_freestanding_rt.c](../../midend-riscv/runtime/riscv_freestanding_rt.c) 新增 RISC-V Linux 64-bit 原始 `ecall` 系统调用 `rv_open_ro`（`SYS_openat=56`）、`rv_mmap_ro`（`SYS_mmap=222`）、`rv_munmap`（`215`）、`rv_close`（`57`），零拷贝映射 1.19 GB BF16 权重包；逐层复用静态 `.bss` 缓冲解包 BF16→FP32 并依次调用 28 次 MLIR 编译产物 `_mlir_ciface_qwen3_paged_layer_step`，28 层各自持有独立的静态 `.bss` Paged KV 池（共 14 MB），最后调用 `_mlir_ciface_qwen3_final_norm` 与完整 **151,936 词表 LM-Head** 贪心采样输出。
+- **裸机零拷贝权重加载**：[riscv_freestanding_rt.c](../../src/backends/riscv/runtime/riscv_freestanding_rt.c) 新增 RISC-V Linux 64-bit 原始 `ecall` 系统调用 `rv_open_ro`（`SYS_openat=56`）、`rv_mmap_ro`（`SYS_mmap=222`）、`rv_munmap`（`215`）、`rv_close`（`57`），零拷贝映射 1.19 GB BF16 权重包；逐层复用静态 `.bss` 缓冲解包 BF16→FP32 并依次调用 28 次 MLIR 编译产物 `_mlir_ciface_qwen3_paged_layer_step`，28 层各自持有独立的静态 `.bss` Paged KV 池（共 14 MB），最后调用 `_mlir_ciface_qwen3_final_norm` 与完整 **151,936 词表 LM-Head** 贪心采样输出。
 
 ### 1.2 一键复现与实测对拍数据
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python -B midend-riscv/run_qwen3_28l_generate_riscv.py
+  /home/kaikai/work/venv-ta/bin/python -B benchmarks/riscv/run_qwen3_28l_generate_riscv.py
 ```
 
 | 指标 | 实测结果 |
@@ -52,24 +52,24 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/le
 
 ## 2. 里程碑二：真实 32 专家稀疏 MoE（`Granite-3.1-1B-A400M`）与 O(1) SSM（`Mamba-130M`）双后端实测
 
-源码：[midend-riscv/benchmark_moe_and_ssm_riscv_npu.py](../../midend-riscv/benchmark_moe_and_ssm_riscv_npu.py)
+源码：[benchmarks/riscv/benchmark_moe_and_ssm_riscv_npu.py](../../benchmarks/riscv/benchmark_moe_and_ssm_riscv_npu.py)
 
 ### 2.1 中端编译器关键增强
 
 为使稀疏 MoE 与循环 SSM 在不改动冻结前端 `AetherOps.td` 契约的前提下原生跑通中后端，本章做了两项通用编译器增强：
 
 1. **溢出安全的 `aether.custom("softplus")` Lowering + 裸机精确 `logf`**：
-   - 在 [AetherToLinalg.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherToLinalg.cpp) 中新增 `LowerSoftplusCustomOp`，将 Mamba SSM 的时间步投影激活 `softplus(x)` 降级为数值稳定的 `max(x, 0) + math.log(1 + math.exp(-|x|))`；
-   - 在 [riscv_freestanding_rt.c](../../midend-riscv/runtime/riscv_freestanding_rt.c) 中提供基于 IEEE-754 尾数归约的 11 阶奇数多项式 `logf`（零 `libm` 依赖，精度 `< 5e-8`）。
+   - 在 [AetherToLinalg.cpp](../../src/midend/lib/Conversion/AetherToLinalg.cpp) 中新增 `LowerSoftplusCustomOp`，将 Mamba SSM 的时间步投影激活 `softplus(x)` 降级为数值稳定的 `max(x, 0) + math.log(1 + math.exp(-|x|))`；
+   - 在 [riscv_freestanding_rt.c](../../src/backends/riscv/runtime/riscv_freestanding_rt.c) 中提供基于 IEEE-754 尾数归约的 11 阶奇数多项式 `logf`（零 `libm` 依赖，精度 `< 5e-8`）。
 2. **嵌套 `scf.while` / `scf.for` / `scf.if` 循环体内非逃逸缓冲的静态规划**：
-   - 升级 [AetherStaticMemoryPlan.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherStaticMemoryPlan.cpp)，扫描嵌套控制流区域中不逃逸（不流入 `scf.yield` / `scf.condition` / `func.return`）的 `memref.alloc`，以宿主顶层控制流节点为生命周期区间 `[topIdx, topIdx]` 自动打包进 `.bss` 静态工作区（循环体内多个非逃逸缓冲自动互斥，同时与循环前后的缓冲复用 `.bss` 槽位）。
+   - 升级 [AetherStaticMemoryPlan.cpp](../../src/midend/lib/Transforms/AetherStaticMemoryPlan.cpp)，扫描嵌套控制流区域中不逃逸（不流入 `scf.yield` / `scf.condition` / `func.return`）的 `memref.alloc`，以宿主顶层控制流节点为生命周期区间 `[topIdx, topIdx]` 自动打包进 `.bss` 静态工作区（循环体内多个非逃逸缓冲自动互斥，同时与循环前后的缓冲复用 `.bss` 槽位）。
    - 在真实 `Mamba-130M` Layer-0（8 步 `aether.while` 递推）中，该增强直接将动态 `memref.alloc` 由 **`16` 降至 `6`（-62.5%）**、运行期堆 `malloc` 由 **`132` 降至 `51`（-61.4%）**，且 `.bss` 工作区保持 `258.0 KB` 未增长 1 字节！
 
 ### 2.2 一键复现与双后端实测数据（RISC-V 64-bit + RVV 1.0 + 3 档 NPU DSE）
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python -B midend-riscv/benchmark_moe_and_ssm_riscv_npu.py
+  /home/kaikai/work/venv-ta/bin/python -B benchmarks/riscv/benchmark_moe_and_ssm_riscv_npu.py
 ```
 
 | 真实模型与核心原语 | RISC-V ELF 实测（`qemu-riscv64`） | 数值精度 vs PyTorch Golden | RVV 1.0 指令 | 3 档 NPU 命令流 DSE（@1 GHz） |

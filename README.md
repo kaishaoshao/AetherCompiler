@@ -64,6 +64,6 @@ ctest --test-dir build --output-on-failure
 - 总体架构与三层契约：[docs/architecture/overview.md](docs/architecture/overview.md)
 - 中端技术文档与源码精讲：[docs/midend/README.md](docs/midend/README.md) · [Ch40 中端 Pass 源码导读](docs/tutorials/02-midend/ch40-midend-passes-source-walkthrough.md)
 - 后端技术文档与源码精讲：[docs/backends/README.md](docs/backends/README.md) · [CUDA NVPTX 后端](docs/backends/cuda_nvptx.md) · [Ch41 CUDA 融合与自动代码生成](docs/tutorials/03-backends/ch41-cuda-outlining-fusion-and-auto-codegen.md)
-- C99 运行时与 Serving：[docs/runtime/README.md](docs/runtime/README.md)
+- C99 运行时与 Serving：[docs/src/runtime/README.md](docs/src/runtime/README.md)
 - 完整 4 阶段教程索引：[docs/tutorials/README.md](docs/tutorials/README.md)
 - 基准评测指南：[benchmarks/README.md](benchmarks/README.md)

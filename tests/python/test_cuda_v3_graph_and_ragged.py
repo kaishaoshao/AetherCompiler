@@ -144,7 +144,7 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
         check=True,
     )
     ptx = ptx_out.read_text(encoding="utf-8")
-    assert ptx.count(".visible .entry ") == 48
+    assert ptx.count(".visible .entry ") == 49
     for sym in (
         "aether_ptx_mlir_paged_attention_bf16_gqa128",
         "aether_ptx_gemm_fp8_mma_m64n32_f32in",
@@ -157,6 +157,7 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
         "aether_ptx_reduce_argmax_f32_i32",
         "aether_ptx_grouped_gemm_f32",
         "aether_ptx_grouped_gemv_bf16_f32",
+        "aether_ptx_grouped_fp8_e4m3_mma_b128",
     ):
         assert sym in ptx, f"Missing Blackwell B=64 / MoE optimized kernel {sym}"
     # Verify ZERO local stack frame spills across all 42 PTX 8.5 kernels

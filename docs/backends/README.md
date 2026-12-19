@@ -4,7 +4,7 @@ AetherCompiler 采用**插件化、物理隔离的多后端架构**。所有后�
 
 ## 五大后端技术全景对比
 
-| 后端 | 注册名 | C++ MLIR Pass 库 (`compiler/lib/Backends/`) | 底层目标代码 / 指令集 | 交付产物与运行时 | 详细技术手册 |
+| 后端 | 注册名 | C++ MLIR Pass 库 (`src/backends/`) | 底层目标代码 / 指令集 | 交付产物与运行时 | 详细技术手册 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **NVIDIA CUDA** | `cuda` | `CUDA/` (`AetherOutlineCUDAKernels`, `CUDAPatternMatchers`, `CUDAHorizontalFusion`) | **PTX 8.5**（Driver JIT → `sm_80..sm_120` Blackwell SASS） | 单一动态 `.so` (`T=?, B=?`) + 48 个零 Spill PTX 内核（含稀疏 3D MoE `grouped_matmul`）+ Shape-Bucketed CUDA Graph | [cuda_nvptx.md](cuda_nvptx.md) |
 | **RISC-V 64-bit** | `riscv_gc`, `riscv_gcv` | `RISCV/` (`AetherOutlineMicrokernel`) | **RV64GC** / **RVV 1.0** (`VLEN=256`, `4×16` 手写微核) | 零依赖裸机静态 ELF + Linux `clone()` 多核线程池 + QEMU 8.2.2 运行器 | [riscv_rvv.md](riscv_rvv.md) |

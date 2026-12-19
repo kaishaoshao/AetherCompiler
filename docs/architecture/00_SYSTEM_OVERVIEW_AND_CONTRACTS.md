@@ -9,7 +9,7 @@ AetherCompiler 采用面向未知/多代 AI 芯片（GPU / CPU / 自研 NPU）�
                        │
                        ▼
   ┌────────────────────────────────────────────────────────┐
-  │  Layer 1: Frontend (`python/aether/` + `compiler/`)    │
+  │  Layer 1: Frontend (`src/frontend/python/aether/` + `compiler/`)    │
   │  aether_r -> aether (L1 语义) + aether_sh (多卡切分)   │
   │  水平 GEMM 融合 · 量化转置折叠 · 约束化简 · AMP        │
   └──────────────────────────┬─────────────────────────────┘
@@ -18,7 +18,7 @@ AetherCompiler 采用面向未知/多代 AI 芯片（GPU / CPU / 自研 NPU）�
                              ▼
   ┌────────────────────────────────────────────────────────┐
   │  Layer 2: Hardware-Parameterized Midend                │
-  │  (`compiler/lib/Midend/` + `midend/run_midend.py`)     │
+  │  (`src/midend/lib/` + `midend/run_midend.py`)     │
   │  + External TargetProfile (`src/midend/profiles/{cpu,gpu,npu,virtual_npu}/`)   │
   │  AetherToLinalg -> Fuse -> MinPeak -> Tile ->          │
   │  One-Shot Bufferize -> StaticMemPlan -> DMAStaging     │
@@ -48,17 +48,17 @@ AetherCompiler 采用面向未知/多代 AI 芯片（GPU / CPU / 自研 NPU）�
 由 [`tests/python/test_architecture_layering.py`](../../tests/python/test_architecture_layering.py) 在每次构建中强制执行：
 
 1. **C++ 单向依赖规则**：
-   - `compiler/lib/Dialect/` 与 `compiler/lib/Transforms/` **禁止** `#include` `aether/Midend/` 或 `aether/Backends/`；
-   - `compiler/lib/Midend/` **禁止** `#include` `aether/Backends/`；
-   - `compiler/lib/Backends/{CUDA,RISCV,NPU}/` 彼此**禁止**交叉 `#include`，仅单向依赖 `AetherMidend`；
+   - `src/frontend/lib/Dialect/` 与 `src/frontend/lib/Transforms/` **禁止** `#include` `aether/Midend/` 或 `aether/Backends/`；
+   - `src/midend/lib/` **禁止** `#include` `aether/Backends/`；
+   - `src/backends/{CUDA,RISCV,NPU}/` 彼此**禁止**交叉 `#include`，仅单向依赖 `AetherMidend`；
    - 支持 `-DAETHER_ENABLE_BACKEND_{CUDA,RISCV,NPU}=OFF` 独立裁剪（Midend-Only 门禁验证 `39/39` 全绿）。
 2. **Python 隔离与插件化**：
    - `backends/<target>/` 禁止 import `aether.models` / `aether.nn` / `aether.graph` / `aether.interpreter` 及任何兄弟后端；
-   - `python/aether/cli.py` 仅通过 `backends/registry.py` 懒加载分发，不硬编码后端实现；
+   - `src/frontend/python/aether/cli.py` 仅通过 `backends/registry.py` 懒加载分发，不硬编码后端实现；
    - `aether.nn` 禁止循环依赖 `aether.models`。
 3. **代码规模与纯洁度红线**：
    - `backends/` 目录严禁存放 demo/benchmark 脚本（统一收口于 `examples/` 与 `benchmarks/`）；
-   - `backends/cuda/runtime/` 仅保留纯编译器运行时，严禁混入测试微基准夹具；
+   - `src/backends/cuda/runtime/` 仅保留纯编译器运行时，严禁混入测试微基准夹具；
    - 单文件行数受硬预算约束（Midend/CUDA Runtime `<= 1250` 行，CUDA Backend Pass `<= 800` 行）。
 
 ## 3. LLVM 风格多层级目录结构
@@ -85,7 +85,7 @@ AetherCompiler/
 │   ├── tools/
 │   └── tests/
 ├── src/midend/profiles/{cpu,gpu,npu,virtual_npu}/            # 外部硬件 TargetProfile JSON 配置库
-├── python/aether/                    # Modular/MAX 风格前端 SDK & CLI
+├── src/frontend/python/aether/                    # Modular/MAX 风格前端 SDK & CLI
 ├── midend/                           # 独立中端驱动（契约 #1 -> 契约 #2）
 ├── backends/                         # 五大纯可插拔后端 + registry.py
 ├── benchmarks/{cuda,riscv,npu_sim}/  # 独立性能基准与 DSE 套件

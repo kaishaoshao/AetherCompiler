@@ -10,8 +10,8 @@
 | **后端总览 (`Backends`)** | [backends/README.md](backends/README.md) | 五大可插拔后端对比、CMake 物理裁剪、零改代码扩展自定义 NPU 指南 |
 | ↳ **NVIDIA CUDA / NVPTX** | [backends/cuda_nvptx.md](backends/cuda_nvptx.md) | C++ CUDA Outlining + 水平融合、37 个零溢出 PTX 8.5 内核、单一动态 `.so` + Shape-Bucketed CUDA Graph、Blackwell 实测 |
 | ↳ **RISC-V RV64GC / RVV 1.0** | [backends/riscv_rvv.md](backends/riscv_rvv.md) | RVV 微核 Outlining、手写 RVV 1.0 `4×16` 微核、裸机多核 `clone()` 静态 ELF 与 QEMU 8.2.2 验证 |
-| ↳ **x86_64 LLVM CPU** | [backends/x86_cpu.md](backends/x86_cpu.md) | MLIR → LLVM-19 AVX2 原生 `.so` 编译链路与 `_mlir_ciface_*` 统一 ABI |
+| ↳ **x86_64 LLVM CPU** | [src/backends/x86.md](src/backends/x86.md) | MLIR → LLVM-19 AVX2 原生 `.so` 编译链路与 `_mlir_ciface_*` 统一 ABI |
 | ↳ **自研 NPU (ISA + Sim)** | [backends/npu_isa_and_sim.md](backends/npu_isa_and_sim.md) | 64-bit `AetherNPU-64 v1.0` 指令集 & 比特级 ISS + 多引擎命令流 / Multi-Core NoC 周期精确仿真器 |
-| **商业运行时 (`Runtime`)** | [runtime/README.md](runtime/README.md) | 纯 C99 `libaether_rt.a`、`.aetherw` 零拷贝 mmap、Paged KV Cache、Continuous Batching 服务引擎与 OpenAI SSE 接口 |
+| **商业运行时 (`Runtime`)** | [src/runtime/README.md](src/runtime/README.md) | 纯 C99 `libaether_rt.a`、`.aetherw` 零拷贝 mmap、Paged KV Cache、Continuous Batching 服务引擎与 OpenAI SSE 接口 |
 
 > 另请参阅：逐行代码实战教程 [tutorials/README.md](../tutorials/README.md)（`Ch00` ~ `Ch39`）与独立性能基准套件 [benchmarks/README.md](../benchmarks/README.md)。

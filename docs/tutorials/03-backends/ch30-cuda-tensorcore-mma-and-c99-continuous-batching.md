@@ -2,7 +2,7 @@
 
 > **本章核心成果（路线 A + 路线 C 双线收官）**：
 > 1. **路线 A · NVIDIA GPU 后端 v2（零 `nvcc` Tensor Core + 全算子 GPU 化 + 常驻权重缓存）**：
->    - 在 [`backends/cuda/runtime/aether_cuda_kernels.c`](../../backends/cuda/runtime/aether_cuda_kernels.c) 中用纯 LLVM-19 NVPTX64 产出 **4,373 行 PTX 8.5（8 大核函数，`ptxas -arch=sm_120` 实测全部 `0 bytes register spill`！）**：
+>    - 在 [`src/backends/cuda/runtime/aether_cuda_kernels.c`](../../src/backends/cuda/runtime/aether_cuda_kernels.c) 中用纯 LLVM-19 NVPTX64 产出 **4,373 行 PTX 8.5（8 大核函数，`ptxas -arch=sm_120` 实测全部 `0 bytes register spill`！）**：
 >      - **原生 Tensor Core TF32 MMA（`aether_ptx_gemm_tf32_mma`）**：32 条展开 `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`（`AETHER_CUDA_MMA=1` 零重编译切换）。
 >      - **4×4 寄存器分块 IEEE-754 FP32 & 零物化 FP8 B128 GEMM**：共享内存读流量直降 `4×`。
 >      - **全图算子 GPU 化**：Warp-Shuffle `RMSNorm` / `Softmax`、融合 `SwiGLU` / `SiLU`、共享内存 Online-Softmax **`GPU FlashAttention (Br=32, Bc=32)`**，配合内容指纹常驻权重缓存（`AETHER_CUDA_WEIGHT_CACHE=1`）与 `fill(0)` 融合（`@aether_cuda_gemm_f32_zero`）。
@@ -10,8 +10,8 @@
 >      - **RTX PRO 6000 96 GB (`sm_120`)**：`GEMM 4096³` Tensor Core 含 128 MB PCIe 拷贝达 **`9.25 TFLOPS`（`14.86 ms`, `21,433×` 加速）**；FP8 B128 暴涨至 **`4.06 TFLOPS`（`0.530 ms`）**；全图 `RMSNorm+3×GEMM+SwiGLU+Softmax` **`1.055 ms`（`2,400×`）**；GPU FlashAttention `H=8,S=512,D=64` **`1.822 ms`（`115.8×`）**，全数 **`CosSim = 1.0000000`**！
 >      - **RTX 5060 Ti 16 GB (`sm_120`)**：`GEMM 4096³` **`4.83 TFLOPS`（`10,026×`）**，FP8 B128 **`2.54 TFLOPS`（较 v1 提升 `3.07×`）**，全图 Block **`1.406 ms`（`1,741.6×`）**。
 > 2. **路线 C · 零 Python 纯 C99 Paged KV + Continuous Batching 推理服务引擎（`libaether_rt.a` + `aether-serve`）**：
->    - 在 [`runtime/include/aether/serving.h`](../../runtime/include/aether/serving.h) 与 [`runtime/src/aether_serving.c`](../../runtime/src/aether_serving.c) 中零依赖实现 O(1) 空闲栈 Paged KV 内存池、CoW 前缀共享（`refcounts`）、GQA PagedAttention、投机解码回滚（Speculative Rollback）与 KV 水位抢占/恢复调度器。
->    - **同一个纯 C99 二进制 `build/runtime/aether-serve` 零代码改动透明横跨三大真实硬件后端**：在 `x86_cpu`、4 核 `riscv_gcv` RVV 1.0 与 **RTX 5060 Ti Blackwell GPU** 上执行完全相同的 4 请求混部 Continuous Batching + 投机回滚，全部产出 **6 位小数比特级一致校验和 `checksum = -0.000433`、`kv_leaked = 0`**！
+>    - 在 [`src/runtime/include/aether/serving.h`](../../src/runtime/include/aether/serving.h) 与 [`src/runtime/lib/Serving/aether_serving.c`](../../src/runtime/lib/Serving/aether_serving.c) 中零依赖实现 O(1) 空闲栈 Paged KV 内存池、CoW 前缀共享（`refcounts`）、GQA PagedAttention、投机解码回滚（Speculative Rollback）与 KV 水位抢占/恢复调度器。
+>    - **同一个纯 C99 二进制 `build/build/bin/aether-serve` 零代码改动透明横跨三大真实硬件后端**：在 `x86_cpu`、4 核 `riscv_gcv` RVV 1.0 与 **RTX 5060 Ti Blackwell GPU** 上执行完全相同的 4 请求混部 Continuous Batching + 投机回滚，全部产出 **6 位小数比特级一致校验和 `checksum = -0.000433`、`kv_leaked = 0`**！
 
 ---
 
@@ -20,8 +20,8 @@
 ### 1.1 中端硬件无关语义提示 + 后端全算子外提（保持三层物理隔离）
 
 为在不破坏中端契约 #2（`.mid.mlir`）硬件无关性的前提下实现全图 GPU 化：
-- [`compiler/lib/Midend/AetherToLinalg.cpp`](../../compiler/lib/Midend/AetherToLinalg.cpp) 仅在标准 `linalg.generic` / `scf.for` 上附加硬件无关的语义属性 `aether.semantic_op = "rms_norm" | "softmax" | "flash_attention"`（不含任何后端符号，x86 / RISC-V / NPU 后端可完全忽略或按需消费）。
-- [`compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp`](../../compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp) 消费契约 #2，将 7 类算子全量外提至 GPU，并自动完成两类关键死代码清理：
+- [`src/midend/lib/Conversion/AetherToLinalg.cpp`](../../src/midend/lib/Conversion/AetherToLinalg.cpp) 仅在标准 `linalg.generic` / `scf.for` 上附加硬件无关的语义属性 `aether.semantic_op = "rms_norm" | "softmax" | "flash_attention"`（不含任何后端符号，x86 / RISC-V / NPU 后端可完全忽略或按需消费）。
+- [`src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp`](../../src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp) 消费契约 #2，将 7 类算子全量外提至 GPU，并自动完成两类关键死代码清理：
   1. **`linalg.fill(0.0, C)` + `linalg.matmul` 融合**：擦除 Host CPU 清零循环，直接下发 `@aether_cuda_gemm_f32_zero`（运行时跳过 `HtoD(C)` 拷贝！）。
   2. **多阶段归约消除**：外提 `RMSNorm` / `Softmax` 后自动通过 `eraseDeadWritersOf()` 擦除 `sumSq` / `maxVals` / `sumVals` 中间缓冲写入循环。
 
@@ -67,7 +67,7 @@ __asm__ volatile(
                        │
          aether_engine_submit / step / rollback / share_prefix
                        ▼
-  [runtime/src/aether_serving.c]
+  [src/runtime/lib/Serving/aether_serving.c]
     ├─ Paged KV Pool (aether_kv_pool_t): 启动一次性 64B 对齐预分配 K/V Slab
     │    ├─ O(1) 空闲栈分配/回收 (free_stack) + 块引用计数 (refcounts -> 前缀共享)
     │    ├─ Speculative Decoding Rollback: 裁剪 seq_len 并立即归还尾部物理 KV 块
@@ -83,7 +83,7 @@ __asm__ volatile(
 
 ### 2.2 一份纯 C99 二进制横跨三大真实硬件后端实测（`aether-serve`）
 
-编译同一份 `serving_rmsnorm_swiglu.aetherbc` 为 3 个后端部署包，直接用 `build/runtime/aether-serve` 跑 4 并发请求 + 第 1 步投机回滚（`rollbacks=1`）：
+编译同一份 `serving_rmsnorm_swiglu.aetherbc` 为 3 个后端部署包，直接用 `build/build/bin/aether-serve` 跑 4 并发请求 + 第 1 步投机回滚（`rollbacks=1`）：
 
 | 运行后端（同一纯 C99 `aether-serve` 二进制） | 并发完成 | 混部步数（含 Prefill+Decode 同批） | 投机回滚 | KV 块泄漏 | 4 请求汇总校验和 (`checksum`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -105,5 +105,5 @@ ctest --test-dir build --output-on-failure
 .venv/bin/python -B -m pytest tests/python/test_cuda_nvptx_backend.py tests/python/test_c_serving_multi_backend.py -v
 
 # 3. 启用 Blackwell Tensor Core TF32 MMA 模式（零重编译环境变量切换）
-AETHER_CUDA_MMA=1 AETHER_CUDA_WEIGHT_CACHE=1 ./build/runtime/aether-serve /path/to/pkg_cuda/aether_package.json
+AETHER_CUDA_MMA=1 AETHER_CUDA_WEIGHT_CACHE=1 ./build/build/bin/aether-serve /path/to/pkg_cuda/aether_package.json
 ```

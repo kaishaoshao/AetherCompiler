@@ -3,9 +3,9 @@
 > **状态标记**：`[已验证]`（已通过 `tests/python/test_ab_realization_onnx_whisper.py` 全部 3 项端到端与多 Batch 动态形状数值对拍测试）
 > **前置要求**：完成 [第 5 章 · 小节 02](../ch05-real-models/02-deepseek-moe-and-torch-export.md)
 > **本节源码文件**：
-> - `python/aether/graph/dim.py`（结合律常量合并与递归 `floordiv` 符号消元）
-> - `python/aether/tensor/realization.py`（Modular MAX 风格 `Eager / Lazy / GraphCompile` 三态统一 `Tensor`）
-> - `python/aether/importers/onnx_importer.py`（`ONNX → aether_r → aether` 导入器 + 商业覆盖率分析门禁）
+> - `src/frontend/python/aether/graph/dim.py`（结合律常量合并与递归 `floordiv` 符号消元）
+> - `src/frontend/python/aether/tensor/realization.py`（Modular MAX 风格 `Eager / Lazy / GraphCompile` 三态统一 `Tensor`）
+> - `src/frontend/python/aether/importers/onnx_importer.py`（`ONNX → aether_r → aether` 导入器 + 商业覆盖率分析门禁）
 
 ---
 
@@ -25,7 +25,7 @@
 
 ---
 
-## Step 1：先补齐符号维度代数的两把关键利器（`python/aether/graph/dim.py`）
+## Step 1：先补齐符号维度代数的两把关键利器（`src/frontend/python/aether/graph/dim.py`）
 
 ### 为什么 ONNX `Conv2d → Reshape([0, -1]) → Gemm` 会击穿朴素符号代数？
 
@@ -41,12 +41,12 @@
    ValueError: matmul contraction dim mismatch: floordiv(mul(mul(mul(batch, 4), 6), 6), batch) vs 144
    ```
 
-### 完整实现：`python/aether/graph/dim.py`（结合律合并 + 递归公因子消元）
+### 完整实现：`src/frontend/python/aether/graph/dim.py`（结合律合并 + 递归公因子消元）
 
-我们在 `python/aether/graph/dim.py`（以及 C++ 侧 `compiler/lib/Dialect/AetherSH/AetherSHDialect.cpp` 同步镜像）加入两段规范化规则：
+我们在 `src/frontend/python/aether/graph/dim.py`（以及 C++ 侧 `src/frontend/lib/Dialect/AetherSH/AetherSHDialect.cpp` 同步镜像）加入两段规范化规则：
 
 ```python
-# python/aether/graph/dim.py（核心新增部分 + 完整 canonical 逻辑）
+# src/frontend/python/aether/graph/dim.py（核心新增部分 + 完整 canonical 逻辑）
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -107,13 +107,13 @@ def _try_cancel_factor(expr: Dim, divisor: Dim) -> Optional[Dim]:
 
 > **工程难点解析**：
 > - `mul(mul(x, c1), y) -> mul(mul(x, y), c1)` 这一行非常精妙：当出现 `batch * 4 * seq * 6` 时，常量因子 `4` 自动冒泡到最右侧，接着遇到 `6` 直接合并成 `24`，结果恒定为 `mul(mul(batch, seq), 24)`！
-> - 我们同步把完全相同的 `tryCancelFactor` 与结合律合并写进了 C++ `compiler/lib/Dialect/AetherSH/AetherSHDialect.cpp` 的 `ExprDimAttr::getCanonical`，保证 Python SDK 与 C++ MLIR 方言拥有**100% 一致的符号代数语义**。
+> - 我们同步把完全相同的 `tryCancelFactor` 与结合律合并写进了 C++ `src/frontend/lib/Dialect/AetherSH/AetherSHDialect.cpp` 的 `ExprDimAttr::getCanonical`，保证 Python SDK 与 C++ MLIR 方言拥有**100% 一致的符号代数语义**。
 
 ---
 
-## Step 2：实现 Modular MAX 风格三态执行上下文（`python/aether/tensor/realization.py`）
+## Step 2：实现 Modular MAX 风格三态执行上下文（`src/frontend/python/aether/tensor/realization.py`）
 
-把下面的**完整零省略代码**写入 `python/aether/tensor/realization.py`：
+把下面的**完整零省略代码**写入 `src/frontend/python/aether/tensor/realization.py`：
 
 ```python
 """Modular MAX-style RealizationContext (Eager / Lazy / GraphCompile unified execution).
@@ -337,9 +337,9 @@ def compile_tensor_fn(
 
 ---
 
-## Step 3：实现 `ONNX (Opset 14-21)` 覆盖率诊断器与导入器（`python/aether/importers/onnx_importer.py`）
+## Step 3：实现 `ONNX (Opset 14-21)` 覆盖率诊断器与导入器（`src/frontend/python/aether/importers/onnx_importer.py`）
 
-把下面的**完整零省略代码**写入 `python/aether/importers/onnx_importer.py`：
+把下面的**完整零省略代码**写入 `src/frontend/python/aether/importers/onnx_importer.py`：
 
 ```python
 """Layer 6 Importer: ONNX (Opset 14-21) -> `aether_r` -> `aether` + Coverage Analyzer."""

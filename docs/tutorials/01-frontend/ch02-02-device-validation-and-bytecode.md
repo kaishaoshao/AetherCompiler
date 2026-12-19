@@ -14,12 +14,12 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `compiler/lib/Transforms/ValidateDevices.cpp` | 逻辑设备一致性检查 Pass。 |
-| `compiler/lib/Transforms/FrontendPipeline.cpp` | 编排并注册 `--aether-frontend-pipeline`。 |
-| `compiler/lib/Contract/Bytecode.cpp` | `.aetherbc` 读写与确定性 SHA-256 指纹。 |
-| `compiler/tools/aether-opt/aether-opt.cpp` | 前端独立优化器 CLI 入口。 |
+| `src/frontend/lib/Transforms/ValidateDevices.cpp` | 逻辑设备一致性检查 Pass。 |
+| `src/frontend/lib/Transforms/FrontendPipeline.cpp` | 编排并注册 `--aether-frontend-pipeline`。 |
+| `src/frontend/lib/Contract/Bytecode.cpp` | `.aetherbc` 读写与确定性 SHA-256 指纹。 |
+| `src/tools/aether-opt/aether-opt.cpp` | 前端独立优化器 CLI 入口。 |
 
-### A. 跨设备门禁：`compiler/lib/Transforms/ValidateDevices.cpp`
+### A. 跨设备门禁：`src/frontend/lib/Transforms/ValidateDevices.cpp`
 
 ```cpp
 #include "aether/Transforms/Passes.h"
@@ -86,7 +86,7 @@ struct ValidateDevicesPass
 } // namespace
 ```
 
-### B. 流水线组装：`compiler/lib/Transforms/FrontendPipeline.cpp`
+### B. 流水线组装：`src/frontend/lib/Transforms/FrontendPipeline.cpp`
 
 ```cpp
 #include "aether/Transforms/Passes.h"
@@ -125,7 +125,7 @@ void registerFrontendPasses() {
 } // namespace aether
 ```
 
-### C. `.aetherbc` 字节码与 SHA-256 指纹：`compiler/lib/Contract/Bytecode.cpp`
+### C. `.aetherbc` 字节码与 SHA-256 指纹：`src/frontend/lib/Contract/Bytecode.cpp`
 
 ```cpp
 #include "aether/Contract/Bytecode.h"
@@ -170,7 +170,7 @@ FailureOr<std::string> computeContentDigest(ModuleOp module) {
 } // namespace aether::contract
 ```
 
-### D. 命令行入口：`compiler/tools/aether-opt/aether-opt.cpp`
+### D. 命令行入口：`src/tools/aether-opt/aether-opt.cpp`
 
 ```cpp
 int main(int argc, char **argv) {

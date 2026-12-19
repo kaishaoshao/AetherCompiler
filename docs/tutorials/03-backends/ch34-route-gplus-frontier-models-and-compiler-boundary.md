@@ -1,7 +1,7 @@
 # 第 34 章：路线 G+（`m64` 零填充 MMA + 原生 BF16 KV + MLIR 编译期融合）、2026 前沿超大模型实测与「我们现在是在做一个编译器吗？」深度拷问
 
 > **本章核心成果**：
-> 1. **诚实回答架构灵魂拷问——“现在是在做一个编译器吗？”**：清晰划定 **AetherCompiler 真正编译器主干**（MLIR Pass 自动图融合/降级）与 **C99 基准跑分 Harness** 的边界，并在 [`AetherOutlineCUDAKernels.cpp`](../../compiler/lib/Backends/CUDA/AetherOutlineCUDAKernels.cpp) 落地真正的 **MLIR 编译期水平融合 Pass**（`fuse-horizontal-mlp` 自动把 `Gate + Up + SwiGLU` 融合为 `@aether_cuda_fused_gate_up_swiglu_f32`，`fuse-add-rmsnorm` 自动把 `Residual Add + RMSNorm` 融合为 `@aether_cuda_add_rmsnorm_f32`，且遵守 InferGen §7.1 活边界保护！）。
+> 1. **诚实回答架构灵魂拷问——“现在是在做一个编译器吗？”**：清晰划定 **AetherCompiler 真正编译器主干**（MLIR Pass 自动图融合/降级）与 **C99 基准跑分 Harness** 的边界，并在 [`AetherOutlineCUDAKernels.cpp`](../../src/backends/cuda/lib/AetherOutlineCUDAKernels.cpp) 落地真正的 **MLIR 编译期水平融合 Pass**（`fuse-horizontal-mlp` 自动把 `Gate + Up + SwiGLU` 融合为 `@aether_cuda_fused_gate_up_swiglu_f32`，`fuse-add-rmsnorm` 自动把 `Residual Add + RMSNorm` 融合为 `@aether_cuda_add_rmsnorm_f32`，且遵守 InferGen §7.1 活边界保护！）。
 > 2. **2026 四大前沿超大模型真实 Safetensors 权重实机全通（RTX PRO 6000 96 GB）**：
 >    - **`DeepSeek-V4-Flash-0731` (156 GB)** 真实 FP8 E4M3FN Block-128 + UE8M0 权重（`wo_a [8192×4096]`、`wo_b [4096×8192]`）：`M=1` **`682.1 GB/s`**、`M=128` **`104.6 TFLOPS`**，**`CosSim = 1.0000000, max_err = 1.19e-07`**！
 >    - **`DeepSeek-V4.1-Flash-1017` (476 GB)** 384 专家 MoE Router 真实权重：`633.5 GB/s`, **`CosSim = 1.0000000`**！
@@ -19,11 +19,11 @@
 
 | 代码层次 | 所属文件 | 属于编译器还是推理引擎？ | 诚实评估 |
 | :--- | :--- | :---: | :--- |
-| **前端 + 自动增量综合 + 状态契约** | `python/aether/`（含 `incremental/`）、`AetherDialect` | **100% 编译器** | 将任意训练态模型降级为 Contract #1 (`.aetherbc`) + `state_contract.json`，零模型硬编码 |
-| **中端硬件无关优化** | `compiler/lib/Transforms/`、`midend/` | **100% 编译器** | 算子融合、FP8 反量化融合、FlashAttention 瓦片化、静态双层内存规划 → Contract #2 (`.mid.mlir`) |
-| **多后端 MLIR 提纲与代码生成** | `compiler/lib/Backends/{RISCV,NPU,CUDA}/`、`backends/` | **100% 编译器** | 从 `.mid.mlir` 自动识别并提纲为 x86 / RVV 1.0 / NVPTX64 PTX 8.5 / NPU DSE；本章更在 `AetherOutlineCUDAKernels.cpp` 补齐了 **MLIR 编译期 `Gate+Up+SwiGLU` 水平融合与 `Add+RMSNorm` 融合**！ |
-| **通用 C99 运行时与状态调度器** | `runtime/src/aether_runtime.c`、`aether_serving.c` | **编译器的 Thin Runtime**（类似 Modular MAX Runtime / IREE HAL） | 只看 `aether_package.json` + `state_contract.json`，对模型拓扑零硬编码 |
-| **路线 G 的 `aether_cuda_llm_*`** | `backends/cuda/runtime/cuda_driver_rt.c` 末尾 | **⚠️ 诚实承认：这是手写层循环的基准 Harness，不是编译器生成！** | 它把 `RMSNorm→QKV→RoPE→Attn→FFN` 写死在 C 循环里，用于快速验证 32B/70B 核函数上限；**真正商业化编译器必须像 `AetherOutlineCUDAKernels.cpp` 那样由 MLIR Pass 自动把 `.aetherbc` 编译出整段图，而不是靠 C 手写层循环！** |
+| **前端 + 自动增量综合 + 状态契约** | `src/frontend/python/aether/`（含 `incremental/`）、`AetherDialect` | **100% 编译器** | 将任意训练态模型降级为 Contract #1 (`.aetherbc`) + `state_contract.json`，零模型硬编码 |
+| **中端硬件无关优化** | `src/frontend/lib/Transforms/`、`midend/` | **100% 编译器** | 算子融合、FP8 反量化融合、FlashAttention 瓦片化、静态双层内存规划 → Contract #2 (`.mid.mlir`) |
+| **多后端 MLIR 提纲与代码生成** | `src/backends/{RISCV,NPU,CUDA}/`、`backends/` | **100% 编译器** | 从 `.mid.mlir` 自动识别并提纲为 x86 / RVV 1.0 / NVPTX64 PTX 8.5 / NPU DSE；本章更在 `AetherOutlineCUDAKernels.cpp` 补齐了 **MLIR 编译期 `Gate+Up+SwiGLU` 水平融合与 `Add+RMSNorm` 融合**！ |
+| **通用 C99 运行时与状态调度器** | `src/runtime/lib/Core/aether_runtime.c`、`aether_serving.c` | **编译器的 Thin Runtime**（类似 Modular MAX Runtime / IREE HAL） | 只看 `aether_package.json` + `state_contract.json`，对模型拓扑零硬编码 |
+| **路线 G 的 `aether_cuda_llm_*`** | `src/backends/cuda/runtime/cuda_driver_rt.c` 末尾 | **⚠️ 诚实承认：这是手写层循环的基准 Harness，不是编译器生成！** | 它把 `RMSNorm→QKV→RoPE→Attn→FFN` 写死在 C 循环里，用于快速验证 32B/70B 核函数上限；**真正商业化编译器必须像 `AetherOutlineCUDAKernels.cpp` 那样由 MLIR Pass 自动把 `.aetherbc` 编译出整段图，而不是靠 C 手写层循环！** |
 
 > **后续硬铁律**：
 > 以后任何新优化（BF16 KV、水平 QKV/Gate+Up 融合、Add+RMSNorm 融合、FP8 Tensor Core MMA、NPU ISA），**第一落脚点必须是 MLIR 方言/Pass（让任意 `.aetherbc` 自动获得加速）**，而 `backends/*/runtime/` 仅提供**原子微核库（Microkernel Library）**——就像 Modular MAX 的 `Mojo Kernels` + `MLIR Graph Compiler` 一样，**编译器负责“图怎么拼、怎么融、内存怎么排”，微核库只负责“单核怎么吃满硬件”**！

@@ -18,10 +18,10 @@
 ### 核心痛点与设计原则
 当 `FoldExternalWeightTransposePass`（折掉 `transB=1`）与 `FuseHorizontalMatmulPass`（将共享激活的多个 `matmul` 水平合并为 1 次大 GEMM + `slice`）依次执行时，它们会派生出新的逻辑权重名（例如先 `w#transpose_1_0`，再 `fused::w1#transpose_1_0|w2#transpose_1_0`）。
 
-为了彻底打通「前端图优化 → 离线权重预打包 → NPU Runtime 加载」，我们在 `compiler/lib/Transforms/FrontendOptPasses.cpp` 中把每一步权重变换按拓扑顺序写入 `ModuleOp` 的标准 MLIR 属性 `aether.weight_plan`：
+为了彻底打通「前端图优化 → 离线权重预打包 → NPU Runtime 加载」，我们在 `src/frontend/lib/Transforms/FrontendOptPasses.cpp` 中把每一步权重变换按拓扑顺序写入 `ModuleOp` 的标准 MLIR 属性 `aether.weight_plan`：
 
 ```cpp
-// compiler/lib/Transforms/FrontendOptPasses.cpp
+// src/frontend/lib/Transforms/FrontendOptPasses.cpp
 static void appendWeightPlanEntry(ModuleOp module, DictionaryAttr entry) {
   if (!module) return;
   MLIRContext *ctx = module.getContext();
@@ -46,7 +46,7 @@ static void appendWeightPlanEntry(ModuleOp module, DictionaryAttr entry) {
 > - 因为 `aether.weight_plan` 是标准 MLIR `ArrayAttr<DictionaryAttr>`，它**天然随 `.aetherbc` 字节码无损序列化与反序列化**，无需维护旁路二进制协议！
 > - `FoldExternalWeightTransposePass` 在 `FuseHorizontalMatmulPass` 之前执行，因此 `aether.weight_plan` 自动形成拓扑 DAG（先 `transpose`，再 `concat`）。
 
-在 Python 侧，[packer.py](../../python/aether/weights/packer.py) 可直接从 `.aetherbc` 提取计划并对原始 SafeTensors/PyTorch/NumPy 权重执行离线打包：
+在 Python 侧，[packer.py](../../src/frontend/python/aether/weights/packer.py) 可直接从 `.aetherbc` 提取计划并对原始 SafeTensors/PyTorch/NumPy 权重执行离线打包：
 
 ```python
 from aether import apply_weight_plan, extract_weight_plan
@@ -74,7 +74,7 @@ packed_weights = apply_weight_plan(raw_weights, plan, drop_consumed=True)
 为了让前端与中后端能够独立升级而不破坏存量 `.aetherbc` 文件，我们在 `AetherDialect` 与 `AetherSHDialect` 中注册了标准的 `mlir::BytecodeDialectInterface`：
 
 ```cpp
-// compiler/lib/Dialect/Aether/AetherDialect.cpp
+// src/frontend/lib/Dialect/Aether/AetherDialect.cpp
 struct AetherDialectVersion : public DialectVersion {
   uint64_t majorVersion = 1;
   uint64_t minorVersion = 0;
@@ -117,11 +117,11 @@ struct AetherBytecodeInterface : public BytecodeDialectInterface {
 
 ## 13.3 工业导入器升级：`torch.export` 复合 `SymInt` AST 与 36 算子 ONNX 导入器
 
-1. **`torch.export` 复合 `SymInt` AST 递归映射**（[torch_export.py](../../python/aether/importers/torch_export.py)）：
+1. **`torch.export` 复合 `SymInt` AST 递归映射**（[torch_export.py](../../src/frontend/python/aether/importers/torch_export.py)）：
    - 过去直接对 `SymInt` 调用 `str(s)`，遇到 `x.reshape(b * 2, s // 2, d)` 会生成非法符号名字符串；
    - 现通过 `_sympy_to_dim(expr)` 递归解析 SymPy AST（`Add / Mul / FloorDiv / Mod / Min / Max / Symbol / Integer`），精确映射为 L0 `AlgebraicDim` / `#aether_sh.expr<...>`；
    - 同步在 `AetherTorchInterpreter._bind_symbols` 增加仿射反解（例如 `mul(s18, 2) == 8 → s18 = 4`），支持直接对 `torch.export.Dim` 派生维度做动态执行验证。
-2. **ONNX 导入器扩容至 36 个高频工业算子**（[onnx_importer.py](../../python/aether/importers/onnx_importer.py)）：
+2. **ONNX 导入器扩容至 36 个高频工业算子**（[onnx_importer.py](../../src/frontend/python/aether/importers/onnx_importer.py)）：
    - 新增 `Sigmoid / Silu / Tanh / Exp / Sqrt / Neg / Pow / Clip / Cast / ReduceMean / ReduceSum / Unsqueeze / Squeeze / Split / Identity / Dropout / Shape`，并自动前置调用 `onnx.shape_inference.infer_shapes`。
 
 ---
@@ -129,7 +129,7 @@ struct AetherBytecodeInterface : public BytecodeDialectInterface {
 ## 13.4 真单源直连 C++ MLIR-19 构图与 `aether.call` 子图模块化
 
 ### 1. 真单源直连构图（消除 Python IR → C++ 二次翻译）
-在 [graph.py](../../python/aether/graph/graph.py) 中，`Graph(..., native_direct=True)`（默认开启）在创建时即实例化 C++ `aether._core.GraphBuilder`。后续每次 `add_weight()` 和 `emit_op()` 通过共享单源分派表 `emit_op_to_native_builder()` 直接向 C++ `mlir::OpBuilder` 发射节点。
+在 [graph.py](../../src/frontend/python/aether/graph/graph.py) 中，`Graph(..., native_direct=True)`（默认开启）在创建时即实例化 C++ `aether._core.GraphBuilder`。后续每次 `add_weight()` 和 `emit_op()` 通过共享单源分派表 `emit_op_to_native_builder()` 直接向 C++ `mlir::OpBuilder` 发射节点。
 
 导出时，[aether_core.cpp](../../bindings/src/aether_core.cpp) 新增 `PyGraphBuilder::exportArtifact(...)`：
 

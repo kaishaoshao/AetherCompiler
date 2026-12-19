@@ -5,26 +5,26 @@
 本节采用**严格从底向上的 6 步动手顺序**，带你从零敲出完整的 Layer 5 & Layer 6 Python 前端 SDK。每一步都只依赖前一步的产物（严格遵守单向依赖 DAG），每一步写完都有对应的原理、避坑点和可运行验证：
 
 ```text
-Step 1: python/aether/dtype.py          (叶子：DType + 逻辑 DeviceRef)
+Step 1: src/frontend/python/aether/dtype.py          (叶子：DType + 逻辑 DeviceRef)
    │
-Step 2: python/aether/graph/dim.py      (镜像 L0 aether_sh：Static/Symbolic/Algebraic Dim + 符号广播)
+Step 2: src/frontend/python/aether/graph/dim.py      (镜像 L0 aether_sh：Static/Symbolic/Algebraic Dim + 符号广播)
    │
-Step 3: python/aether/graph/types.py    (镜像 L1：TensorType / BufferType / ChainType / Weight)
+Step 3: src/frontend/python/aether/graph/types.py    (镜像 L1：TensorType / BufferType / ChainType / Weight)
    │
-Step 4: python/aether/graph/graph.py    (构图上下文 Graph + ContextVar + 行号抓取 + 隐式 Chain 串联)
+Step 4: src/frontend/python/aether/graph/graph.py    (构图上下文 Graph + ContextVar + 行号抓取 + 隐式 Chain 串联)
    │
-Step 5: python/aether/graph/ops.py      (高层算子：全部优先发射 aether_r 复用统一合法化)
+Step 5: src/frontend/python/aether/graph/ops.py      (高层算子：全部优先发射 aether_r 复用统一合法化)
    │
-Step 6: python/aether/nn/module.py      (Module / CompiledModel / Embedding / RMSNorm / Linear)
+Step 6: src/frontend/python/aether/nn/module.py      (Module / CompiledModel / Embedding / RMSNorm / Linear)
 ```
 
 ---
 
-## Step 1：定义叶子类型 `python/aether/dtype.py`
+## Step 1：定义叶子类型 `src/frontend/python/aether/dtype.py`
 
 > **为什么从这里开始？** `DType` 和 `DeviceRef` 是整个 SDK 的最底层叶子，不依赖任何 MLIR 或 PyTorch 模块，这样无论是 `graph`、`weights`、`target` 还是 `interpreter` 都可以安全导入它，绝不产生循环依赖。
 
-新建文件 `python/aether/dtype.py`，完整写入以下代码：
+新建文件 `src/frontend/python/aether/dtype.py`，完整写入以下代码：
 
 ```python
 """Leaf data types and logical device references (Layer 5 leaf, zero upward deps)."""
@@ -90,11 +90,11 @@ class DeviceRef:
 
 ---
 
-## Step 2：实现符号维度代数 `python/aether/graph/dim.py`
+## Step 2：实现符号维度代数 `src/frontend/python/aether/graph/dim.py`
 
 > **难点与注意事项**：Python 侧的 `AlgebraicDim.canonical()` 必须与第 1.2 节 C++ `ExprDimAttr::getCanonical()` **保持 100% 相同的规范化规则**（常量折叠 + 交换律字典序排列 + 单位元/零元消除），否则 Python 侧判等为 `True` 的两个维度下沉到 C++ MLIR Verifier 时可能会报错！
 
-新建文件 `python/aether/graph/dim.py`，完整写入以下代码：
+新建文件 `src/frontend/python/aether/graph/dim.py`，完整写入以下代码：
 
 ```python
 """Symbolic dimension algebra mirroring Layer 0 `aether_sh`."""
@@ -269,9 +269,9 @@ def broadcast_shapes(lhs: tuple[Dim, ...], rhs: tuple[Dim, ...]) -> tuple[Dim, .
 
 ---
 
-## Step 3：实现类型描述符与图权分离 `Weight`（`python/aether/graph/types.py`）
+## Step 3：实现类型描述符与图权分离 `Weight`（`src/frontend/python/aether/graph/types.py`）
 
-新建文件 `python/aether/graph/types.py`：
+新建文件 `src/frontend/python/aether/graph/types.py`：
 
 ```python
 """Layer 1 mirrored Python type descriptors (TensorType, BufferType, ChainType, Weight)."""
@@ -376,14 +376,14 @@ class Weight:
 
 ---
 
-## Step 4：实现构图上下文 `Graph` 与隐式 Chain 串联（`python/aether/graph/graph.py`）
+## Step 4：实现构图上下文 `Graph` 与隐式 Chain 串联（`src/frontend/python/aether/graph/graph.py`）
 
 > **三大核心设计点**：
 > 1. 用 `ContextVar("CURRENT_GRAPH")` 替代全局变量，支持多线程/异步并发构图；
 > 2. `self.sym_params = sorted(sym_set)` 强制字典序排序，彻底防止 Python `PYTHONHASHSEED` 击穿 SHA-256 编译缓存；
 > 3. `emit_op(..., has_side_effect=True)` 自动把 `self._current_chain` 串入算子操作数末尾并用新返回的 `ChainValue` 覆盖，让用户代码零负担但 IR 副作用序 100% 严密。
 
-完整代码见 `python/aether/graph/graph.py`：
+完整代码见 `src/frontend/python/aether/graph/graph.py`：
 
 ```python
 from __future__ import annotations
@@ -434,7 +434,7 @@ def capture_user_loc() -> tuple[str, int]:
     """回溯调用栈，跳过 aether 内部模块帧，抓取第一帧用户源码文件与行号。"""
     for frame in inspect.stack()[2:]:
         norm = frame.filename.replace("\\", "/")
-        if "/python/aether/" not in norm and not norm.endswith("/aether/graph/ops.py"):
+        if "/src/frontend/python/aether/" not in norm and not norm.endswith("/aether/graph/ops.py"):
             return frame.filename, frame.lineno
     return "<unknown>", 0
 
@@ -572,11 +572,11 @@ class Graph:
 
 ---
 
-## Step 5：实现高层算子库 `python/aether/graph/ops.py`
+## Step 5：实现高层算子库 `src/frontend/python/aether/graph/ops.py`
 
 > **设计要点**：凡是可能出现隐式广播、负轴、`-1` 推导维的算子（`add`/`mul`/`matmul`/`reshape`/`transpose`），全部发射 **`aether_r.*`**，交由统一的前端流水线 `LegalizeRelaxedOps` 展开；其余无歧义算子直接发射 **`aether.*`**。
 
-完整写入 `python/aether/graph/ops.py`：
+完整写入 `src/frontend/python/aether/graph/ops.py`：
 
 ```python
 from __future__ import annotations
@@ -674,9 +674,9 @@ def custom(
 
 ---
 
-## Step 6：封装面向对象模块层 `python/aether/nn/module.py`
+## Step 6：封装面向对象模块层 `src/frontend/python/aether/nn/module.py`
 
-新建文件 `python/aether/nn/module.py`，让算法工程师用熟悉的 PyTorch 风格定义网络并一键 `.compile(...)`：
+新建文件 `src/frontend/python/aether/nn/module.py`，让算法工程师用熟悉的 PyTorch 风格定义网络并一键 `.compile(...)`：
 
 ```python
 from __future__ import annotations

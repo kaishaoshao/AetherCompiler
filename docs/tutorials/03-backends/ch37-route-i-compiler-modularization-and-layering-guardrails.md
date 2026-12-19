@@ -22,7 +22,7 @@
 
 ```text
 AetherCompiler/
-├── python/aether/              # L0-L3 前端（严格 DAG: cli -> models -> nn -> graph；cli 仅经由 backends.registry 调度）
+├── src/frontend/python/aether/              # L0-L3 前端（严格 DAG: cli -> models -> nn -> graph；cli 仅经由 backends.registry 调度）
 ├── compiler/
 │   ├── include/aether/         # Dialect / Transforms / Midend / Backends 头文件（严格无环 DAG）
 │   └── lib/

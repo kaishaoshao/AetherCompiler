@@ -38,7 +38,7 @@
 
 ### 2.1 零物化融合反量化矩阵乘（`AetherToLinalg.cpp`）
 
-位于 [AetherToLinalg.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherToLinalg.cpp) 的 `LowerFusedDequantMatmulOp`（`benefit = 10`）在 `--aether-to-linalg=fuse-dequant-matmul=true` 时匹配 `aether.matmul(%x, aether.quant.dequantize(%qw, %sc))`：
+位于 [AetherToLinalg.cpp](../../src/midend/lib/Conversion/AetherToLinalg.cpp) 的 `LowerFusedDequantMatmulOp`（`benefit = 10`）在 `--aether-to-linalg=fuse-dequant-matmul=true` 时匹配 `aether.matmul(%x, aether.quant.dequantize(%qw, %sc))`：
 
 1. **无分支位级 FP8 E4M3FN 解码（`decodeFP8E4M3FNToF32`）**：
    - 同时覆盖常规数与次正规数（subnormal），纯整数位运算 + `arith.bitcast` 构造 IEEE-754 FP32，零 `libm` 依赖、裸机与 NPU 均可执行。
@@ -53,7 +53,7 @@
 
 ### 2.2 `(M, K, N)` Broadcast-FMA 微核换序（`AetherLinalgTile.cpp`）
 
-位于 [AetherLinalgTile.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherLinalgTile.cpp) 的 `rewriteMatmulToMKNBroadcastFMA`：
+位于 [AetherLinalgTile.cpp](../../src/midend/lib/Transforms/AetherLinalgTile.cpp) 的 `rewriteMatmulToMKNBroadcastFMA`：
 
 - 相比“二次 `scf::tileUsingSCF(Kr=1)`”引入 16 倍 `memref.subview` 描述符开销（实测反而倒退 2.6x），本实现直接在 L1 分块内层将 `linalg.matmul` 原地改写为 `iterator_types = ["parallel", "reduction", "parallel"]` 的 `(M, K, N)` `linalg.generic`：
   - `A` 映射 `(m, k)`（内层 `n` 不变，广播至标量寄存器）
@@ -76,7 +76,7 @@ $$\tanh(x) = \operatorname{sign}(x)\cdot\frac{1 - e^{-2|x|}}{1 + e^{-2|x|}}$$
 ### 3.1 L0 符号上界传播与动态图零 `malloc`（`AetherToLinalg.cpp` + `AetherStaticMemoryPlan.cpp`）
 
 1. **前端 L0 契约下沉**：`AetherToLinalg.cpp` 扫描 `aether.assume %sym, ("le"|"eq"|"<="|"=="), %bound`，将上界字典写为 `aether.sym_upper_bounds = {seq_len = 16 : i64}`，同时将函数签名中每个符号维标注为 `aether.arg_sym_dims = ["0:0=seq_len"]`。
-2. **静态内存规划器符号追踪**：[AetherStaticMemoryPlan.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherStaticMemoryPlan.cpp) 的 `resolveUpperBound` 沿 `memref.dim` → `BlockArgument` / `memref.alloc` / `memref.view` / `scf.for` `initArgs` / `memref.subview` / `arith.addi` / `arith.muli` 溯源，计算每个动态 `memref.alloc(%d0, ...)` 的最大字节上界，将其打包进统一的 `.bss` 静态工作区，并改写为：
+2. **静态内存规划器符号追踪**：[AetherStaticMemoryPlan.cpp](../../src/midend/lib/Transforms/AetherStaticMemoryPlan.cpp) 的 `resolveUpperBound` 沿 `memref.dim` → `BlockArgument` / `memref.alloc` / `memref.view` / `scf.for` `initArgs` / `memref.subview` / `arith.addi` / `arith.muli` 溯源，计算每个动态 `memref.alloc(%d0, ...)` 的最大字节上界，将其打包进统一的 `.bss` 静态工作区，并改写为：
    ```mlir
    %view = memref.view %workspace[%byte_off][%d0] : memref<655360xi8> to memref<?x1024xf32>
    ```
@@ -84,7 +84,7 @@ $$\tanh(x) = \operatorname{sign}(x)\cdot\frac{1 - e^{-2|x|}}{1 + e^{-2|x|}}$$
 
 ### 3.2 片上 Tile DMA Staging 与 Ping-Pong 双缓冲分析（`AetherDMAStaging.cpp`）
 
-位于 [AetherDMAStaging.cpp](../../compiler/lib/Conversion/AetherToLinalg/AetherDMAStaging.cpp) 的 `--aether-dma-staging`：
+位于 [AetherDMAStaging.cpp](../../src/midend/lib/Transforms/AetherDMAStaging.cpp) 的 `--aether-dma-staging`：
 
 - 统一识别标准 `linalg.matmul` 与 `(M, K, N)` Broadcast-FMA `linalg.generic` 收缩算子；
 - 当开启 `materialize-copies=true` 时，为跨步片外 `memref.subview` 自动插入连续片上暂存缓冲（`memref.alloc` + `memref.copy` → 局部计算 → `memref.dealloc`），随后由 `--aether-static-memory-plan` 直接复用静态 SRAM 槽位（零堆分配）；
@@ -97,11 +97,11 @@ $$\tanh(x) = \operatorname{sign}(x)\cdot\frac{1 - e^{-2|x|}}{1 + e^{-2|x|}}$$
 
 ## 4. 5 大真实模型家族端到端实测数据（`qemu-riscv64` + `RVV 1.0` + NPU 256 KB）
 
-一键复现脚本：[midend-riscv/benchmark_multi_model_riscv.py](../../midend-riscv/benchmark_multi_model_riscv.py)
+一键复现脚本：[benchmarks/riscv/benchmark_multi_model_riscv.py](../../benchmarks/riscv/benchmark_multi_model_riscv.py)
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python -B midend-riscv/benchmark_multi_model_riscv.py
+  /home/kaikai/work/venv-ta/bin/python -B benchmarks/riscv/benchmark_multi_model_riscv.py
 ```
 
 实测结果汇总（全系 5 模型 **`CosSim = 1.000000`**，全部 **`0` 次模型 `malloc`**）：

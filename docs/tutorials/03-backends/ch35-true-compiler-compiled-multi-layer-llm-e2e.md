@@ -51,11 +51,11 @@ if (singleSeq)  { qiLoop->setAttr("aether.semantic_op", ...); }
 
 ### 3. 28 核零 `nvcc` PTX 8.5 核套件 + 硬件 FP8 GEMV/MMA 自动路由
 
-在 `backends/cuda/runtime/aether_cuda_kernels.c` 中新增 2 个直接操作 MLIR 4D KV 布局 `[num_blocks, block_size, n_kv, head_dim]` 的零溢出 PTX 8.5 内核（总计 28 核，经 `ptxas -arch=sm_120 --verbose` 验证全部 **`0 bytes spill stores, 0 bytes spill loads`**）：
+在 `src/backends/cuda/runtime/aether_cuda_kernels.c` 中新增 2 个直接操作 MLIR 4D KV 布局 `[num_blocks, block_size, n_kv, head_dim]` 的零溢出 PTX 8.5 内核（总计 28 核，经 `ptxas -arch=sm_120 --verbose` 验证全部 **`0 bytes spill stores, 0 bytes spill loads`**）：
 - `aether_ptx_mlir_paged_kv_write_f32`（36 寄存器，0 B 溢出）
 - `aether_ptx_mlir_paged_attention_f32`（8-Warp FlashDecoding Split-KV，54 寄存器，8,256 B smem，0 B 溢出）
 
-在 `backends/cuda/runtime/cuda_driver_rt.c` 中，编译器生成的 `@aether_cuda_fp8_e4m3_gemm_b128_zero` 运行时按批次维度自动走硬件最优通路（权重首次未命中时一次性转置并缓存 `[N, K]` 到显存）：
+在 `src/backends/cuda/runtime/cuda_driver_rt.c` 中，编译器生成的 `@aether_cuda_fp8_e4m3_gemm_b128_zero` 运行时按批次维度自动走硬件最优通路（权重首次未命中时一次性转置并缓存 `[N, K]` 到显存）：
 - `M <= 8` → `aether_ptx_gemv_f32_fp8_b128`（`uint4` 16 字节向量化 FP8 GEMV）；
 - `M > 8 && AETHER_CUDA_MMA=1` → `aether_ptx_gemm_fp8_e4m3_mma_m64` / `m128`（`mma.sync.aligned.m16n8k32` FP8 Tensor Core）；
 - 新增 `step_in_mutated[]` 追踪与 `AETHER_CUDA_KEEP_KV_RESIDENT=1` 开关：默认将原地写入的 KV 缓存同步回 Host 以保证与 `x86_cpu` 比特对齐；开启 `KEEP_KV_RESIDENT=1` 后所有层的 KV 缓存在多步自回归生成间 100% 驻留显存，**零 KV PCIe 拷贝**。
@@ -71,7 +71,7 @@ void aether_entry_packed(void **a) {
 }
 ```
 
-`runtime/src/aether_runtime.c` 将 `AETHER_MAX_TENSORS` / `AETHER_MAX_ARGS` 提升至 `1024`，通过 `dlsym` 自动探测 `aether_entry_packed` —— 同一份纯 C99 `aether_session_run()` 即可无上限驱动 28 层、64 层乃至 80 层单图模型！
+`src/runtime/lib/Core/aether_runtime.c` 将 `AETHER_MAX_TENSORS` / `AETHER_MAX_ARGS` 提升至 `1024`，通过 `dlsym` 自动探测 `aether_entry_packed` —— 同一份纯 C99 `aether_session_run()` 即可无上限驱动 28 层、64 层乃至 80 层单图模型！
 
 ### 5. 将模型编译为独立静态文件执行（零 Python · 零 MLIR · 零 `dlopen(model)`）
 
@@ -85,7 +85,7 @@ AetherCompiler 现在原生支持两种商用 AOT 部署形态，均在**运行�
    clang-19 -O3 -Wno-override-module -Iout/cuda \
      out/cuda/qwen3_28l_fp8_b1.cuda.ll \
      out/cuda/qwen3_28l_fp8_b1.entry_thunk.c \
-     backends/cuda/runtime/cuda_driver_rt.c \
+     src/backends/cuda/runtime/cuda_driver_rt.c \
      main.c -ldl -lm -o qwen3_28l_fp8_standalone
    ```
    实测 **28 层 Qwen3-0.6B FP8 整网单文件 ELF 仅 `815.8 KB`**，拷贝到任何装有 NVIDIA 驱动的 Linux 机器即可直接 `./qwen3_28l_fp8_standalone` 执行！

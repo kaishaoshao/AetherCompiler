@@ -2,8 +2,8 @@
 
 > **状态标记**：`[已验证]`（已实测通过 `ctest -R mlir_conv_aether_to_linalg`，`aether-opt --aether-frontend-pipeline --aether-to-linalg` 零 `aether.*` 残留且通过 MLIR-19 标准 Verifier）
 > **本节源码文件**：
-> - `compiler/include/aether/Conversion/{CMakeLists.txt,Passes.td,Passes.h}`
-> - `compiler/lib/Conversion/AetherToLinalg/{CMakeLists.txt,AetherToLinalg.cpp}`
+> - `src/midend/include/aether/Midend/{CMakeLists.txt,Passes.td,Passes.h}`
+> - `src/midend/lib/Conversion/{CMakeLists.txt,AetherToLinalg.cpp}`
 > - `tests/mlir/conversion/aether_to_linalg.mlir`
 
 ---
@@ -41,7 +41,7 @@ tests/mlir/
 ```
 
 > **未来芯片 NPU 团队如何接入？**
-> 只需复制 `compiler/lib/Conversion/AetherToLinalg/` 为 `compiler/lib/Conversion/AetherToMyNPU/`，将 `target.addLegalDialect<...>()` 替换为自研 NPU 方言（如 `MyNPUDialect`），前端 L0–L6 **一行代码都不用改**！
+> 只需复制 `src/midend/lib/Conversion/` 为 `src/backends/npu/lib/`，将 `target.addLegalDialect<...>()` 替换为自研 NPU 方言（如 `MyNPUDialect`），前端 L0–L6 **一行代码都不用改**！
 
 ---
 
@@ -65,7 +65,7 @@ tests/mlir/
 ## Step 3：运行验证与真实输出
 
 ```bash
-./build/compiler/tools/aether-opt/aether-opt \
+./build/src/tools/aether-opt/aether-opt \
   tests/mlir/conversion/aether_to_linalg.mlir \
   --aether-frontend-pipeline --aether-to-linalg
 ```

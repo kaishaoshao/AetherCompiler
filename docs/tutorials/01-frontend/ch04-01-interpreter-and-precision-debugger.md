@@ -18,11 +18,11 @@ Layer 1 aether IR (.aetherbc / GraphModuleIR)
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `python/aether/interpreter/engine.py` | 实现 `AetherInterpreter`、`register_custom_ref`、`PrecisionDebugger`。 |
-| `python/aether/interpreter/array_ops.py` | 零第三方依赖的 `RefTensor` 与严格无广播算子参考实现。 |
-| `python/aether/analysis/spec.py` | 虚拟芯片 `TargetSpec` 能力描述与 `analyze_roofline()`。 |
+| `src/frontend/python/aether/interpreter/engine.py` | 实现 `AetherInterpreter`、`register_custom_ref`、`PrecisionDebugger`。 |
+| `src/frontend/python/aether/interpreter/array_ops.py` | 零第三方依赖的 `RefTensor` 与严格无广播算子参考实现。 |
+| `src/frontend/python/aether/analysis/spec.py` | 虚拟芯片 `TargetSpec` 能力描述与 `analyze_roofline()`。 |
 
-### A. 强契约解释器核心：`python/aether/interpreter/engine.py`
+### A. 强契约解释器核心：`src/frontend/python/aether/interpreter/engine.py`
 
 ```python
 class AetherInterpreter:
@@ -126,7 +126,7 @@ class AetherInterpreter:
         raise NotImplementedError(f"Unsupported op in AetherInterpreter: {op.name}")
 ```
 
-### B. 虚拟芯片 Roofline 静态估算：`python/aether/analysis/spec.py`
+### B. 虚拟芯片 Roofline 静态估算：`src/frontend/python/aether/analysis/spec.py`
 
 ```python
 def analyze_roofline(ir: GraphModuleIR, sym_bindings: Mapping[str, int], target: TargetSpec = VIRTUAL_NPU_V0) -> RooflineReport:

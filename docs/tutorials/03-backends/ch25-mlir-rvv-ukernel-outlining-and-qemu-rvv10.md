@@ -59,7 +59,7 @@ Ubuntu 22.04 WSL 默认源中的 `/usr/bin/qemu-riscv64` 为 `6.2.0`，尝试传
 已完成部署并持久化：
 - 静态二进制：`/home/kaikai/.local/bin/qemu-riscv64`（`qemu-riscv64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1)`）及软链 `qemu-riscv64-static`；
 - 环境变量：`/home/kaikai/.bashrc` 已追加 `export PATH="$HOME/.local/bin:$PATH"`；
-- 执行器自动选择（[`midend-riscv/run_riscv_qemu.py`](../../midend-riscv/run_riscv_qemu.py)）：
+- 执行器自动选择（[`src/backends/riscv/run_riscv_qemu.py`](../../src/backends/riscv/run_riscv_qemu.py)）：
 
 ```python
 def _find_qemu_riscv64() -> str:
@@ -89,9 +89,9 @@ qemu_cmd.append(str(elf_path))
 ## 3. 分函数详解：`--aether-outline-rvv-microkernel` MLIR Pass
 
 核心源码位于：
-- Pass 注册表：[`compiler/include/aether/Conversion/Passes.td`](../../compiler/include/aether/Conversion/Passes.td)（`def AetherOutlineMicrokernel`）
-- Pass 实现：[`compiler/lib/Conversion/AetherToLinalg/AetherOutlineMicrokernel.cpp`](../../compiler/lib/Conversion/AetherToLinalg/AetherOutlineMicrokernel.cpp)
-- 构建配置：[`compiler/lib/Conversion/AetherToLinalg/CMakeLists.txt`](../../compiler/lib/Conversion/AetherToLinalg/CMakeLists.txt)
+- Pass 注册表：[`src/midend/include/aether/Midend/Passes.td`](../../src/midend/include/aether/Midend/Passes.td)（`def AetherOutlineMicrokernel`）
+- Pass 实现：[`src/backends/riscv/lib/AetherOutlineMicrokernel.cpp`](../../src/backends/riscv/lib/AetherOutlineMicrokernel.cpp)
+- 构建配置：[`src/midend/lib/Conversion/CMakeLists.txt`](../../src/midend/lib/Conversion/CMakeLists.txt)
 
 ### 3.1 函数一：`isRowMajorF32Rank2(MemRefType mt)`（L35–L45）
 
@@ -149,7 +149,7 @@ static bool is2DContractionGeneric(linalg::GenericOp gen) {
 
 ## 4. 分函数详解：MLIR C-ABI 桥接与步长累加型 RVV 1.0 微核
 
-核心源码位于 [`midend-riscv/runtime/rvv_microkernel.c`](../../midend-riscv/runtime/rvv_microkernel.c)（L157–L274）。
+核心源码位于 [`src/backends/riscv/runtime/rvv_microkernel.c`](../../src/backends/riscv/runtime/rvv_microkernel.c)（L157–L274）。
 
 ### 4.1 关键语义陷阱：`C += A * B` 而非 `C = A * B`
 
@@ -200,12 +200,12 @@ void _mlir_ciface_aether_ukernel_gemm_f32(const AetherMemRef2DF32 *A,
 - **必须加上 `offset`**：`memref.subview` 切出来的块，其 `aligned` 仍指向父缓冲区起始地址，真实块起始地址是 `aligned + offset`。
 - **双架构零切换**：同一份 C 源码在 `-march=rv64gcv` 下编译出 RVV 1.0 `vfmacc.vf` 微核，在 `-march=rv64gc` 下自动编译为 16 寄存器 `Mr=4 × Nr=4` 标量微核。
 
-### 4.3 端到端编译管线集成（[`midend-riscv/compile_bc_to_riscv.py`](../../midend-riscv/compile_bc_to_riscv.py)）
+### 4.3 端到端编译管线集成（[`src/backends/riscv/compile_bc_to_riscv.py`](../../src/backends/riscv/compile_bc_to_riscv.py)）
 
 新增 `outline_ukernel: bool = False`（CLI `--outline-ukernel`）：
 1. 在静态内存规划之后自动插入 `--aether-outline-rvv-microkernel`；
 2. 统计并向 `.runtime_abi.json` 写入 `outlined_ukernel_calls`；
-3. 自动将 `midend-riscv/runtime/rvv_microkernel.c` 加入交叉编译与静态链接；
+3. 自动将 `src/backends/riscv/runtime/rvv_microkernel.c` 加入交叉编译与静态链接；
 4. 开启 `outline_ukernel=True` 时，改为反汇编最终链接后的 `model.elf`（而非仅 `model.o`），如实审计链接进来的手写 RVV 1.0 微核指令数。
 
 ---
@@ -224,11 +224,11 @@ void _mlir_ciface_aether_ukernel_gemm_f32(const AetherMemRef2DF32 *A,
 
 ## 6. QEMU 8.2.2 LIVE RVV 1.0 全量实测数据
 
-一键复现脚本：[`midend-riscv/benchmark_live_rvv_ukernel.py`](../../midend-riscv/benchmark_live_rvv_ukernel.py)
+一键复现脚本：[`benchmarks/riscv/benchmark_live_rvv_ukernel.py`](../../benchmarks/riscv/benchmark_live_rvv_ukernel.py)
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONPATH=python:build/bindings:/home/kaikai/learn/models/.pydeps \
-  /home/kaikai/work/venv-ta/bin/python -B midend-riscv/benchmark_live_rvv_ukernel.py
+  /home/kaikai/work/venv-ta/bin/python -B benchmarks/riscv/benchmark_live_rvv_ukernel.py
 ```
 
 ### 6.1 实验一：SwiGLU MLP（`32×256 → 512 → 256`，`.bss = 224.0 KB`，`0 malloc`）四路对比

@@ -7,7 +7,7 @@
 ```text
 Step 1: tests/python/test_verification_invariants.py  ──▶ 幂等性 / 确定性 / 1编译×多Shape / 负向契约 / 行号 / Chain
 Step 2: tests/python/test_differential_fuzzer.py      ──▶ 200 轮随机组合图差分 Fuzz (共 400 次动态执行)
-Step 3: compiler/tools/aether-contract-test/*.cpp     ──▶ C++ 侧 .aetherbc 字节码无损往返 + 幂等校验
+Step 3: src/frontend/tools/aether-contract-test/*.cpp     ──▶ C++ 侧 .aetherbc 字节码无损往返 + 幂等校验
 Step 4: tests/CMakeLists.txt                          ──▶ 将 C++ 往返 + 8 份 MLIR FileCheck 接入 ctest
 ```
 
@@ -326,7 +326,7 @@ def test_random_graph_differential_fuzzer_200_rounds() -> None:
 
 ## Step 3：编写 C++ Bytecode 往返校验工具与 `tests/CMakeLists.txt`
 
-### 3.1 `compiler/tools/aether-contract-test/aether_contract_test.cpp`
+### 3.1 `src/frontend/tools/aether-contract-test/aether_contract_test.cpp`
 
 ```cpp
 #include "aether/Contract/Bytecode.h"

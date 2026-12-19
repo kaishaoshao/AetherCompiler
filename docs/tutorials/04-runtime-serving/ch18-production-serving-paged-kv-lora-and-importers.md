@@ -60,7 +60,7 @@ def Aether_PagedAttentionOp : Aether_Op<"paged_attention"> {
 
 ---
 
-## 3. 第二步：连续批调度、投机回滚与多租户 LoRA 模块（`python/aether/nn/serving.py`）
+## 3. 第二步：连续批调度、投机回滚与多租户 LoRA 模块（`src/frontend/python/aether/nn/serving.py`）
 
 ### 3.1 `PagedKVCacheBlockManager` 与投机回滚（Speculative Rollback）
 
@@ -88,7 +88,7 @@ $$Y = X W_{\text{base}} + \frac{\alpha}{r} \cdot \text{grouped\_matmul}\big(\tex
 
 ### 3.3 真实 28 层 `PagedQwen3ForCausalLM` 连续批与投机回滚（`run_qwen3_28l_paged_serving.py`）
 
-为了将生产级 Serving 原语完整闭环到真实商业大模型，我们在 `python/aether/models/qwen3/paged_model.py` 中实现了 **`PagedQwen3ForCausalLM`**，并升级 `PagedGQAAttention` 支持：
+为了将生产级 Serving 原语完整闭环到真实商业大模型，我们在 `src/frontend/python/aether/models/qwen3/paged_model.py` 中实现了 **`PagedQwen3ForCausalLM`**，并升级 `PagedGQAAttention` 支持：
 1. **Ragged `positions[num_tokens]` NeoX RoPE**：混合连续批次中，Seq 0 的 Decode Token（如 `pos=5`）与 Seq 1 的 Prefill Token（如 `pos=0..4`）打平在同一个 `num_tokens` 维度，必须按 `positions[t]` 独立施加 NeoX 旋转位置编码；
 2. **可选 QK-Norm（一等 `aether.rms_norm`）**：直接对齐 Qwen3 的 `q_norm` / `k_norm`，实现与稠密单请求参考图逐位对齐。
 
@@ -122,5 +122,5 @@ ctest --test-dir build --output-on-failure
 .venv/bin/python -B -m pytest tests/python/test_serving_paged_kv_lora_and_importers.py -v
 
 # 3. 真实 28 层 Qwen3-0.6B PagedAttention 连续批 + 投机回滚端到端验证（需本地 Qwen3-0.6B 权重与 torch）
-PYTHONPATH=python:build/bindings python3 -B tutorials/ch18-production-serving-paged-kv-lora-and-importers/run_qwen3_28l_paged_serving.py
+.venv/bin/python3 -B benchmarks/examples/frontend/run_qwen3_28l_paged_serving.py
 ```

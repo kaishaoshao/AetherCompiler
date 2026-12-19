@@ -1121,6 +1121,11 @@ static CUdeviceptr get_or_pack_bf16_enk(const float *W_ekn, int64_t E, int64_t K
   return dW;
 }
 
+static CUresult launch_grouped_fp8_e4m3_b128(
+    CUdeviceptr dX, int64_t M, int64_t ldx,
+    const float *w_ptr, int64_t E, int64_t K, int64_t N,
+    CUdeviceptr dOff, int is_i64, CUdeviceptr dY, int64_t ldy);
+
 static void launch_grouped_matmul_impl(
     const MR2DF32 *X, const MR3DF32 *W,
     const void *off_ptr, int64_t off_len, int is_i64,
@@ -1139,6 +1144,8 @@ static void launch_grouped_matmul_impl(
   size_t szO = (size_t)off_len * (is_i64 ? sizeof(int64_t) : sizeof(int32_t));
   size_t szY = (size_t)(M * N) * sizeof(float);
 
+  const char *env_fp8 = getenv("AETHER_CUDA_MOE_FP8");
+  int use_fp8 = (env_fp8 && env_fp8[0] == '1' && w_se == K * N && w_sk == N);
   const char *env_bf16 = getenv("AETHER_CUDA_MOE_BF16");
   int use_bf16 = (env_bf16 && env_bf16[0] == '1' && (K % 8 == 0) &&
                   ldx == K && ldy == N && w_se == K * N && w_sk == N);
@@ -1150,7 +1157,9 @@ static void launch_grouped_matmul_impl(
     CUdeviceptr dOff = resident_resolve_input(off_ptr, szO, 0, 0);
     CUdeviceptr dY = resident_resolve_output(y_ptr, szY, 0);
     CUresult rc;
-    if (use_bf16) {
+    if (use_fp8) {
+      rc = launch_grouped_fp8_e4m3_b128(dX, M, ldx, w_ptr, E, K, N, dOff, is_i64, dY, ldy);
+    } else if (use_bf16) {
       CUdeviceptr dW_bf16 = get_or_pack_bf16_enk(w_ptr, E, K, N);
       void *p[10] = {&dX, &ldx, &dW_bf16, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
       rc = g_cuda.cuLaunchKernel(g_cuda.fn_grouped_gemv_bf16_f32, gx, gy, 1, 32, 8, 1, 0, g_cuda.stream, p, NULL);
@@ -1171,7 +1180,9 @@ static void launch_grouped_matmul_impl(
   g_cuda.cuMemcpyHtoD(dX, x_ptr, szX);
   g_cuda.cuMemcpyHtoD(dOff, off_ptr, szO);
   CUresult rc;
-  if (use_bf16) {
+  if (use_fp8) {
+    rc = launch_grouped_fp8_e4m3_b128(dX, M, ldx, w_ptr, E, K, N, dOff, is_i64, dY, ldy);
+  } else if (use_bf16) {
     CUdeviceptr dW_bf16 = get_or_pack_bf16_enk(w_ptr, E, K, N);
     void *p[10] = {&dX, &ldx, &dW_bf16, &dOff, &is_i64, &dY, &ldy, &E, &K, &N};
     rc = g_cuda.cuLaunchKernel(g_cuda.fn_grouped_gemv_bf16_f32, gx, gy, 1, 32, 8, 1, 0, g_cuda.stream, p, NULL);

@@ -16,11 +16,11 @@ Aether Layer 0 aether_sh:  #aether_sh.shape<[#aether_sh.sym<"batch">, #aether_sh
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `compiler/include/aether/Dialect/AetherSH/AetherSHAttrs.td` | 用 TableGen 声明 `aether_sh` 方言及 4 个属性（`ConstDim` / `SymDim` / `ExprDim` / `Shape`）。 |
-| `compiler/include/aether/Dialect/AetherSH/AetherSHDialect.h` | 展开 TableGen 生成的 C++ 头文件声明，对外暴露属性类。 |
-| `compiler/lib/Dialect/AetherSH/AetherSHDialect.cpp` | 实现方言注册、`getCanonical` 规范化、`broadcastShapes` 符号广播与 `getNumElementsExpr`。 |
+| `src/frontend/include/aether/Dialect/AetherSH/AetherSHAttrs.td` | 用 TableGen 声明 `aether_sh` 方言及 4 个属性（`ConstDim` / `SymDim` / `ExprDim` / `Shape`）。 |
+| `src/frontend/include/aether/Dialect/AetherSH/AetherSHDialect.h` | 展开 TableGen 生成的 C++ 头文件声明，对外暴露属性类。 |
+| `src/frontend/lib/Dialect/AetherSH/AetherSHDialect.cpp` | 实现方言注册、`getCanonical` 规范化、`broadcastShapes` 符号广播与 `getNumElementsExpr`。 |
 
-### A. TableGen 定义：`compiler/include/aether/Dialect/AetherSH/AetherSHAttrs.td`
+### A. TableGen 定义：`src/frontend/include/aether/Dialect/AetherSH/AetherSHAttrs.td`
 
 ```tablegen
 include "mlir/IR/AttrTypeBase.td"
@@ -81,7 +81,7 @@ def AetherSH_ShapeAttr : AetherSH_Attr<"Shape", "shape"> {
 }
 ```
 
-### B. C++ 完整实现：`compiler/lib/Dialect/AetherSH/AetherSHDialect.cpp`
+### B. C++ 完整实现：`src/frontend/lib/Dialect/AetherSH/AetherSHDialect.cpp`
 
 ```cpp
 #include "aether/Dialect/AetherSH/AetherSHDialect.h"
