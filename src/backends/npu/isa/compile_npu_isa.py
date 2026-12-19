@@ -120,7 +120,7 @@ def compile_midend_to_npu_isa(
     stem = mid_mlir_p.name.replace(".mid.mlir", "")
 
     arg_types, views = _parse_func_args_and_views(mlir_text)
-    abi = manifest["abi"]
+    abi = manifest.get("abi") or {"func_name": manifest.get("func_name", "main"), "num_user_inputs": manifest.get("num_user_inputs", 0), "user_inputs": [], "weight_args": [], "outputs": []}
     ws_bytes = int(manifest.get("memory_plan", {}).get("workspace_bytes", 0))
 
     # Build deterministic 64B-aligned DDR address map for all func args + workspace views
@@ -325,6 +325,9 @@ def compile_midend_to_npu_isa(
     }
     abi_path = out_root / f"{stem}.npu_isa.abi.json"
     abi_path.write_text(json.dumps(abi_out, indent=2), encoding="utf-8")
+    mlir_txt = mid_mlir_p.read_text(encoding="utf-8")
+    abi_out["custom_symbols"] = sorted(set(re.findall(r'aether\.custom_symbol\s*=\s*"([^"]+)"', mlir_txt)))
+    abi_out["semantic_ops"] = sorted(set(re.findall(r'aether\.semantic_op\s*=\s*"([^"]+)"', mlir_txt)))
     abi_out["runtime_abi_path"] = str(abi_path)
     return abi_out
 

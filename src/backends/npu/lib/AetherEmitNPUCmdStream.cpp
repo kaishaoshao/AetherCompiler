@@ -8,7 +8,7 @@
 //     发射硬件无关的异步多引擎命令流（`DMA_LOAD_2D` / `GEMM_TILE` / `VPU_OP` /
 //     `DMA_STORE_2D` / `DMA_COPY` / `SYNC_BARRIER`）；
 //   - 显式建模 Ping-Pong 双缓冲 SRAM 槽位（`slot = 0 / 1`）与事件依赖 DAG
-//     （`wait_events` / `signal_event`），供 `backends/npu_sim/npu_sim.py` 执行
+//     （`wait_events` / `signal_event`），供 `src/backends/npu/sim/npu_sim.py` 执行
 //     Cycle-Accurate 多引擎仿真并导出 Chrome Tracing / Perfetto 时间线 JSON。
 //===----------------------------------------------------------------------===//
 

@@ -11,8 +11,8 @@ def AetherOutlineCUDAKernels : Pass<"aether-outline-cuda-kernels", "mlir::Module
          ops into `func.call @aether_cuda_gemm_f32` (`llvm.emit_c_interface`).
       2. Outlines fused FP8 E4M3FN block-128x128 dequant-matmul loops into
          `func.call @aether_cuda_fp8_e4m3_gemm_b128` (`llvm.emit_c_interface`).
-    Both runtime symbols are backed by `backends/cuda/runtime/cuda_driver_rt.c` +
-    LLVM-19 NVPTX64 PTX 8.5 kernels (`backends/cuda/runtime/aether_cuda_kernels.c`)
+    Both runtime symbols are backed by `src/backends/cuda/runtime/cuda_driver_rt.c` +
+    LLVM-19 NVPTX64 PTX 8.5 kernels (`src/backends/cuda/runtime/aether_cuda_kernels.c`)
     loaded via `dlopen("libcuda.so.1")` with zero compile-time CUDA Toolkit dependency!
   }];
   let options = [

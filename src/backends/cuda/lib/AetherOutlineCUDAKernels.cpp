@@ -512,6 +512,13 @@ static void annotateOutlinedCUDAAttrs(func::FuncOp funcOp, IRRewriter &rewriter,
   });
   funcOp->setAttr("aether.cuda_full_graph", rewriter.getBoolAttr(total > 0 && remainingCpuCompute == 0));
   funcOp->setAttr("aether.cuda_remaining_cpu_ops", rewriter.getI64IntegerAttr(remainingCpuCompute));
+  int64_t customCalls = 0;
+  funcOp.walk([&](func::CallOp c) {
+    if (c->hasAttr("aether.custom_symbol"))
+      customCalls++;
+  });
+  if (customCalls > 0)
+    funcOp->setAttr("aether.cuda_custom_calls", rewriter.getI64IntegerAttr(customCalls));
 }
 
 struct AetherOutlineCUDAKernelsPass

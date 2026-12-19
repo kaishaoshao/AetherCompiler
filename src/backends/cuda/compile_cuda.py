@@ -321,6 +321,12 @@ def compile_midend_to_cuda(
     abi["cuda_remaining_cpu_ops"] = int(m_rem.group(1)) if m_rem else 0
     m_auto = re.search(r"aether\.auto_codegen_gpu_kernels\s*=\s*(\d+)", res_cuda.stdout)
     abi["auto_codegen_gpu_kernels"] = int(m_auto.group(1)) if m_auto else 0
+    m_red = re.search(r"aether\.auto_codegen_gpu_reductions\s*=\s*(\d+)", res_cuda.stdout)
+    abi["auto_codegen_gpu_reductions"] = int(m_red.group(1)) if m_red else 0
+    m_cust = re.search(r"aether\.cuda_custom_calls\s*=\s*(\d+)", res_cuda.stdout)
+    cust_syms = sorted(set(re.findall(r'aether\.custom_symbol\s*=\s*"([^"]+)"', res_cuda.stdout)))
+    abi["outlined_cuda_custom_calls"] = int(m_cust.group(1)) if m_cust else len(re.findall(r"call @aether_custom_", res_cuda.stdout))
+    abi["custom_symbols"] = cust_syms
 
     abi_path = out_root / f"{stem}.cuda.runtime_abi.json"
     abi_path.write_text(json.dumps(abi, indent=2), encoding="utf-8")

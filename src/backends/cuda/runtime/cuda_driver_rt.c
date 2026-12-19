@@ -3,7 +3,7 @@
 //
 // Strictly contains ONLY what compiler-compiled `.so` and standalone ELF
 // binaries need (ZERO legacy Route G/G+ handwritten LLM benchmark harness!).
-// Modularized under `backends/cuda/runtime/`:
+// Modularized under `src/backends/cuda/runtime/`:
 //   1. cuda_driver_core.c.inc         — libcuda dlopen, PTX loader, pools, Graphs
 //   2. cuda_mlir_ops.c.inc            — MLIR C-interface GPU ops & memrefCopy
 //   3. cuda_mlir_fused_fp8_ops.c.inc  — Horizontal FP8 QKV/MLP, 3D Norm, Embed, RoPE

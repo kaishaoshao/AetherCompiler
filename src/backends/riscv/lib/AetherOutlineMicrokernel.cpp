@@ -10,7 +10,7 @@
 //      匹配 `--aether-to-linalg=fuse-dequant-matmul=true` 产出的带
 //      `aether.fused_dequant_gemm = "fp8_e4m3_block"`（128x128）语义标记的 `scf.for`，
 //      原地替换为 `func.call @aether_ukernel_fp8_e4m3_gemm_b128(%A, %QW, %Sc, %C)`，
-//      直连 `backends/riscv/runtime/rvv_microkernel.c` 手写 RVV 1.0 向量解码 + FMA 微核！
+//      直连 `src/backends/riscv/runtime/rvv_microkernel.c` 手写 RVV 1.0 向量解码 + FMA 微核！
 //===----------------------------------------------------------------------===//
 
 #include "aether/Backends/RISCV/Passes.h"

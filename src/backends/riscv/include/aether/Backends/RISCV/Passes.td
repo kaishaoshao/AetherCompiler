@@ -14,7 +14,7 @@ def AetherOutlineMicrokernel : Pass<"aether-outline-rvv-microkernel", "mlir::Mod
          `--aether-to-linalg=fuse-dequant-matmul=true`, lowering them into
          `func.call @aether_ukernel_fp8_e4m3_gemm_b128`.
     Both external symbols carry `llvm.emit_c_interface` and link directly against
-    `backends/riscv/runtime/rvv_microkernel.c` (handwritten RVV 1.0 VLA + persistent
+    `src/backends/riscv/runtime/rvv_microkernel.c` (handwritten RVV 1.0 VLA + persistent
     multi-core `clone()` thread pool).
   }];
   let options = [

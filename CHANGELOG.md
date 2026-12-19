@@ -17,6 +17,12 @@
 
 ## [Unreleased]
 
+### Added (Backend Alignment & Zero-Warning Sweep)
+- **Zero Warnings & Zero Stale Paths Across All 4 Backends**: Verified `0` `-Wall -Wextra` warnings across all 6 C++ backend passes, all 49 NVPTX64 kernels (`aether_cuda_kernels.c`), `cuda_driver_rt.c`, and `x86_memref_rt.c`; cleaned 6 stale historical path comments under `src/backends/`.
+- **Custom Op & Auto-Codegen Telemetry Alignment**: Added `aether.cuda_custom_calls` tracking in `AetherOutlineCUDAKernels.cpp` and surfaced `outlined_cuda_custom_calls`, `auto_codegen_gpu_reductions`, and `custom_symbols` in `src/backends/cuda/compile_cuda.py`. Updated `src/backends/npu/isa/compile_npu_isa.py` to tolerate minimal manifests without `abi` and surface `custom_symbols` + `semantic_ops`.
+- **Multi-Model Zero-Spill PTX 8.5 Proof**: Verified **115 auto-generated + 245 template** PTX 8.5 kernels across `qwen4_dyn`, `deepseek_v4`, `kimi_k3`, `vit`, and `qwen2_awq` compile with **`0` `.local` spills** and **`0` `.extern`** calls.
+- **Tests**: Added `tests/python/test_backend_alignment.py` verifying zero stale paths in `src/backends/`, CUDA/NPU custom-symbol alignment, zero PTX spills, and all 4 backend MLIR passes on the newly lowered midend ops.
+
 ### Added (Midend Clean Sweep — 48/48 Ops, 11/11 Model Families)
 - **Midend 48/48 Op Coverage & 11/11 Model Families**: Closed every remaining gap in `src/midend/lib/Conversion/` with **0** warnings under `-Wall -Wextra` across all 12 midend C++ files:
   - `LowerRebindOp` (`aether.rebind` → zero-copy identity / `tensor.cast`).
