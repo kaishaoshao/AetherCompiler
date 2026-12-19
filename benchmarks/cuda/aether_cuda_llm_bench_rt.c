@@ -1,13 +1,13 @@
 //===----------------------------------------------------------------------===//
 // AetherCompiler Relocated Legacy Route G/G+ Microbenchmark & LLM Harness
 //
-// Strictly separated from `backends/cuda/runtime/cuda_driver_rt.c` so that
+// Strictly separated from `src/backends/cuda/runtime/cuda_driver_rt.c` so that
 // compiler-compiled `.so` / standalone ELF artifacts never link benchmark code.
 // Compile with `-I<dir_with_aether_cuda_ptx.h>` when running legacy Route G
 // microbenchmarks (`aether_cuda_bench_*`, `aether_cuda_llm_*`).
 //===----------------------------------------------------------------------===//
 
-#include "../../backends/cuda/runtime/cuda_driver_rt.c"
+#include "../../src/backends/cuda/runtime/cuda_driver_rt.c"
 
 /*===----------------------------------------------------------------------===*/
 /* Route G (CUDA v4): Native BF16/FP8 Tensor Core MMA, Vectorized HBM3e GEMV, */

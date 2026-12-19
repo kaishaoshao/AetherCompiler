@@ -1,13 +1,17 @@
 cmake_minimum_required(VERSION 3.22)
-project(AetherFrontend VERSION 0.1.0 LANGUAGES CXX C)
+project(AetherCompiler VERSION 0.3.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Unified LLVM-style output directories: build/bin/* and build/lib/*
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
 # ==============================================================================
-# 1. 自动探测 libmlir-19-dev 安装路径（允许用户通过 -DMLIR_DIR 显式覆盖）
+# 1. Auto-detect libmlir-19-dev (override with -DMLIR_DIR / -DLLVM_DIR)
 # ==============================================================================
 if(NOT DEFINED MLIR_DIR AND EXISTS "/usr/lib/llvm-19/lib/cmake/mlir/MLIRConfig.cmake")
   set(MLIR_DIR "/usr/lib/llvm-19/lib/cmake/mlir" CACHE PATH "Path to MLIRConfig.cmake")
@@ -17,8 +21,8 @@ if(NOT DEFINED LLVM_DIR AND EXISTS "/usr/lib/llvm-19/lib/cmake/llvm/LLVMConfig.c
 endif()
 
 find_package(MLIR REQUIRED CONFIG)
-message(STATUS "AetherFrontend: Using MLIRConfig.cmake in: ${MLIR_DIR}")
-message(STATUS "AetherFrontend: Using LLVMConfig.cmake in: ${LLVM_DIR}")
+message(STATUS "AetherCompiler: Using MLIRConfig.cmake in: ${MLIR_DIR}")
+message(STATUS "AetherCompiler: Using LLVMConfig.cmake in: ${LLVM_DIR}")
 
 list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}")
@@ -28,30 +32,32 @@ include(AddMLIR)
 include(HandleLLVMOptions)
 
 include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
-include_directories(${PROJECT_SOURCE_DIR}/compiler/include)
-include_directories(${PROJECT_BINARY_DIR}/compiler/include)
+include_directories(
+  ${PROJECT_SOURCE_DIR}/src/frontend/include
+  ${PROJECT_BINARY_DIR}/src/frontend/include
+  ${PROJECT_SOURCE_DIR}/src/midend/include
+  ${PROJECT_BINARY_DIR}/src/midend/include
+  ${PROJECT_SOURCE_DIR}/src/backends/cuda/include
+  ${PROJECT_BINARY_DIR}/src/backends/cuda/include
+  ${PROJECT_SOURCE_DIR}/src/backends/riscv/include
+  ${PROJECT_BINARY_DIR}/src/backends/riscv/include
+  ${PROJECT_SOURCE_DIR}/src/backends/npu/include
+  ${PROJECT_BINARY_DIR}/src/backends/npu/include
+)
 add_definitions(${LLVM_DEFINITIONS})
 
 # ==============================================================================
-# 1.5 可插拔后端编译开关（中端 libAetherMidend 零依赖任何具体后端）
+# 2. Pluggable Backend Switches (Midend has ZERO backend dependencies)
 # ==============================================================================
 option(AETHER_ENABLE_BACKEND_RISCV "Enable RISC-V / RVV 1.0 backend MLIR passes" ON)
-option(AETHER_ENABLE_BACKEND_NPU "Enable NPU Command Stream backend MLIR passes" ON)
-option(AETHER_ENABLE_BACKEND_CUDA "Enable NVIDIA CUDA / NVPTX GPU backend MLIR passes" ON)
+option(AETHER_ENABLE_BACKEND_NPU   "Enable NPU Command Stream backend MLIR passes" ON)
+option(AETHER_ENABLE_BACKEND_CUDA  "Enable NVIDIA CUDA / NVPTX GPU backend MLIR passes" ON)
+option(AETHER_BUILD_PYTHON         "Build nanobind Python bindings (aether._core)" ON)
+
 message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_RISCV=${AETHER_ENABLE_BACKEND_RISCV}")
 message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_NPU=${AETHER_ENABLE_BACKEND_NPU}")
 message(STATUS "AetherCompiler: AETHER_ENABLE_BACKEND_CUDA=${AETHER_ENABLE_BACKEND_CUDA}")
 
-# ==============================================================================
-# 2. 编译 C++ MLIR 前端核心 (L0 AetherSH -> L1 Aether/Contract -> L2 AetherR -> L3 Transforms)
-# ==============================================================================
-add_subdirectory(compiler)
-add_subdirectory(runtime)
-
-# ==============================================================================
-# 3. 可选编译 nanobind Python 扩展 (L4 aether._core)
-# ==============================================================================
-option(AETHER_BUILD_PYTHON "Build nanobind Python bindings (aether._core)" ON)
 if(AETHER_BUILD_PYTHON)
   find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
   execute_process(
@@ -64,11 +70,15 @@ if(AETHER_BUILD_PYTHON)
     message(FATAL_ERROR "nanobind not found in ${Python_EXECUTABLE}. Run: pip install nanobind")
   endif()
   find_package(nanobind CONFIG REQUIRED)
-  add_subdirectory(bindings)
 endif()
 
 # ==============================================================================
-# 4. 启用 CTest 自动化验证 (aether-contract-test + MLIR FileCheck 套件)
+# 3. Pipeline-Ordered Source Tree (`src/frontend` -> `src/midend` -> `src/backends` -> `src/runtime`)
+# ==============================================================================
+add_subdirectory(src)
+
+# ==============================================================================
+# 4. Unified CTest Verification (`tests/mlir`, `tests/runtime`)
 # ==============================================================================
 enable_testing()
 add_subdirectory(tests)

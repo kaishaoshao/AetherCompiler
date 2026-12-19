@@ -18,15 +18,15 @@ import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-AETHER_RUN = REPO_ROOT / "build/runtime/aether-run"
-LIBAETHER_RT = REPO_ROOT / "build/runtime/libaether_rt.a"
-RT_INCLUDE = REPO_ROOT / "runtime/include"
+AETHER_RUN = REPO_ROOT / "build/bin/aether-run"
+LIBAETHER_RT = REPO_ROOT / "build/lib/libaether_rt.a"
+RT_INCLUDE = REPO_ROOT / "src/runtime/include"
 
 
 def _has_deploy_tools() -> bool:
     if not (AETHER_RUN.is_file() and LIBAETHER_RT.is_file()):
         return False
-    if not (REPO_ROOT / "build/compiler/tools/aether-opt/aether-opt").is_file():
+    if not (REPO_ROOT / "build/bin/aether-opt").is_file():
         return False
     for tool in ("mlir-opt", "mlir-translate", "clang-19"):
         if not (Path("/usr/lib/llvm-19/bin") / tool).is_file() and not shutil.which(tool):
@@ -79,7 +79,7 @@ def test_unified_cli_packages_and_pure_c_runtime_x86_and_rvv_4t(tmp_path: Path):
         [
             sys.executable, "-B", "-m", "aether.cli",
             "--bytecode", str(bc_path), "--out-dir", str(pkg_npu),
-            "--backend", "npu_sim", "--target-json", str(REPO_ROOT / "targets/npu/custom_npu_256k.json"),
+            "--backend", "npu_sim", "--target-json", str(REPO_ROOT / "src/midend/targets/npu/custom_npu_256k.json"),
             "--fuse", "--static-plan",
         ],
         check=True, capture_output=True, text=True,

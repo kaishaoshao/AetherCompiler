@@ -197,7 +197,7 @@ def inspect_handwritten_rvv_microkernel(work_dir: Path) -> dict:
     """Compile runtime/rvv_microkernel.c to RV64GCV and inspect exact RVV 1.0 instructions."""
     clang_bin = _find_tool("clang-19")
     objdump_bin = _find_tool("llvm-objdump-19")
-    mk_c = _AETHER_REPO / "backends" / "riscv" / "runtime" / "rvv_microkernel.c"
+    mk_c = _AETHER_REPO / "src" / "backends" / "riscv" / "runtime" / "rvv_microkernel.c"
     obj_p = work_dir / "rvv_microkernel.rv64gcv.o"
 
     subprocess.run(
@@ -259,7 +259,7 @@ def inspect_handwritten_rvv_microkernel(work_dir: Path) -> dict:
 def run_multicore_and_regblock_qemu(work_dir: Path, iters: int = 3) -> dict:
     """Compile & run live freestanding 1T/2T/4T RISC-V GEMM benchmark on qemu-riscv64."""
     clang_bin = _find_tool("clang-19")
-    rt_c = _AETHER_REPO / "backends" / "riscv" / "runtime" / "riscv_freestanding_rt.c"
+    rt_c = _AETHER_REPO / "src" / "backends" / "riscv" / "runtime" / "riscv_freestanding_rt.c"
     bench_c = work_dir / "mc_bench.c"
     elf_p = work_dir / "mc_bench.rv64gc.elf"
     bench_c.write_text(MULTICORE_BENCH_C, encoding="utf-8")

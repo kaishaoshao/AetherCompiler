@@ -22,8 +22,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -32,8 +32,8 @@ HAS_LLVM19 = (
     shutil.which("clang-19") is not None
     or Path("/usr/lib/llvm-19/bin/clang-19").exists()
 )
-HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt").exists()
-HAS_AETHER_RUN = (REPO_ROOT / "build" / "runtime" / "aether-run").exists()
+HAS_AETHER_OPT = (REPO_ROOT / "build" / "bin" / "aether-opt").exists()
+HAS_AETHER_RUN = (REPO_ROOT / "build" / "bin" / "aether-run").exists()
 
 
 def _export_swiglu_bc(out_path: Path) -> Path:
@@ -83,7 +83,7 @@ def test_cuda_target_specs_and_contract_guard(tmp_path: Path):
     from midend.run_midend import MIDEND_CONTRACT_VERSION, validate_midend_contract
 
     for fname in ("nvidia_rtx5060ti_sm120.json", "nvidia_rtx_pro6000_sm120.json"):
-        p = REPO_ROOT / "targets" / "gpu" / fname
+        p = REPO_ROOT / "src" / "midend" / "targets" / "gpu" / fname
         assert p.is_file(), f"Missing target spec {p}"
         data = json.loads(p.read_text(encoding="utf-8"))
         assert "target_id" in data and "compute" in data and "memory_tiers" in data
@@ -157,7 +157,7 @@ def test_unified_cli_cuda_package_and_c_runtime_inspect(tmp_path: Path):
         sys.executable, "-B", "-m", "aether.cli",
         "--bytecode", str(bc),
         "--backend", "cuda",
-        "--target-json", str(REPO_ROOT / "targets" / "gpu" / "nvidia_rtx5060ti_sm120.json"),
+        "--target-json", str(REPO_ROOT / "src" / "midend" / "targets" / "gpu" / "nvidia_rtx5060ti_sm120.json"),
         "--fuse",
         "--static-plan",
         "--out-dir", str(out_dir),
@@ -172,7 +172,7 @@ def test_unified_cli_cuda_package_and_c_runtime_inspect(tmp_path: Path):
     assert (out_dir / pkg["ptx_path"]).is_file()
 
     if HAS_AETHER_RUN:
-        aether_run = REPO_ROOT / "build" / "runtime" / "aether-run"
+        aether_run = REPO_ROOT / "build" / "bin" / "aether-run"
         run_res = subprocess.run(
             [str(aether_run), str(pkg_path)],
             capture_output=True,

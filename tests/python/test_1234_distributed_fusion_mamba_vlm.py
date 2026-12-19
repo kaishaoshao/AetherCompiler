@@ -27,7 +27,7 @@ def _load(rel_path: str, name: str):
 def test_distributed_tp_ep_and_l3_horizontal_fusion() -> None:
     pytest.importorskip("torch")
     mod = _load(
-        "tutorials/ch10-distributed-and-fusion/run_distributed_tp_ep_and_fusion.py",
+        "benchmarks/examples/frontend/run_distributed_tp_ep_and_fusion.py",
         "run_dist_fusion",
     )
     tp_cos, tp_bc = mod.run_tp_swiglu_demo()
@@ -47,7 +47,7 @@ def test_real_mamba_130m_ssm_if_downloaded() -> None:
         pytest.skip("mamba-130m-hf not downloaded locally")
 
     mod = _load(
-        "tutorials/ch11-mamba-ssm-and-smolvlm/run_mamba_and_smolvlm.py",
+        "benchmarks/examples/frontend/run_mamba_and_smolvlm.py",
         "run_mamba_vlm",
     )
     text, p_cos, d_cos, bc_len = mod.run_mamba_130m_demo(model_dir, max_new_tokens=5)
@@ -63,7 +63,7 @@ def test_real_smolvlm_256m_vlm_if_downloaded() -> None:
         pytest.skip("SmolVLM-256M-Instruct not downloaded locally")
 
     mod = _load(
-        "tutorials/ch11-mamba-ssm-and-smolvlm/run_mamba_and_smolvlm.py",
+        "benchmarks/examples/frontend/run_mamba_and_smolvlm.py",
         "run_mamba_vlm",
     )
     v_cos, d_cos, v_bc, d_bc = mod.run_smolvlm_256m_demo(model_dir)

@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CORE_DIRS = ("compiler", "runtime", "backends", "midend", "python/aether", "tools")
+CORE_DIRS = ("src/frontend", "src/midend", "src/backends", "src/runtime", "src/tools", "models", "tools")
 
 
 @dataclass
@@ -182,6 +182,7 @@ def audit_repository(repo_root: Path = REPO_ROOT) -> dict:
         "layer_stats": layer_stats,
         "largest_files": [{"loc": l, "file": f} for l, f in file_locs[:10]],
         "top_cc_hotspots": [asdict(f) for f in by_cc[:15]],
+        "all_functions": [asdict(m) for m in funcs],
         "top_loc_functions": [asdict(f) for f in by_loc[:10]],
     }
 

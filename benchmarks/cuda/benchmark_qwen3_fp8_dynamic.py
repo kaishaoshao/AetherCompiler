@@ -19,7 +19,7 @@ import time
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for p in (str(REPO_ROOT), str(REPO_ROOT / "python")):
+for p in (str(REPO_ROOT), str(REPO_ROOT / "src" / "frontend" / "python")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--target-json",
         type=Path,
-        default=REPO_ROOT / "targets/gpu/nvidia_rtx_pro6000_sm120.json",
+        default=REPO_ROOT / "src/midend/targets/gpu/nvidia_rtx_pro6000_sm120.json",
         help="TargetProfile JSON under targets/gpu/",
     )
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/aether_cuda_bench"))

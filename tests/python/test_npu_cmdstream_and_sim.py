@@ -10,15 +10,15 @@ import sys
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-NPU_DIR = REPO_ROOT / "backends" / "npu_sim"
-NPU_BENCH_DIR = REPO_ROOT / "benchmarks" / "npu_sim"
-TARGETS_DIR = REPO_ROOT / "targets"
+NPU_DIR = REPO_ROOT / "src" / "backends" / "npu" / "sim"
+NPU_BENCH_DIR = REPO_ROOT / "benchmarks" / "npu"
+TARGETS_DIR = REPO_ROOT / "src" / "midend" / "targets"
 
 
 def _has_mlir_tools() -> bool:
     if not (Path("/usr/lib/llvm-19/bin/mlir-opt").is_file() or shutil.which("mlir-opt")):
         return False
-    aether_opt = REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt"
+    aether_opt = REPO_ROOT / "build" / "bin" / "aether-opt"
     return aether_opt.is_file() or shutil.which("aether-opt") is not None
 
 

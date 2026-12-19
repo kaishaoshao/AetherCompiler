@@ -23,7 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _has_tools() -> bool:
-    if not (REPO_ROOT / "build/compiler/tools/aether-opt/aether-opt").is_file():
+    if not (REPO_ROOT / "build/bin/aether-opt").is_file():
         return False
     for tool in ("mlir-opt", "mlir-translate", "clang-19"):
         if not (Path("/usr/lib/llvm-19/bin") / tool).is_file() and not shutil.which(tool):
@@ -47,8 +47,8 @@ def test_midend_flash_attention_causal_tail_parity_x86_and_rvv(tmp_path: Path):
     from aether.graph import Graph, TensorType, ops
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend, validate_midend_contract
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
-    from backends.x86_cpu.run_so_runtime import StandaloneAetherSoRuntime
+    from backends.x86.compile_x86 import compile_midend_to_so
+    from backends.x86.run_so_runtime import StandaloneAetherSoRuntime
     from backends.riscv.compile_riscv import compile_midend_to_riscv
     from backends.riscv.run_riscv_qemu import run_riscv_elf
 
@@ -112,8 +112,8 @@ def test_midend_flash_attention_s512_sram_reduction_ablation(tmp_path: Path):
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
-    from backends.x86_cpu.run_so_runtime import StandaloneAetherSoRuntime
+    from backends.x86.compile_x86 import compile_midend_to_so
+    from backends.x86.run_so_runtime import StandaloneAetherSoRuntime
 
     H, S, D = 8, 512, 64
     scale = 1.0 / math.sqrt(float(D))

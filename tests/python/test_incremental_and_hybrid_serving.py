@@ -26,8 +26,8 @@ import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -37,9 +37,9 @@ from aether.incremental import (
     synthesize_incremental,
 )
 
-AETHER_SERVE = REPO_ROOT / "build" / "runtime" / "aether-serve"
+AETHER_SERVE = REPO_ROOT / "build" / "bin" / "aether-serve"
 HAS_LLVM19 = shutil.which("clang-19") is not None or Path("/usr/lib/llvm-19/bin/clang-19").exists()
-HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt").exists()
+HAS_AETHER_OPT = (REPO_ROOT / "build" / "bin" / "aether-opt").exists()
 HAS_QEMU = (Path.home() / ".local" / "bin" / "qemu-riscv64").is_file() or shutil.which("qemu-riscv64") is not None
 
 
@@ -245,7 +245,7 @@ def test_synthesized_step_ir_and_state_contract_in_c99_multi_backend_serving(tmp
     for be, extra in [
         ("x86_cpu", []),
         ("riscv_gcv", ["--outline-ukernel", "--vlen", "256"]),
-        ("cuda", ["--target-json", str(REPO_ROOT / "targets/gpu/nvidia_rtx5060ti_sm120.json")]),
+        ("cuda", ["--target-json", str(REPO_ROOT / "src/midend/targets/gpu/nvidia_rtx5060ti_sm120.json")]),
     ]:
         out_dir = tmp_path / f"pkg_{be}"
         subprocess.run(

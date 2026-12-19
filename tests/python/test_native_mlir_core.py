@@ -9,7 +9,7 @@ import pytest
 
 
 def _import_native_core():
-    # 优先尝试已安装的 aether._core，若在仓库开发模式则自动探测 build/bindings/
+    # 优先尝试已安装的 aether._core，若在仓库开发模式则自动探测 build/src/frontend/bindings/
     try:
         import aether._core as core  # type: ignore[import-not-found]
         return core

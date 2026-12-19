@@ -1,6 +1,6 @@
 """End-to-End Multi-Backend Pure-C99 Continuous Batching Serving Verification.
 
-Proves that ONE zero-Python pure-C99 binary (`build/runtime/aether-serve` built on
+Proves that ONE zero-Python pure-C99 binary (`build/bin/aether-serve` built on
 `libaether_rt.a` + `aether_serving.c`) serves concurrent requests with Paged KV Pool
 and Speculative Decoding Rollback transparently across:
   1. `x86_cpu` (native x86_64 `.so`)
@@ -19,15 +19,15 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-AETHER_SERVE = REPO_ROOT / "build" / "runtime" / "aether-serve"
+AETHER_SERVE = REPO_ROOT / "build" / "bin" / "aether-serve"
 HAS_LLVM19 = shutil.which("clang-19") is not None or Path("/usr/lib/llvm-19/bin/clang-19").exists()
-HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt").exists()
+HAS_AETHER_OPT = (REPO_ROOT / "build" / "bin" / "aether-opt").exists()
 HAS_QEMU = (Path.home() / ".local" / "bin" / "qemu-riscv64").is_file() or shutil.which("qemu-riscv64") is not None
 
 
@@ -76,7 +76,7 @@ def test_pure_c99_serving_engine_multi_backend_parity(tmp_path: Path):
     pkg_rvv = _compile_pkg(bc, "riscv_gcv", tmp_path / "pkg_rvv", ["--outline-ukernel", "--vlen", "256"])
     pkg_cuda = _compile_pkg(
         bc, "cuda", tmp_path / "pkg_cuda",
-        ["--target-json", str(REPO_ROOT / "targets" / "gpu" / "nvidia_rtx5060ti_sm120.json")],
+        ["--target-json", str(REPO_ROOT / "src" / "midend" / "targets" / "gpu" / "nvidia_rtx5060ti_sm120.json")],
     )
 
     # 1. Serve 4 concurrent requests on x86_cpu via pure-C99 aether-serve

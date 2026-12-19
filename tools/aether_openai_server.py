@@ -20,7 +20,7 @@ import time
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RT_SO = REPO_ROOT / "build" / "runtime" / "libaether_rt_shared.so"
+DEFAULT_RT_SO = REPO_ROOT / "build" / "src" / "runtime" / "libaether_rt_shared.so"
 
 
 class _AetherLLMConfig(ctypes.Structure):

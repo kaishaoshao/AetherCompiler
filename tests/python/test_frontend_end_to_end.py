@@ -100,8 +100,8 @@ def test_mlp_interpreter_and_roofline() -> None:
 def test_mini_llama_prefill_and_decode_golden_parity() -> None:
     script_path = (
         Path(__file__).resolve().parents[2]
-        / "tutorials"
-        / "ch04-interpreter-and-llm"
+        / "benchmarks" / "examples"
+        / "frontend"
         / "run_mini_llama.py"
     )
     spec = importlib.util.spec_from_file_location("run_mini_llama", script_path)

@@ -15,6 +15,50 @@
 
 ---
 
+## [v0.3.0]（极简 6 顶层 Layout B + 通用 GPU 自动代码生成 + Blackwell 双超 vLLM + 35B MoE + 全仓零 CC>80） - 2026-12-19
+
+> **版本范围说明**：`v0.3.0` 完成了编译器工程体系的全面收口：采用**极简 6 顶层纵向内聚架构（Layout B）**、新增**摆脱手写 Kernel 依赖的通用 MLIR `linalg.generic -> gpu -> NVVM -> PTX 8.5` 自动代码生成通路**、在 RTX PRO 6000 Blackwell 单一动态 `.so` 上实现 **`B=1` (`118.3%`) 与 `B=64` (`100.6%`) 双双超越官方 `vLLM 0.32.0`**、打通真实 **`Qwen4-35B-A3B` 256 专家稀疏 MoE `grouped_matmul` 三层编译链路**，并将全仓 1,159 个函数的圈复杂度收敛至 **0 个 `CC > 80`**。`main` 分支与 `v0.1.0` / `v0.2.0` 历史 Tag 继续保持冻结。
+
+### 新增功能（Added）
+
+#### 1. 通用 MLIR GPU 自动代码生成（摆脱“手写 Kernel 依赖”）
+- **新增 `--aether-gpu-auto-codegen` Pass（`src/backends/cuda/lib/AetherGPUAutoCodegen.cpp`）**：
+  - 自动捕获 `--aether-outline-cuda-kernels` 之后剩余的任意并行 `linalg.generic`（支持 1D–4D、动态维度、广播、转置及任意 `arith.*` / `math.*` 融合计算链，如 `GELU`、`Tanh`、`Sigmoid`、`Softplus`、`Erf`、`Sub`、`Div`、`Pow` 等），生成 `gpu.module @aether_auto_gpu_kernels`（Bare-Ptr NVVM ABI）。
+  - 内置**零 `libdevice` / 零 CUDA Toolkit 自包含 PTX SFU 降级**（`ex2.approx.f32` / `lg2.approx.f32` / `sqrt.approx.f32` / `rsqrt.approx.f32` / `sin/cos.approx.f32` / 无溢出 `tanh` / A&S 7.1.26 `erf`），自动克隆被捕获的外部 `arith.constant`，产出**零 `.extern`、零 `.local` Spill** 的原生 PTX 8.5。
+  - 在 `src/backends/cuda/compile_cuda.py` 中经 `mlir-opt (convert-gpu-to-nvvm) -> mlir-translate -> llc -march=nvptx64` 自动编译并合入同一份嵌入式 PTX 模块，由模块化分发器 `src/backends/cuda/runtime/cuda_auto_codegen_rt.c.inc`（`@aether_cuda_launch_auto_kernel`）透明接入 GPU 常驻显存与 CUDA Graph。
+  - 新增 MLIR FileCheck 回归（`tests/mlir/Conversion/aether_gpu_auto_codegen.mlir`）与端到端 Pytest（`test_mlir_gpu_auto_codegen_arbitrary_untemplated_ops_to_ptx85`）。
+
+#### 2. Blackwell 单一动态 `.so` 双超官方 `vLLM 0.32.0`（48 个零 Spill PTX 8.5 内核）
+- **三项跨阶段编译器融合 Pass（`src/backends/cuda/lib/CUDAHorizontalFusion.cpp`）**：
+  - 基于块序覆写活性分析（`bufferDeadAfter`，安全穿透中端跨层 Scratch Buffer 复用），实现：
+    1. `fuseQKNormRoPEAndKVWrite`（每层 5→1，28 层消减 112 次启动）
+    2. `fuseFP8MatmulAddRMSNorm`（`O_proj`/`Down_proj` Split-K 规约直接融进 Residual Add + RMSNorm + FP8 输出，消减 56 次 `reduce_splitk` 启动）
+    3. `fuseMatmulArgmax`（3-Stage `cp.async` BF16 MMA LM-Head + 块内 Warp-Shuffle Argmax，将 `B=64` 下的 `77.8 MB` Logits HBM 往返压缩至 `607 KB`）
+- **RTX PRO 6000 Blackwell 真实 28 层 `Qwen3-0.6B-FP8` 实测（单一动态 `.so`, `T=?, B=?`）**：
+  - **`B=64` Decode**：**`1.9105 ms/step` (`33,499.6 tok/s` = `100.6%` of official `vLLM 0.32.0`)**，较基线 `4.1117 ms` 提速 **`2.15×`**。
+  - **`B=1` Decode**：**`1.3249 ms/tok` (`754.8 tok/s` = `118.3%` of official `vLLM 0.32.0`)**，**`65/65` Token 比特级一致**。
+  - 全部 **48 个** 内嵌 PTX 8.5 内核经 CI 严格锁定 **`0 B` `.local` Spill**。
+
+#### 3. 35B 稀疏 MoE 3D `aether.grouped_matmul` 三层编译链路与真机验证
+- 中端语义标注（`aether.semantic_op = "grouped_matmul"`）→ CUDA Outlining（`matchGroupedMatmulLoop` 解析 `scf.for iter_args`，清扫死 `fill`/`copy`，`cuda_full_graph=True, rem_cpu=0`）→ 模块化零 Spill 内核 `src/backends/cuda/runtime/kernels/moe_grouped.c.inc`（#47 FP32 + #48 16B 合并 BF16，`O(1)` 空专家跳过 + 4-Token 寄存器权重复用）。
+- 真实 **`Qwen4-35B-A3B` Layer-0（256 专家, `H=2048, I=512, top-8`）** Blackwell 实测：`B=1` (8/256 激活, `96.9%` 稀疏) **`0.0820 ms/layer`**；`B=64` (216/256 激活) **`1.3399 ms/layer` (`1,014.2 GB/s` 持续有效带宽)**，**`CosSim = 1.0000000`**（`max_err <= 2.8e-9`）。
+
+#### 4. NPU 64-bit ISA/ISS 与 C99 连续批 OpenAI 服务
+- 新增 `src/backends/npu/isa/`（64-bit 定长二进制 ISA 编码器与纯 C99 `aether-npu-iss` 指令集仿真器）与 `tools/aether_openai_server.py`（纯 C99 连续批引擎 + OpenAI `/v1/chat/completions` SSE 服务）。
+- 新增分函数源码精讲教程 `Ch40`（中端 Pass）与 `Ch41`（CUDA 融合与通用自动代码生成）。
+
+### 重构与工程治理（Changed / Refactored）
+- **极简 6 顶层 Layout B 目录重构**：将原 15 个碎片化顶层目录收敛为 **`src/`、`models/`、`tests/`、`benchmarks/`、`docs/`、`tools/`**；每个后端（`src/backends/{cuda,riscv,npu,x86}/`）纵向自包含 C++ Pass、Python 编排与设备运行时；40 个碎教程目录整理为 `docs/tutorials/{01-frontend,02-midend,03-backends,04-runtime-serving}/`；统一输出至 `build/bin/*` 与 `build/lib/*`。
+- **全仓圈复杂度彻底治理**：完成 8 大热点重构（含 `AetherOutlineCUDAKernels.cpp`、`CUDAHorizontalFusion.cpp`、`AetherStaticMemoryPlan.cpp`、`AetherEmitNPUCmdStream.cpp`、`onnx_importer.py`、`torch_export.py`、`engine.py`、`torch_backend.py`），全仓 **0 个函数 `CC > 80`**（Max CC 从 `173 → 75`，Avg CC `6.91`），并由 `tests/python/test_architecture_layering.py` 永久锁死在 CI 中。
+
+### 质量门禁验证（Verified）
+- **Gate 1（Release 构建 + CTest）**：**`46/46`** 通过
+- **Gate 2（Midend-Only 独立构建，三后端全关）**：**`39/39`** 通过
+- **Gate 3（全量 `.venv` Pytest + 架构/复杂度门禁）**：**`104 passed, 0 failed`**
+- **Gate 4（Clang-19 ASan + UBSan 构建 + CTest）**：**`46/46`** 通过
+
+---
+
 ## [v0.2.0]（三层解耦中端 + 四大可插拔后端 + 纯 C99 运行时 / Midend & Pluggable Backends） - 2026-12-17
 
 > **版本范围说明**：`v0.2.0` 在保持 `v0.1.0` 前端冻结契约（`.aetherbc` ABI v1.0）完全兼容的基础上，建成 **严格物理三层隔离架构（Frontend → 契约 #1 `.aetherbc` → Midend 契约 #2 `.mid.mlir` → 四大可插拔后端）**、**零依赖纯 C99 推理运行时 `libaether_rt.a`**、**双 Blackwell 实机验证的零 `nvcc` NVIDIA CUDA NVPTX64 后端**、**手写 RVV 1.0 微核 + 裸机 `clone()` 多核线程池** 与 **软硬件协同 DSE 架构师自动报告器**。`main` 分支与 `v0.1.0` 历史 Tag 保持冻结。

@@ -35,8 +35,8 @@ RV_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(RV_DIR) not in sys.path:
     sys.path.insert(0, str(RV_DIR))
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 
 from aether.dtype import DType, DeviceRef
 from aether.graph import Graph, TensorType, Weight, ops
@@ -199,7 +199,7 @@ int aether_rv_main(void) {{
             [
                 clang_bin, "--target=riscv64-unknown-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
                 "-O3", "-ffreestanding", "-nostdlib", "-static", "-fuse-ld=lld-19",
-                str(dc), str(REPO_ROOT / "backends/riscv/runtime/rvv_microkernel.c"), str(REPO_ROOT / "backends/riscv/runtime/riscv_freestanding_rt.c"),
+                str(dc), str(REPO_ROOT / "src/backends/riscv/runtime/rvv_microkernel.c"), str(REPO_ROOT / "src/backends/riscv/runtime/riscv_freestanding_rt.c"),
                 "-o", str(elf),
             ],
             check=True,

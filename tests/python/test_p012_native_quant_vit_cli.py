@@ -208,7 +208,7 @@ def test_real_vit_tiny_and_cli_bundle_if_downloaded(tmp_path: Path) -> None:
     if not (model_dir / "model.safetensors").exists():
         pytest.skip("vit-tiny-patch16-224 not downloaded locally")
 
-    mod = _load_demo_module("tutorials/ch09-vision-and-frontend-opt/run_vit_tiny_and_cli.py", "run_vit_tiny")
+    mod = _load_demo_module("benchmarks/examples/frontend/run_vit_tiny_and_cli.py", "run_vit_tiny")
     cos1, cos2, bc_len = mod.run_vit_tiny_demo(model_dir)
     assert cos1 > 0.999999 and cos2 > 0.999999 and bc_len > 1000
 
@@ -231,7 +231,7 @@ def test_real_qwen3_0_6b_fp8_if_downloaded() -> None:
         pytest.skip("Qwen3-0.6B-FP8 not downloaded locally")
 
     mod = _load_demo_module(
-        "tutorials/ch08-native-mlir-and-quantization/run_quantized_llms_and_native_bc.py",
+        "benchmarks/examples/frontend/run_quantized_llms_and_native_bc.py",
         "run_quant_llms",
     )
     text, cos, bc_len = mod.run_qwen3_fp8_demo(model_dir, max_new_tokens=5)
@@ -248,7 +248,7 @@ def test_real_qwen2_5_0_5b_awq_int4_if_downloaded() -> None:
         pytest.skip("Qwen2.5-0.5B-Instruct-AWQ not downloaded locally")
 
     mod = _load_demo_module(
-        "tutorials/ch08-native-mlir-and-quantization/run_quantized_llms_and_native_bc.py",
+        "benchmarks/examples/frontend/run_quantized_llms_and_native_bc.py",
         "run_quant_llms",
     )
     text, cos, bc_len = mod.run_qwen2_awq_demo(model_dir, max_new_tokens=5)

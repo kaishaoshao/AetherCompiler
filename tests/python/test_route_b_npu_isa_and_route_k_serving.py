@@ -18,16 +18,16 @@ import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-ISS_BIN = REPO_ROOT / "build" / "runtime" / "aether-npu-iss"
-SERVE_BIN = REPO_ROOT / "build" / "runtime" / "aether-serve"
-RT_SHARED = REPO_ROOT / "build" / "runtime" / "libaether_rt_shared.so"
+ISS_BIN = REPO_ROOT / "build" / "bin" / "aether-npu-iss"
+SERVE_BIN = REPO_ROOT / "build" / "bin" / "aether-serve"
+RT_SHARED = REPO_ROOT / "build" / "src" / "runtime" / "libaether_rt_shared.so"
 HAS_LLVM19 = (shutil.which("clang-19") is not None or Path("/usr/lib/llvm-19/bin/clang-19").is_file())
-HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt").is_file()
+HAS_AETHER_OPT = (REPO_ROOT / "build" / "bin" / "aether-opt").is_file()
 
 
 @pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT and ISS_BIN.is_file()), reason="Requires LLVM-19, aether-opt, aether-npu-iss")
@@ -41,9 +41,9 @@ def test_route_b_npu_64bit_isa_compile_iss_exec_and_x86_parity(tmp_path: Path):
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend
     from backends.registry import compile_midend_for_backend
-    from backends.npu_isa.compile_npu_isa import execute_npu_isa_firmware
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
-    from backends.x86_cpu.run_so_runtime import StandaloneAetherSoRuntime
+    from backends.npu.isa.compile_npu_isa import execute_npu_isa_firmware
+    from backends.x86.compile_x86 import compile_midend_to_so
+    from backends.x86.run_so_runtime import StandaloneAetherSoRuntime
 
     dev = DeviceRef.CPU(0)
     M, H, Inter = 4, 32, 64
@@ -96,10 +96,10 @@ def test_route_b_npu_64bit_isa_compile_iss_exec_and_x86_parity(tmp_path: Path):
     assert stats["total_cycles"] > 0 and stats["cube_cycles"] > 0 and stats["dma_bytes"] > 0
 
 
-@pytest.mark.skipif(not ISS_BIN.is_file(), reason="Requires build/runtime/aether-npu-iss")
+@pytest.mark.skipif(not ISS_BIN.is_file(), reason="Requires build/bin/aether-npu-iss")
 def test_route_b_npu_isa_fp8_block128_and_argmax_direct_iss(tmp_path: Path):
     """Directly test 64-bit `CUBE_GEMM_FP8` (FP8 E4M3FN Block-128) + `VEC_ARGMAX` on `aether-npu-iss`."""
-    from backends.npu_isa.compile_npu_isa import (
+    from backends.npu.isa.compile_npu_isa import (
         OP_CUBE_GEMM_FP8, OP_HALT, OP_SET_ADDR, OP_SYNC_BARRIER, OP_VEC_ARGMAX, encode_insn,
     )
 
@@ -171,7 +171,7 @@ def test_route_k_c99_continuous_batching_and_openai_http_sse_server(tmp_path: Pa
     from aether.models.qwen3.paged_model import PagedQwen3ForCausalLM
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
+    from backends.x86.compile_x86 import compile_midend_to_so
     from tools.aether_openai_server import C99ContinuousBatchingBackend, make_openai_server
 
     dev = DeviceRef.CPU(0)
@@ -275,7 +275,7 @@ def test_repo_complexity_auditor_and_new_code_hygiene():
     # Every function in our new Route B & Route K C99/Python files must remain cleanly modular!
     for f in rep["top_cc_hotspots"]:
         assert f["file"] not in (
-            "runtime/lib/NPU/aether_npu_iss.c",
-            "runtime/lib/Serving/aether_llm_engine.c",
+            "src/runtime/lib/NPU/aether_npu_iss.c",
+            "src/runtime/lib/Serving/aether_llm_engine.c",
             "tools/aether_openai_server.py",
         ), f"New Route B/K file appeared in Top-15 complexity hotspots: {f}"

@@ -57,3 +57,12 @@ AetherCompiler **不依赖 PyTorch / cuBLAS / cuDNN / TensorRT**，完整执行�
 | **Decode (`B=1`)** | **`1.3249 ms/tok` (`754.8 tok/s`)** | `1.5677 ms/tok` (`637.9 tok/s`) | **`118.3%` of vLLM（领先 +18.3%）**，65/65 Token 比特级一致 |
 | **Decode (`B=64`)** | **`1.9105 ms/step` (`33,499.6 tok/s`)** | `1.924 ms/step` (`33,286 tok/s`) | **`100.6%` of vLLM**（融合 QK-Norm/RoPE/KV + 融合 Split-K/Add-RMSNorm + 融合 BF16 LM-Head/Argmax，提速 `2.15×`） |
 | **35B MoE (`Qwen4-35B-A3B`)** | **`0.0820 ms/L` (`B=1`) / `1.3399 ms/L` (`B=64`, `1,014.2 GB/s`)** | — | 真实 256-Expert Layer-0 权重，`O(1)` 空专家跳过，**`CosSim = 1.0000000`** |
+
+
+---
+
+## 5. 通用 MLIR→NVVM→PTX 8.5 自动代码生成（`--aether-gpu-auto-codegen`）
+
+为彻底摆脱“新算子必须手写 CUDA Kernel”的限制，`src/backends/cuda/lib/AetherGPUAutoCodegen.cpp` 提供了通用回退编译管线：
+- 在 `--aether-outline-cuda-kernels` 之后运行，自动捕获所有剩余并行 `linalg.generic`（1D–4D、动态维度、广播、转置、任意 `arith`/`math` 融合链，如 `GELU`/`Tanh`/`Sigmoid`/`Softplus`/`Erf`/`Sub`/`Div`）。
+- 自动发射自包含 `gpu.module @aether_auto_gpu_kernels`（内联 PTX SFU 指令，**零 `libdevice` `.extern`、零 `.local` Spill**），经 `mlir-opt (convert-gpu-to-nvvm) -> mlir-translate -> llc -march=nvptx64` 编译为 PTX 8.5 并合入同一份 `CUmodule`，通过 `src/backends/cuda/runtime/cuda_auto_codegen_rt.c.inc` 共享 GPU 常驻显存与 CUDA Graph。

@@ -1,3 +1,5 @@
+add_subdirectory(runtime)
+
 # ==============================================================================
 # CTest 集成：C++ Contract 往返 + C99 Runtime + MLIR FileCheck（LLVM 分层目录）
 #   tests/mlir/Dialect/      - 正向方言校验、Legalize、控制流、Paged KV
@@ -156,6 +158,10 @@ if(FILECHECK_BIN)
     add_test(
       NAME mlir_conv_aether_outline_cuda_full_ops
       COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_outline_cuda_full_ops.mlir --aether-to-linalg='flash-attention=true flash-br=32 flash-bc=32' --aether-linalg-fuse --canonicalize | ${MLIR_OPT_BIN} --one-shot-bufferize='bufferize-function-boundaries function-boundary-type-conversion=identity-layout-map' | $<TARGET_FILE:aether-opt> --aether-outline-cuda-kernels | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_outline_cuda_full_ops.mlir"
+    )
+    add_test(
+      NAME mlir_conv_aether_gpu_auto_codegen
+      COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_gpu_auto_codegen.mlir --aether-gpu-auto-codegen | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_gpu_auto_codegen.mlir"
     )
   endif()
 

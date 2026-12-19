@@ -20,7 +20,7 @@ import time
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-for p in (REPO_ROOT / "python", REPO_ROOT / "build" / "bindings", REPO_ROOT / "backends/riscv"):
+for p in (REPO_ROOT / "src" / "frontend" / "python", REPO_ROOT / "build" / "src" / "frontend" / "bindings", REPO_ROOT / "backends/riscv"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
@@ -29,7 +29,7 @@ from run_riscv_qemu import run_riscv_elf
 import run_qwen3_0_6b_layer_riscv as q3_mod
 
 MODELS_DIR = Path("/home/kaikai/learn/models")
-NPU_JSON = REPO_ROOT / "targets/npu/custom_npu_256k.json"
+NPU_JSON = REPO_ROOT / "src/midend/targets/npu/custom_npu_256k.json"
 
 
 def _cos_diff(actual: np.ndarray, gold: np.ndarray) -> tuple[float, float]:

@@ -1,5 +1,5 @@
 """End-to-end decoupled midend handoff verification:
-Frontend `.aetherbc` + `weights_plan.json` -> standalone `backends/x86_cpu/` -> LLVM x86_64 `.so`
+Frontend `.aetherbc` + `weights_plan.json` -> standalone `src/backends/x86/` -> LLVM x86_64 `.so`
 -> pure `ctypes + numpy` runtime numerical parity vs Frontend `AetherInterpreter`!
 """
 from __future__ import annotations
@@ -11,14 +11,14 @@ import shutil
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEMO_SCRIPT = REPO_ROOT / "examples" / "x86_cpu" / "demo_e2e_handoff.py"
+DEMO_SCRIPT = REPO_ROOT / "benchmarks" / "examples" / "x86_cpu" / "demo_e2e_handoff.py"
 
 
 def _has_llvm19_backend_tools() -> bool:
     for tool in ("mlir-opt", "mlir-translate", "clang-19"):
         if not (Path("/usr/lib/llvm-19/bin") / tool).is_file() and not shutil.which(tool):
             return False
-    aether_opt = REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt"
+    aether_opt = REPO_ROOT / "build" / "bin" / "aether-opt"
     return aether_opt.is_file() or shutil.which("aether-opt") is not None
 
 

@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _has_all_tools() -> bool:
-    opt = REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt"
+    opt = REPO_ROOT / "build" / "bin" / "aether-opt"
     if not opt.is_file():
         return False
     for tool in ("mlir-opt", "mlir-translate", "clang-19"):
@@ -37,7 +37,7 @@ def _has_all_tools() -> bool:
 
 
 def test_shared_targets_directory_all_profiles_valid():
-    targets_dir = REPO_ROOT / "targets"
+    targets_dir = REPO_ROOT / "src" / "midend" / "targets"
     expected = {
         "edge_npu_128k.json",
         "custom_npu_256k.json",
@@ -91,11 +91,11 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     from aether.graph import Graph, TensorType, Weight, ops
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend, validate_midend_contract
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
-    from backends.x86_cpu.run_so_runtime import StandaloneAetherSoRuntime
+    from backends.x86.compile_x86 import compile_midend_to_so
+    from backends.x86.run_so_runtime import StandaloneAetherSoRuntime
     from backends.riscv.compile_riscv import compile_midend_to_riscv
     from backends.riscv.run_riscv_qemu import run_riscv_elf
-    from backends.npu_sim.npu_sim import compile_midend_to_npu_cmdstream, simulate_npu_cmdstream
+    from backends.npu.sim.npu_sim import compile_midend_to_npu_cmdstream, simulate_npu_cmdstream
 
     # 1. Frontend: freeze Contract #1 (.aetherbc)
     dev = DeviceRef.CPU(0)
@@ -127,7 +127,7 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     manifest = compile_aetherbc_to_midend(
         bc_path,
         mid_dir,
-        target_json=REPO_ROOT / "targets" / "npu" / "custom_npu_256k.json",
+        target_json=REPO_ROOT / "src" / "midend" / "targets" / "npu" / "custom_npu_256k.json",
         fuse=True,
         schedule_min_peak=True,
         static_plan=True,
@@ -166,7 +166,7 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     npu_cs = compile_midend_to_npu_cmdstream(
         manifest_path,
         tmp_path / "be_npu",
-        target_json=REPO_ROOT / "targets" / "npu" / "custom_npu_256k.json",
+        target_json=REPO_ROOT / "src" / "midend" / "targets" / "npu" / "custom_npu_256k.json",
         enable_pingpong=True,
     )
     sim = simulate_npu_cmdstream(npu_cs)

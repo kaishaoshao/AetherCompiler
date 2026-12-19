@@ -11,13 +11,13 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 HAS_LLVM19 = shutil.which("clang-19") is not None or Path("/usr/lib/llvm-19/bin/clang-19").exists()
-HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt").exists()
+HAS_AETHER_OPT = (REPO_ROOT / "build" / "bin" / "aether-opt").exists()
 
 
 @pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT), reason="Requires LLVM-19 and aether-opt")
@@ -140,7 +140,7 @@ def test_cuda_v4_ptx_contains_bf16_fp8_mma_and_cp_async(tmp_path: Path):
     ptx_out = tmp_path / "v4.ptx"
     subprocess.run(
         [clang, "--target=nvptx64-nvidia-cuda", "-march=sm_89", "-O3", "-S", "-x", "c",
-         str(REPO_ROOT / "backends/cuda/runtime/aether_cuda_kernels.c"), "-o", str(ptx_out)],
+         str(REPO_ROOT / "src/backends/cuda/runtime/aether_cuda_kernels.c"), "-o", str(ptx_out)],
         check=True,
     )
     ptx = ptx_out.read_text(encoding="utf-8")
@@ -213,7 +213,7 @@ def test_mlir_compiler_horizontal_mlp_and_add_rmsnorm_fusion(tmp_path: Path):
     CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc, opt_pipeline=False)
     manifest = compile_aetherbc_to_midend(bc, tmp_path / "mid", fuse=True, static_plan=True)
 
-    aether_opt = str(REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt")
+    aether_opt = str(REPO_ROOT / "build" / "bin" / "aether-opt")
     res = subprocess.run(
         [
             aether_opt,
@@ -273,3 +273,51 @@ def test_mlir_compiler_moe_grouped_matmul_cuda_outlining(tmp_path: Path):
     assert ir.count("call @aether_cuda_grouped_matmul_i32_f32(") == 3
     assert "call @aether_cuda_swiglu_f32(" in ir
     assert "linalg.fill" not in ir
+
+
+@pytest.mark.skipif(not (HAS_LLVM19 and HAS_AETHER_OPT), reason="Requires LLVM-19 and aether-opt")
+def test_mlir_gpu_auto_codegen_arbitrary_untemplated_ops_to_ptx85(tmp_path: Path):
+    """Prove `--aether-gpu-auto-codegen` lowers arbitrary un-templated ops (GELU, Sub, Sigmoid,
+    ReLU, Tanh) directly from MLIR `linalg.generic -> gpu.module -> NVVM -> PTX 8.5` with
+    ZERO handwritten kernels, ZERO `.extern` libdevice calls, ZERO `.local` spills, and full-graph GPU lowering."""
+    from aether.dtype import DType, DeviceRef
+    from aether.graph import Graph, SymbolicDim, TensorType, Weight, ops
+    from aether.nn import CompiledModel
+    from midend.run_midend import compile_aetherbc_to_midend
+    from backends.cuda.compile_cuda import compile_midend_to_cuda
+
+    dev = DeviceRef.CPU(0)
+    M = SymbolicDim("M")
+    w = Weight("auto.w", DType.f32, [64, 128], device=dev)
+    with Graph(
+        "auto_cg_unit",
+        [TensorType(DType.f32, [M, 64], device=dev), TensorType(DType.f32, [M, 128], device=dev)],
+    ) as g:
+        ops.assume(M, "le", 32)
+        x, b = g.inputs
+        h = x @ g.add_weight(w)
+        out = ops.add(ops.sigmoid(ops.sub(ops.gelu(h), b)), ops.tanh(ops.relu(h)))
+        g.output(out)
+
+    bc = tmp_path / "auto_cg.aetherbc"
+    CompiledModel(g.build_ir(run_pipeline=True)).export_aetherbc(bc, opt_pipeline=True)
+    mid = compile_aetherbc_to_midend(bc, tmp_path / "mid", fuse=True, static_plan=True)
+    abi = compile_midend_to_cuda(mid["midend_manifest_path"], tmp_path / "cu", auto_codegen=True)
+
+    assert abi["cuda_full_graph"] is True
+    assert abi["cuda_remaining_cpu_ops"] == 0
+    assert abi["auto_codegen_gpu_kernels"] >= 1
+    assert abi["outlined_cuda_fp32_calls"] == 1
+
+    ptx = Path(abi["ptx_path"]).read_text(encoding="utf-8")
+    assert ".visible .entry aether_auto_kernel_0(" in ptx
+    assert ".extern" not in ptx, "Auto-codegen PTX must be 100% self-contained (zero libdevice .extern)"
+    spills = [
+        seg.splitlines()[0].split("(")[0].strip()
+        for seg in ptx.split(".visible .entry ")[1:]
+        if ".local" in seg
+    ]
+    assert not spills, f"Found .local spills in auto-codegen PTX: {spills}"
+
+    nm_out = subprocess.run(["nm", "-D", abi["shared_library"]], capture_output=True, text=True, check=True).stdout
+    assert "_mlir_ciface_aether_cuda_launch_auto_kernel" in nm_out

@@ -8,17 +8,17 @@ import sys
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-HAS_AETHER_OPT = (REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt").exists()
+HAS_AETHER_OPT = (REPO_ROOT / "build" / "bin" / "aether-opt").exists()
 
 
 @pytest.mark.skipif(not HAS_AETHER_OPT, reason="Requires built aether-opt")
 def test_codesign_dse_quick_sweep_and_monotonicity(tmp_path: Path):
-    from benchmarks.npu_sim.codesign_dse_report import DSE_SCHEMA_VERSION, run_codesign_dse
+    from benchmarks.npu.codesign_dse_report import DSE_SCHEMA_VERSION, run_codesign_dse
 
     out_dir = tmp_path / "dse_report"
     res = run_codesign_dse(out_dir, quick=True)

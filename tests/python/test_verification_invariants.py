@@ -31,8 +31,8 @@ from aether.interpreter import AetherInterpreter, PrecisionDebugger, RefTensor
 def _load_mini_llama_module():
     script_path = (
         Path(__file__).resolve().parents[2]
-        / "tutorials"
-        / "ch04-interpreter-and-llm"
+        / "benchmarks" / "examples"
+        / "frontend"
         / "run_mini_llama.py"
     )
     spec = importlib.util.spec_from_file_location("run_mini_llama_verify", script_path)

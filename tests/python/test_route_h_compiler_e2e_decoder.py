@@ -27,8 +27,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "python"))
+if str(REPO_ROOT / "src" / "frontend" / "python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src" / "frontend" / "python"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -37,9 +37,9 @@ HAS_LLVM19 = (
     or Path("/usr/lib/llvm-19/bin/clang-19").exists()
 )
 HAS_AETHER_OPT = (
-    REPO_ROOT / "build" / "compiler" / "tools" / "aether-opt" / "aether-opt"
+    REPO_ROOT / "build" / "bin" / "aether-opt"
 ).exists()
-HAS_AETHER_RT = (REPO_ROOT / "build" / "runtime" / "libaether_rt.a").exists()
+HAS_AETHER_RT = (REPO_ROOT / "build" / "lib" / "libaether_rt.a").exists()
 
 
 def _build_decoder_bc(
@@ -279,9 +279,9 @@ int main(int argc, char **argv) {
         [
             clang_bin,
             "-O2",
-            f"-I{REPO_ROOT / 'runtime' / 'include'}",
+            f"-I{REPO_ROOT / 'src' / 'runtime' / 'include'}",
             str(harness_c),
-            str(REPO_ROOT / "build" / "runtime" / "libaether_rt.a"),
+            str(REPO_ROOT / "build" / "lib" / "libaether_rt.a"),
             "-ldl",
             "-lm",
             "-pthread",
@@ -299,7 +299,7 @@ int main(int argc, char **argv) {
 def test_route_h_2layer_fp32_full_decoder_x86_and_cuda(tmp_path: Path):
     from midend.run_midend import compile_aetherbc_to_midend
     from backends.cuda.compile_cuda import compile_midend_to_cuda
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
+    from backends.x86.compile_x86 import compile_midend_to_so
 
     bc = _build_decoder_bc(
         tmp_path / "dec2l_fp32.aetherbc",
@@ -353,7 +353,7 @@ def test_route_h_4layer_fp8_b1_decode_and_standalone_elf(tmp_path: Path):
     """Covers B=1 decode (`num_tokens=1, batch_size=1`) canonicalize loop-folding immunity + FP8 zero-init fusion + standalone static-linked ELF."""
     from midend.run_midend import compile_aetherbc_to_midend
     from backends.cuda.compile_cuda import compile_midend_to_cuda
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
+    from backends.x86.compile_x86 import compile_midend_to_so
 
     bc = _build_decoder_bc(
         tmp_path / "dec4l_fp8_b1.aetherbc",
@@ -420,7 +420,7 @@ int main(void) {
             f"-I{cuda_dir}",
             str(cuda_dir / "dec4l_fp8_b1.cuda.ll"),
             str(cuda_dir / "dec4l_fp8_b1.entry_thunk.c"),
-            str(REPO_ROOT / "backends" / "cuda" / "runtime" / "cuda_driver_rt.c"),
+            str(REPO_ROOT / "src" / "backends" / "cuda" / "runtime" / "cuda_driver_rt.c"),
             str(main_c),
             "-ldl",
             "-lm",
@@ -451,8 +451,8 @@ def test_route_hplus_qwen3_2layer_fp8_full_graph_and_aetherw_mmap_c99(tmp_path: 
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend
     from backends.cuda.compile_cuda import compile_midend_to_cuda
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
-    sys.path.insert(0, str(REPO_ROOT / "runtime" / "tools"))
+    from backends.x86.compile_x86 import compile_midend_to_so
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
     from aether_weight_pack import pack_arrays_to_aetherw
 
     # --- Part 1: 2-Layer FP8 PagedQwen3ForCausalLM -> 100% CUDA Full-Graph + Horizontal Fusion ---
@@ -576,9 +576,9 @@ int main(int argc, char **argv) {
         [
             clang_bin,
             "-O2",
-            f"-I{REPO_ROOT / 'runtime' / 'include'}",
+            f"-I{REPO_ROOT / 'src' / 'runtime' / 'include'}",
             str(c_src),
-            str(REPO_ROOT / "build" / "runtime" / "libaether_rt.a"),
+            str(REPO_ROOT / "build" / "lib" / "libaether_rt.a"),
             "-ldl",
             "-lm",
             "-pthread",
@@ -610,7 +610,7 @@ def test_route_hpp_and_route_j_dynamic_qwen3_single_so_e2e(tmp_path: Path):
     from aether.nn import CompiledModel
     from midend.run_midend import compile_aetherbc_to_midend
     from backends.cuda.compile_cuda import compile_midend_to_cuda
-    from backends.x86_cpu.compile_x86 import compile_midend_to_so
+    from backends.x86.compile_x86 import compile_midend_to_so
 
     dev = DeviceRef.CPU(0)
     cfg = Qwen3Config(
@@ -755,8 +755,8 @@ int main(int argc, char **argv) {
     clang_bin = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
     subprocess.run(
         [
-            clang_bin, "-O2", f"-I{REPO_ROOT / 'runtime' / 'include'}",
-            str(c_src), str(REPO_ROOT / "build" / "runtime" / "libaether_rt.a"),
+            clang_bin, "-O2", f"-I{REPO_ROOT / 'src' / 'runtime' / 'include'}",
+            str(c_src), str(REPO_ROOT / "build" / "lib" / "libaether_rt.a"),
             "-ldl", "-lm", "-pthread", "-o", str(runner),
         ],
         check=True,

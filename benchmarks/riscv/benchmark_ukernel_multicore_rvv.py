@@ -25,7 +25,7 @@ import numpy as np
 
 RV_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for p in (str(REPO_ROOT), str(REPO_ROOT / "python"), str(RV_DIR)):
+for p in (str(REPO_ROOT), str(REPO_ROOT / "src" / "frontend" / "python"), str(RV_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 

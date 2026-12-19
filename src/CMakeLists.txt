@@ -1,0 +1,5 @@
+add_subdirectory(frontend)
+add_subdirectory(midend)
+add_subdirectory(backends)
+add_subdirectory(runtime)
+add_subdirectory(tools/aether-opt)
