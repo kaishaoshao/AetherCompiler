@@ -1,18 +1,23 @@
-"""Hardware-agnostic virtual NPU TargetSpec profiles & legacy IR Roofline wrapper."""
+"""Unified hardware profile loader (single source of truth: `src/midend/profiles/*.json`)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
+from pathlib import Path
 from typing import Mapping
 
 from aether.dtype import DType
 from aether.graph.ir import GraphModuleIR
 from aether.graph.types import TensorType
 
+# Resolve `src/midend/profiles/` relative to `src/frontend/python/aether/analysis/spec.py`
+PROFILES_DIR = Path(__file__).resolve().parents[5] / "src" / "midend" / "profiles"
+
 
 @dataclass(frozen=True)
 class TargetSpec:
-    """前端只读目标能力描述：芯片架构定型前用虚拟 Profile，定型后无缝替换。"""
+    """只读目标能力描述，由 `src/midend/profiles/*.json` 统一加载。"""
 
     name: str
     device_kind: str = "npu"
@@ -27,35 +32,42 @@ class TargetSpec:
     interconnect_bandwidth_gbps: float = 400.0
 
 
-VIRTUAL_NPU_EDGE = TargetSpec(
-    name="virtual_npu_edge",
-    num_devices=1,
-    peak_tflops=32.0,
-    hbm_bandwidth_gbps=128.0,
-    hbm_capacity_gb=8.0,
-    sram_capacity_mb=8.0,
-    interconnect_bandwidth_gbps=32.0,
-)
+def load_profile_spec(profile_path: str | Path) -> TargetSpec:
+    """Load a `TargetSpec` directly from a canonical midend JSON profile."""
+    raw = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    rf = raw.get("roofline", {})
+    tiers = {t.get("name", ""): t for t in raw.get("memory_tiers", [])}
+    sram_tier = next((t for t in tiers.values() if t.get("space_id") == 1), {})
+    main_tier = next((t for t in tiers.values() if t.get("space_id") == 0), {})
 
-VIRTUAL_NPU_V0 = TargetSpec(
-    name="virtual_npu_v0",
-    num_devices=1,
-    peak_tflops=256.0,
-    hbm_bandwidth_gbps=1600.0,
-    hbm_capacity_gb=64.0,
-    sram_capacity_mb=32.0,
-    interconnect_bandwidth_gbps=400.0,
-)
+    sram_mb = float(rf.get("sram_capacity_mb", sram_tier.get("capacity_bytes", 0) / (1024.0 * 1024.0)))
+    hbm_bw = float(rf.get("hbm_bandwidth_gbps", main_tier.get("read_bandwidth_gbs", 128.0)))
+    hbm_cap_gb = float(rf.get("hbm_capacity_gb", max(1.0, main_tier.get("capacity_bytes", 0) / (1024.0 ** 3))))
+    compute = raw.get("compute", {})
+    default_tflops = max(
+        1.0,
+        float(compute.get("count", 1))
+        * float(compute.get("mac_m", 16))
+        * float(compute.get("mac_n", 16))
+        * float(compute.get("mac_k", 16))
+        * 2.0
+        / 1000.0,
+    )
+    return TargetSpec(
+        name=str(raw.get("target_id", Path(profile_path).stem)),
+        device_kind=str(rf.get("device_kind", "npu")),
+        num_devices=int(rf.get("num_devices", compute.get("count", 1))),
+        peak_tflops=float(rf.get("peak_tflops", default_tflops)),
+        hbm_bandwidth_gbps=hbm_bw,
+        hbm_capacity_gb=hbm_cap_gb,
+        sram_capacity_mb=sram_mb,
+        interconnect_bandwidth_gbps=float(rf.get("interconnect_bandwidth_gbps", 400.0)),
+    )
 
-VIRTUAL_NPU_CLUSTER_8X = TargetSpec(
-    name="virtual_npu_cluster_8x",
-    num_devices=8,
-    peak_tflops=512.0,
-    hbm_bandwidth_gbps=3200.0,
-    hbm_capacity_gb=96.0,
-    sram_capacity_mb=64.0,
-    interconnect_bandwidth_gbps=900.0,
-)
+
+VIRTUAL_NPU_EDGE = load_profile_spec(PROFILES_DIR / "virtual_npu" / "virtual_npu_edge.json")
+VIRTUAL_NPU_V0 = load_profile_spec(PROFILES_DIR / "virtual_npu" / "virtual_npu_v0.json")
+VIRTUAL_NPU_CLUSTER_8X = load_profile_spec(PROFILES_DIR / "virtual_npu" / "virtual_npu_cluster_8x.json")
 
 TARGET_PRESETS: dict[str, TargetSpec] = {
     "edge": VIRTUAL_NPU_EDGE,

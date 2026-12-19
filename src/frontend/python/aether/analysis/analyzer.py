@@ -16,7 +16,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping
 
-from aether.target.spec import TARGET_PRESETS, VIRTUAL_NPU_V0, TargetSpec
+from aether.analysis.spec import TARGET_PRESETS, VIRTUAL_NPU_V0, TargetSpec
 
 _DTYPE_BYTES: dict[str, float] = {
     "f32": 4.0,

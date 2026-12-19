@@ -1,0 +1,50 @@
+{
+  "target_id": "virtual_npu_cluster_8x",
+  "prefer_static_workspace": true,
+  "compute": {
+    "id": "virtual_npu_cluster_8x_cube",
+    "kind": "systolic_cube",
+    "count": 8,
+    "vector_bits": 1024,
+    "mac_m": 64,
+    "mac_n": 64,
+    "mac_k": 64,
+    "supports_async_dma": true,
+    "local_tier": "onchip_sram",
+    "supported_ops": [
+      "linalg.matmul",
+      "linalg.batch_matmul"
+    ]
+  },
+  "memory_tiers": [
+    {
+      "name": "onchip_sram",
+      "space_id": 1,
+      "capacity_bytes": 67108864,
+      "alignment_bytes": 128,
+      "read_bandwidth_gbs": 12800.0,
+      "write_bandwidth_gbs": 12800.0,
+      "latency_cycles": 2,
+      "is_scratchpad": true
+    },
+    {
+      "name": "hbm_main",
+      "space_id": 0,
+      "capacity_bytes": 103079215104,
+      "alignment_bytes": 128,
+      "read_bandwidth_gbs": 3200.0,
+      "write_bandwidth_gbs": 3200.0,
+      "latency_cycles": 70,
+      "is_scratchpad": false
+    }
+  ],
+  "roofline": {
+    "device_kind": "npu",
+    "num_devices": 8,
+    "peak_tflops": 512.0,
+    "hbm_bandwidth_gbps": 3200.0,
+    "hbm_capacity_gb": 96.0,
+    "sram_capacity_mb": 64.0,
+    "interconnect_bandwidth_gbps": 900.0
+  }
+}

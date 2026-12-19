@@ -29,7 +29,7 @@ from run_riscv_qemu import run_riscv_elf
 import run_qwen3_0_6b_layer_riscv as q3_mod
 
 MODELS_DIR = Path("/home/kaikai/learn/models")
-NPU_JSON = REPO_ROOT / "src/midend/targets/npu/custom_npu_256k.json"
+NPU_JSON = REPO_ROOT / "src/midend/profiles/npu/custom_npu_256k.json"
 
 
 def _cos_diff(actual: np.ndarray, gold: np.ndarray) -> tuple[float, float]:

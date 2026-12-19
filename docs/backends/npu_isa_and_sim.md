@@ -34,5 +34,5 @@
 - 为 **Cube（脉动阵列）**、**Vector（向量单元）**、**DMA_IN / DMA_OUT（双通道异步搬运）** 和 **NoC（核间集合通信）** 四类硬件队列自动插入细粒度事件依赖（`wait_event` / `signal_event`），生成机器可读的命令流 JSON。
 
 ### 2.2 周期精确仿真与芯片架构探索 DSE (`backends/npu_sim/npu_sim.py`)
-- 基于 `targets/npu/{edge_npu_128k,custom_npu_256k,datacenter_npu_2m}.json` 三档芯片配置，模拟多引擎并行发射、Ping-Pong 双缓冲隐藏访存延迟、片上 SRAM 溢出代价以及 4-Core Ring / 2D-Mesh NoC AllReduce 周期；
+- 基于 `src/midend/profiles/npu/{edge_npu_128k,custom_npu_256k,datacenter_npu_2m}.json` 三档芯片配置，模拟多引擎并行发射、Ping-Pong 双缓冲隐藏访存延迟、片上 SRAM 溢出代价以及 4-Core Ring / 2D-Mesh NoC AllReduce 周期；
 - 自动导出 **Perfetto / Chrome Tracing JSON** 甘特图与软硬件协同 DSE 报告（基准脚本位于 `benchmarks/npu_sim/`），在流片前量化评估“SRAM 扩容 vs DMA 带宽 vs Cube 算力”的真实端到端收益。

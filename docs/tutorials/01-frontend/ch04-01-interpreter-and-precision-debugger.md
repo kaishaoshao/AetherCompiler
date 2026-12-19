@@ -9,7 +9,7 @@ Layer 1 aether IR (.aetherbc / GraphModuleIR)
   ├──▶ AetherInterpreter._bind_symbols()   (检查静态维匹配 + 共享符号零冲突)
   ├──▶ AetherInterpreter._dispatch()       (拓扑执行 + 严格无广播 assert + Buffer 原地更新)
   ├──▶ PrecisionDebugger.on_tensor()       (每算子 min/max 追踪 + CosineSim/MaxAbsDiff 对拍)
-  └──▶ aether.target.analyze_roofline()    (按 VirtualNPU TargetSpec 估算 FLOPs 与权重字节数)
+  └──▶ aether.analysis.analyze_roofline()    (按 VirtualNPU TargetSpec 估算 FLOPs 与权重字节数)
 ```
 
 ---
@@ -20,7 +20,7 @@ Layer 1 aether IR (.aetherbc / GraphModuleIR)
 | :--- | :--- |
 | `python/aether/interpreter/engine.py` | 实现 `AetherInterpreter`、`register_custom_ref`、`PrecisionDebugger`。 |
 | `python/aether/interpreter/array_ops.py` | 零第三方依赖的 `RefTensor` 与严格无广播算子参考实现。 |
-| `python/aether/target/spec.py` | 虚拟芯片 `TargetSpec` 能力描述与 `analyze_roofline()`。 |
+| `python/aether/analysis/spec.py` | 虚拟芯片 `TargetSpec` 能力描述与 `analyze_roofline()`。 |
 
 ### A. 强契约解释器核心：`python/aether/interpreter/engine.py`
 
@@ -126,7 +126,7 @@ class AetherInterpreter:
         raise NotImplementedError(f"Unsupported op in AetherInterpreter: {op.name}")
 ```
 
-### B. 虚拟芯片 Roofline 静态估算：`python/aether/target/spec.py`
+### B. 虚拟芯片 Roofline 静态估算：`python/aether/analysis/spec.py`
 
 ```python
 def analyze_roofline(ir: GraphModuleIR, sym_bindings: Mapping[str, int], target: TargetSpec = VIRTUAL_NPU_V0) -> RooflineReport:

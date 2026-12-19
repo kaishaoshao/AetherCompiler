@@ -43,8 +43,8 @@ from aether.models import (
     WhisperConfig,
     WhisperEncoder,
 )
-from aether.target.analyzer import analyze_aetherbc
-from aether.target.spec import TARGET_PRESETS
+from aether.analysis.analyzer import analyze_aetherbc
+from aether.analysis.spec import TARGET_PRESETS
 
 SUPPORTED_MODELS = (
     "qwen3",

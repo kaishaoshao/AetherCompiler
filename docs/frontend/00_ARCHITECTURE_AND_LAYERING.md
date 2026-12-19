@@ -36,7 +36,7 @@
 ```mermaid
 flowchart TB
     L7["Layer 7: 商业交付与生态入口<br/>aether-compile CLI · aether-analyze CLI · CompileCache(LRU/ABI) · 8 套真实模型"]
-    L6["Layer 6: 可插拔高层框架与验证闭环<br/>aether.nn · aether.importers(torch/ONNX/Hybrid切分) · aether.distributed · aether.weights(SafeTensors/Packer) · aether.interpreter(Torch & Zero-Dep) · aether.target"]
+    L6["Layer 6: 可插拔高层框架与验证闭环<br/>aether.nn · aether.importers(torch/ONNX/Hybrid切分) · aether.distributed · aether.weights(SafeTensors/Packer) · aether.interpreter(Torch & Zero-Dep) · aether.analysis"]
     L5["Layer 5: 显式构图与统一张量层<br/>aether.graph(直连 C++ Builder / Subgraph / Cond / While / Assume) · aether.tensor(RealizationContext) · aether.diagnostics(源码高亮)"]
     L4["Layer 4: C++/Python 单源桥接层<br/>bindings/src/aether_core.cpp (nanobind · ScopedDiagCapture · inspect_bytecode)"]
     L3["Layer 3: 硬件无关前端优化流水线<br/>LegalizeRelaxedOps · SimplifyWithConstraints · EliminateIdentityOps(Reshape/Cast) · FoldWeightTranspose · FuseHorizontalMatmul · InlineCalls · AutoMixedPrecision · SpecializeShapes · ValidateDevices"]

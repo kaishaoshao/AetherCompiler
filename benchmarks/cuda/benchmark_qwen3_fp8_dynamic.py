@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--target-json",
         type=Path,
-        default=REPO_ROOT / "src/midend/targets/gpu/nvidia_rtx_pro6000_sm120.json",
+        default=REPO_ROOT / "src/midend/profiles/gpu/nvidia_rtx_pro6000_sm120.json",
         help="TargetProfile JSON under targets/gpu/",
     )
     ap.add_argument("--out-dir", type=Path, default=Path("/tmp/aether_cuda_bench"))

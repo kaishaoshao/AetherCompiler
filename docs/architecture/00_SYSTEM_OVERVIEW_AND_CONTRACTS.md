@@ -19,7 +19,7 @@ AetherCompiler 采用面向未知/多代 AI 芯片（GPU / CPU / 自研 NPU）�
   ┌────────────────────────────────────────────────────────┐
   │  Layer 2: Hardware-Parameterized Midend                │
   │  (`compiler/lib/Midend/` + `midend/run_midend.py`)     │
-  │  + External TargetProfile (`targets/{cpu,gpu,npu}/`)   │
+  │  + External TargetProfile (`src/midend/profiles/{cpu,gpu,npu,virtual_npu}/`)   │
   │  AetherToLinalg -> Fuse -> MinPeak -> Tile ->          │
   │  One-Shot Bufferize -> StaticMemPlan -> DMAStaging     │
   └──────────────────────────┬─────────────────────────────┘
@@ -84,7 +84,7 @@ AetherCompiler/
 │   ├── lib/{Core,Serving,NPU}/
 │   ├── tools/
 │   └── tests/
-├── targets/{cpu,gpu,npu}/            # 外部硬件 TargetProfile JSON 配置库
+├── src/midend/profiles/{cpu,gpu,npu,virtual_npu}/            # 外部硬件 TargetProfile JSON 配置库
 ├── python/aether/                    # Modular/MAX 风格前端 SDK & CLI
 ├── midend/                           # 独立中端驱动（契约 #1 -> 契约 #2）
 ├── backends/                         # 五大纯可插拔后端 + registry.py

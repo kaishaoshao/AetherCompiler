@@ -1,6 +1,6 @@
 # Ch40 — 中端源码分函数精讲：从 `Aether` Dialect 到静态规划 `.mid.mlir`
 
-> 本章对应目录：`src/midend/`（独立 C++ Pass 库 `libAetherMidend.a` + Python 驱动 `src/midend/run_midend.py` + `src/midend/targets/`）。
+> 本章对应目录：`src/midend/`（独立 C++ Pass 库 `libAetherMidend.a` + Python 驱动 `src/midend/run_midend.py` + `src/midend/profiles/`）。
 > 架构铁律：中端**零依赖任何后端**（关闭全部 `AETHER_ENABLE_BACKEND_*=OFF` 仍可独立通过 `39/39` CTest）。
 
 ---

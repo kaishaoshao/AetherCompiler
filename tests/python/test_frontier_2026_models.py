@@ -17,7 +17,7 @@ from aether.models import (
     Qwen4MoeConfig,
     Qwen4MoeForCausalLM,
 )
-from aether.target.analyzer import analyze_aetherbc
+from aether.analysis.analyzer import analyze_aetherbc
 from aether.weights import extract_weight_plan
 
 

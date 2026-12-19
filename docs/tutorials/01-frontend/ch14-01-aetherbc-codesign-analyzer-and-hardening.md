@@ -12,7 +12,7 @@
 真实场景中，芯片架构师拿到的往往只有一份 `.aetherbc` 二进制文件，而不是 Python 模型源码。我们在 [bindings/src/aether_core.cpp](../../bindings/src/aether_core.cpp) 中新增 `inspect_bytecode(ctx, bc_bytes)`：直接反序列化 `.aetherbc` 并验证 `mlir::verify`，随后遍历全部 `aether.graph` 导出每个 SSA Value 的符号维度、数据类型、逻辑设备与 Op 属性。
 
 ### 2. SSA Liveness 峰值激活显存 + 权重视图剥离
-在 [python/aether/target/analyzer.py](../../python/aether/target/analyzer.py) 中，`analyze_aetherbc(...)` 按拓扑序计算每个 SSA Value 的最后使用点（`last_use`），精确统计运行期活跃激活显存峰值 `peak_activation_bytes`，并与 `TargetSpec.sram_capacity_mb` 对比判断是否产生 SRAM 溢出（`FITS` vs `SPILL`）。
+在 [python/aether/analysis/analyzer.py](../../python/aether/analysis/analyzer.py) 中，`analyze_aetherbc(...)` 按拓扑序计算每个 SSA Value 的最后使用点（`last_use`），精确统计运行期活跃激活显存峰值 `peak_activation_bytes`，并与 `TargetSpec.sram_capacity_mb` 对比判断是否产生 SRAM 溢出（`FITS` vs `SPILL`）。
 
 > **实战踩坑与关键细节**：在 Layer 1 严格 IR 中，3D `matmul` 会把 2D 外部权重经 `aether.broadcast_to` 视图广播到 `[batch, K, N]`（例如 `lm_head` 权重广播后达 594 MB）。如果不做权重视图传播标记，`PeakAct` 会把权重视图误算成动态激活！通过在分析器中将 `broadcast_to / transpose / reshape / quant.dequantize` 作用于权重的结果继续标记为 `is_weight_val`，即可还原出真实的片上动态激活工作集大小。
 

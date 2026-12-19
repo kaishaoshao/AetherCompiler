@@ -31,7 +31,7 @@ from aether.models.qwen3 import (
     load_qwen3_weights,
 )
 from aether.nn import PagedKVCacheBlockManager
-from aether.target.analyzer import analyze_aetherbc
+from aether.analysis.analyzer import analyze_aetherbc
 
 
 def run_qwen3_28l_paged_serving(

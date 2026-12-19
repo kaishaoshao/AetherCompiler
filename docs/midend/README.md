@@ -1,7 +1,7 @@
 # AetherCompiler 中端技术手册 (`Midend`)
 
 AetherCompiler 的中端位于 **`compiler/lib/Midend/`**（C++17 / MLIR-19 静态库 `libAetherMidend.a`）与 **`midend/run_midend.py`**（独立契约驱动）。
-它的核心职责是：**消费硬件无关的契约 #1（`.aetherbc`）+ 外部硬件规格书（`targets/{cpu,gpu,npu}/*.json`），经过标准化的方言降级、算子融合、最小峰值调度、解析式分块、静态内存规划与异步 DMA 双缓冲标注，输出零 `aether.*` 残留、零后端符号泄漏的契约 #2（`.mid.mlir` + `.midend_manifest.json`）**。
+它的核心职责是：**消费硬件无关的契约 #1（`.aetherbc`）+ 外部硬件规格书（`src/midend/profiles/{cpu,gpu,npu,virtual_npu}/*.json`），经过标准化的方言降级、算子融合、最小峰值调度、解析式分块、静态内存规划与异步 DMA 双缓冲标注，输出零 `aether.*` 残留、零后端符号泄漏的契约 #2（`.mid.mlir` + `.midend_manifest.json`）**。
 
 ---
 
@@ -9,7 +9,7 @@ AetherCompiler 的中端位于 **`compiler/lib/Midend/`**（C++17 / MLIR-19 静�
 
 | 子目录 | 源文件 | 核心职责 |
 | :--- | :--- | :--- |
-| **`Target/`** | `TargetSpec.cpp` | 解析 `targets/{cpu,gpu,npu}/*.json` 中的片上 SRAM 容量、寄存器向量宽度、Cube/MMA 尺寸、带宽与对齐参数，生成 `TargetProfile` 驱动全管线决策 |
+| **`TargetSpec.cpp`** | `src/midend/lib/TargetSpec.cpp` | 解析 `src/midend/profiles/{cpu,gpu,npu,virtual_npu}/*.json` 中的片上 SRAM 容量、寄存器向量宽度、Cube/MMA 尺寸、带宽与对齐参数，生成 `TargetProfile` 驱动全管线决策 |
 | **`Conversion/`** | `AetherToLinalg.cpp` | `AetherToLinalg` 降级主控、外部权重提升（Weight Hoisting）、函数签名与动态维度 (`T=?, B=?`) 转换 |
 | | `AetherToLinalgElementwise.cpp` | 逐元素、广播、规约、Softmax、SiLU/GELU/Softplus、类型转换、Slice/Concat/Transpose/Reshape、**GPU Argmax (`linalg.generic` 最大值+索引归约)** 降级 |
 | | `AetherToLinalgMatmulQuant.cpp` | Matmul / BatchedMatmul / GroupedMatmul 与**零物化融合反量化矩阵乘**（FP8 E4M3 128×128 块量化、UE8M0、MXFP4 E2M1、W4A16 AWQ INT4） |
@@ -66,7 +66,7 @@ AetherCompiler 的中端位于 **`compiler/lib/Midend/`**（C++17 / MLIR-19 静�
 ## 3. 中端标准流水线与契约 #2 校验
 
 ```bash
-python3 -B midend/run_midend.py   --bytecode model.aetherbc   --out-dir /tmp/midend_out   --target-json targets/npu/custom_npu_256k.json   --fuse --schedule-min-peak --static-plan --dma-staging
+python3 -B src/midend/run_midend.py   --bytecode model.aetherbc   --out-dir /tmp/midend_out   --target-json src/midend/profiles/npu/custom_npu_256k.json   --fuse --schedule-min-peak --static-plan --dma-staging
 ```
 
 每次运行结束后，`validate_midend_contract()` 自动执行 3 项硬校验：

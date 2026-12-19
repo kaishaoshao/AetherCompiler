@@ -37,7 +37,7 @@ def _has_all_tools() -> bool:
 
 
 def test_shared_targets_directory_all_profiles_valid():
-    targets_dir = REPO_ROOT / "src" / "midend" / "targets"
+    targets_dir = REPO_ROOT / "src" / "midend" / "profiles"
     expected = {
         "edge_npu_128k.json",
         "custom_npu_256k.json",
@@ -127,7 +127,7 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     manifest = compile_aetherbc_to_midend(
         bc_path,
         mid_dir,
-        target_json=REPO_ROOT / "src" / "midend" / "targets" / "npu" / "custom_npu_256k.json",
+        target_json=REPO_ROOT / "src" / "midend" / "profiles" / "npu" / "custom_npu_256k.json",
         fuse=True,
         schedule_min_peak=True,
         static_plan=True,
@@ -166,7 +166,7 @@ def test_single_midend_artifact_feeds_all_three_backends(tmp_path: Path):
     npu_cs = compile_midend_to_npu_cmdstream(
         manifest_path,
         tmp_path / "be_npu",
-        target_json=REPO_ROOT / "src" / "midend" / "targets" / "npu" / "custom_npu_256k.json",
+        target_json=REPO_ROOT / "src" / "midend" / "profiles" / "npu" / "custom_npu_256k.json",
         enable_pingpong=True,
     )
     sim = simulate_npu_cmdstream(npu_cs)

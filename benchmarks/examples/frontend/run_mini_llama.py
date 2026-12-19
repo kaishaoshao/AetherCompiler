@@ -25,7 +25,7 @@ from aether.interpreter.array_ops import (
     ref_silu,
 )
 from aether.nn import Embedding, Linear, Module, RMSNorm
-from aether.target import analyze_roofline
+from aether.analysis import analyze_roofline
 
 
 @dataclass

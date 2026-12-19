@@ -12,7 +12,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NPU_DIR = REPO_ROOT / "src" / "backends" / "npu" / "sim"
 NPU_BENCH_DIR = REPO_ROOT / "benchmarks" / "npu"
-TARGETS_DIR = REPO_ROOT / "src" / "midend" / "targets"
+TARGETS_DIR = REPO_ROOT / "src" / "midend" / "profiles"
 
 
 def _has_mlir_tools() -> bool:

@@ -44,7 +44,7 @@ def Aether_Float4E2M1FNType : TypeDef<Aether_Dialect, "Float4E2M1FN"> {
 ### 2.2 绑定映射与亚字节显存统计（`aether_core.cpp` / `dtype.py` / `analyzer.py`）
 
 - **`bindings/src/aether_core.cpp`**：在 `parseElementType` 与 `elemTypeToString` 中成对映射 `aether::Float8E8M0FNUType` ↔ `"fp8_e8m0fnu"` 和 `aether::Float4E2M1FNType` ↔ `"fp4_e2m1fn"`（同时补齐 `f8e5m2` 与 `i4`）。
-- **注意事项（亚字节精度陷阱）**：`python/aether/target/analyzer.py` 中的 `_DTYPE_BYTES` 必须使用 `float`（`"fp4_e2m1fn": 0.5`, `"i4": 0.5`），否则 4-bit 权重的 HBM 容量会被错误放大 2× 甚至 8×！
+- **注意事项（亚字节精度陷阱）**：`python/aether/analysis/analyzer.py` 中的 `_DTYPE_BYTES` 必须使用 `float`（`"fp4_e2m1fn": 0.5`, `"i4": 0.5`），否则 4-bit 权重的 HBM 容量会被错误放大 2× 甚至 8×！
 
 ---
 

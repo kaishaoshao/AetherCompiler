@@ -16,7 +16,7 @@
 
 ## 2. 零源码 `.aetherbc` 芯片选型静态分析器（`aether-analyze`）
 
-通过 C++ `inspect_bytecode` + [analyzer.py](../../python/aether/target/analyzer.py)，芯片架构师无需 Python 模型代码，直接输入 `.aetherbc` 与虚拟芯片画像（`VIRTUAL_NPU_EDGE` / `VIRTUAL_NPU_V0` / `VIRTUAL_NPU_CLUSTER_8X`）即可获得：
+通过 C++ `inspect_bytecode` + [analyzer.py](../../python/aether/analysis/analyzer.py)，芯片架构师无需 Python 模型代码，直接输入 `.aetherbc` 与虚拟芯片画像（`VIRTUAL_NPU_EDGE` / `VIRTUAL_NPU_V0` / `VIRTUAL_NPU_CLUSTER_8X`）即可获得：
 - **全算子 FLOPs 分项**：覆盖 `Matmul`、`Conv1d/Conv2d`、`GQA Attention`、`Mamba SSM`、`MoE Top-K`、`Norm/Softmax`、`Elementwise` 与 `Dequantize`；
 - **精确 SSA Liveness 峰值激活显存（`PeakAct`）**：自动剥离 `broadcast_to/transpose/reshape/dequantize` 权重视图，准确判断工作集是否装入目标片上 SRAM（`FITS` vs `SPILL`）；
 - **权重显存 + 持久化状态显存（KV Cache / Mamba O(1) State）分解**；

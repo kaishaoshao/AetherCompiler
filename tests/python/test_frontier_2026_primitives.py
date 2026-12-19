@@ -13,7 +13,7 @@ from aether.dtype import DType, DeviceRef
 from aether.graph import Graph, TensorType, Weight, ops
 from aether.interpreter import AetherInterpreter, RefTensor
 from aether.nn import CompiledModel, FP8BlockLinear, GroupedExpertSwiGLU, MXFP4Linear
-from aether.target.analyzer import analyze_aetherbc
+from aether.analysis.analyzer import analyze_aetherbc
 from aether.weights import apply_weight_plan, extract_weight_plan
 
 

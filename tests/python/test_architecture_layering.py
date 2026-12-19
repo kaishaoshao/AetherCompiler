@@ -47,13 +47,14 @@ def test_six_dir_layout_b_hierarchy():
         "src/frontend/lib/Dialect",
         "src/frontend/bindings",
         "src/frontend/python/aether",
+        "src/frontend/python/aether/analysis",
         "src/midend/include/aether/Midend",
         "src/midend/lib/Conversion",
         "src/midend/lib/Transforms",
-        "src/midend/lib/Target",
-        "src/midend/targets/cpu",
-        "src/midend/targets/gpu",
-        "src/midend/targets/npu",
+        "src/midend/profiles/cpu",
+        "src/midend/profiles/gpu",
+        "src/midend/profiles/npu",
+        "src/midend/profiles/virtual_npu",
         "src/backends/cuda/lib",
         "src/backends/cuda/runtime/kernels",
         "src/backends/riscv/lib",
@@ -89,6 +90,13 @@ def test_six_dir_layout_b_hierarchy():
     ]
     missing = [d for d in required_dirs if not (REPO_ROOT / d).is_dir()]
     assert not missing, f"Missing Layout B directories: {missing}"
+    # no_confusing_target_dirs: ensure Target/targets naming collision never returns
+    bad_target_dirs = [
+        str(p.relative_to(REPO_ROOT))
+        for p in (REPO_ROOT / 'src').rglob('*')
+        if p.is_dir() and p.name.lower() in {'target', 'targets'}
+    ]
+    assert not bad_target_dirs, f"Confusing target/targets directories returned: {bad_target_dirs}"
 
 
 def test_cpp_compiler_include_dag_is_strictly_acyclic():

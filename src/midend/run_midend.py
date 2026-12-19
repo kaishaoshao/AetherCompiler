@@ -313,7 +313,7 @@ def main() -> None:
     parser.add_argument("--bytecode", required=True, help="Input Contract #1 `.aetherbc` path")
     parser.add_argument("--out-dir", required=True, help="Output directory for Contract #2 `.mid.mlir` & manifest")
     parser.add_argument("--target", default="", help="TargetProfile preset name")
-    parser.add_argument("--target-json", default="", help="Path to external TargetProfile JSON in targets/")
+    parser.add_argument("--target-json", default="", help="Path to external TargetProfile JSON in src/midend/profiles/")
     parser.add_argument("--fuse", action="store_true")
     parser.add_argument("--fuse-dequant-matmul", action="store_true")
     parser.add_argument("--flash-attention", action="store_true")

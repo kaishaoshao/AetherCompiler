@@ -24,7 +24,7 @@ from aether.graph.native_bridge import _load_native_core, lower_ir_to_native_mli
 from aether.interpreter.array_ops import RefTensor
 from aether.interpreter.engine import AetherInterpreter
 from aether.nn import CompiledModel
-from aether.target import (
+from aether.analysis import (
     VIRTUAL_NPU_CLUSTER_8X,
     VIRTUAL_NPU_EDGE,
     VIRTUAL_NPU_V0,
@@ -85,12 +85,12 @@ def test_stage1_aetherbc_codesign_analyzer_sram_liveness_comm_and_cli(tmp_path: 
     assert rep_edge.fits_in_sram is False  # spills 8MB Edge SRAM!
     assert rep_cluster.est_total_ms < rep_v0.est_total_ms
 
-    # 3. 验证 CLI `python -m aether.target.analyzer --bytecode ... --json`
+    # 3. 验证 CLI `python -m aether.analysis.analyzer --bytecode ... --json`
     proc = subprocess.run(
         [
             sys.executable,
             "-m",
-            "aether.target.analyzer",
+            "aether.analysis.analyzer",
             "--bytecode",
             str(bc_path),
             "--bind",

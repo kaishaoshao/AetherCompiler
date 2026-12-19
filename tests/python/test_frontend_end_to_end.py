@@ -10,7 +10,7 @@ import pytest
 from aether.dtype import DType, DeviceRef
 from aether.graph import Dim, Graph, StaticDim, SymbolicDim, TensorType, Weight, broadcast_shapes, ops
 from aether.interpreter import AetherInterpreter, RefTensor
-from aether.target import analyze_roofline
+from aether.analysis import analyze_roofline
 
 
 def test_symbolic_dim_canonicalization() -> None:

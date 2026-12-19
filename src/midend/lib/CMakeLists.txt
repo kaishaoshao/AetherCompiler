@@ -1,5 +1,5 @@
 add_mlir_library(AetherMidend
-  Target/TargetSpec.cpp
+  TargetSpec.cpp
   Conversion/AetherToLinalg.cpp
   Conversion/AetherToLinalgElementwise.cpp
   Conversion/AetherToLinalgMatmulQuant.cpp

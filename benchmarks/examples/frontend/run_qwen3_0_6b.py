@@ -25,7 +25,7 @@ from aether.graph import BufferType, TensorType
 from aether.interpreter import AetherTorchInterpreter, torch_compare
 from aether.models.qwen3 import Qwen3Config, Qwen3ForCausalLM, load_qwen3_weights
 from aether.models.qwen3.custom_ops import qwen3_qk_norm_rope_gqa_reference
-from aether.target import analyze_roofline
+from aether.analysis import analyze_roofline
 
 
 def _rms_norm_torch(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:

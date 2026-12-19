@@ -16,7 +16,7 @@ from aether.dtype import DType, DeviceRef
 from aether.graph import BufferType, TensorType
 from aether.interpreter import AetherInterpreter, RefTensor
 from aether.nn import MultiTenantLoRALinear, PagedGQAAttention, PagedKVCacheBlockManager
-from aether.target.analyzer import analyze_aetherbc
+from aether.analysis.analyzer import analyze_aetherbc
 
 
 def _has_torch() -> bool:

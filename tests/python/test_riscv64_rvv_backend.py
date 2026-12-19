@@ -508,7 +508,7 @@ def test_riscv64_route_b_symbolic_dynamic_zero_malloc_and_dma_staging_qemu(tmp_p
     bc_dma = tmp_path / "route_b_dma.aetherbc"
     CompiledModel(g_dma.build_ir(run_pipeline=True)).export_aetherbc(bc_dma, opt_pipeline=True)
 
-    npu_json = REPO_ROOT / "src" / "midend" / "targets" / "npu" / "custom_npu_256k.json"
+    npu_json = REPO_ROOT / "src" / "midend" / "profiles" / "npu" / "custom_npu_256k.json"
     abi_dma = compile_aetherbc_to_riscv(
         bc_dma,
         tmp_path / "npu_dma",
