@@ -313,6 +313,197 @@ struct LowerBufferSliceStoreOp : public OpConversionPattern<aether::BufferSliceS
   }
 };
 
+
+/// Lowers modular `aether.call @callee(...)` to standard `func.call @callee(...)`.
+struct LowerCallOp : public OpConversionPattern<aether::CallOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::CallOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> resTypes;
+    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(), resTypes)))
+      return failure();
+    rewriter.replaceOpWithNewOp<func::CallOp>(
+        op, op.getCallee(), resTypes, adaptor.getOperands());
+    return success();
+  }
+};
+
+static std::string sanitizeCustomSymbolName(StringRef raw) {
+  std::string out = "aether_custom_";
+  for (char ch : raw) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') || ch == '_')
+      out.push_back(ch);
+    else
+      out.push_back('_');
+  }
+  return out;
+}
+
+static Value resolveDimExprValue(OpBuilder &b, Location loc, Attribute targetDim,
+                                 aether::CustomOp op, ConversionPatternRewriter &rewriter) {
+  if (auto c = dyn_cast<aether::sh::ConstDimAttr>(targetDim))
+    return b.create<arith::ConstantIndexOp>(loc, c.getValue());
+
+  auto tryMatchValue = [&](Value origVal) -> Value {
+    auto aTy = dyn_cast<aether::TensorType>(origVal.getType());
+    if (!aTy) return Value();
+    auto dList = aTy.getShape().getDims();
+    for (int64_t d = 0; d < static_cast<int64_t>(dList.size()); ++d) {
+      if (dList[d] == targetDim) {
+        if (Value mapped = rewriter.getRemappedValue(origVal)) {
+          auto mTy = dyn_cast<RankedTensorType>(mapped.getType());
+          if (mTy && d < mTy.getRank())
+            return b.create<tensor::DimOp>(loc, mapped, d);
+        }
+      }
+    }
+    return Value();
+  };
+
+  for (Value opnd : op.getOperands())
+    if (Value v = tryMatchValue(opnd))
+      return v;
+  if (Block *blk = op->getBlock())
+    for (Value arg : blk->getArguments())
+      if (Value v = tryMatchValue(arg))
+        return v;
+
+  if (auto exprAttr = dyn_cast<aether::sh::ExprDimAttr>(targetDim)) {
+    Value lv = resolveDimExprValue(b, loc, exprAttr.getLhs(), op, rewriter);
+    Value rv = resolveDimExprValue(b, loc, exprAttr.getRhs(), op, rewriter);
+    if (lv && rv) {
+      StringRef kind = exprAttr.getKind();
+      if (kind == "mul") return b.create<arith::MulIOp>(loc, lv, rv);
+      if (kind == "add") return b.create<arith::AddIOp>(loc, lv, rv);
+      if (kind == "sub") return b.create<arith::SubIOp>(loc, lv, rv);
+      if (kind == "div") return b.create<arith::DivUIOp>(loc, lv, rv);
+    }
+  }
+  return Value();
+}
+
+static Value resolveDynamicDimForCustomOut(OpBuilder &b, Location loc,
+                                           aether::CustomOp op, int64_t outIdx,
+                                           int64_t dimIdx,
+                                           ConversionPatternRewriter &rewriter) {
+  auto outAetherTy = dyn_cast<aether::TensorType>(op.getResultTypes()[outIdx]);
+  if (!outAetherTy)
+    return Value();
+  auto outDims = outAetherTy.getShape().getDims();
+  if (dimIdx >= static_cast<int64_t>(outDims.size()))
+    return Value();
+  return resolveDimExprValue(b, loc, outDims[dimIdx], op, rewriter);
+}
+
+/// Low-priority fallback (benefit=0): lowers any unspecialized `aether.custom`
+/// op into a destination-passing-style (DPS) external `func.call` taking
+/// `memref<...>` inputs + pre-allocated `memref<...>` outputs and returning `()`.
+/// This is 100% legal in MLIR-19 `one-shot-bufferize`, preserves exact
+/// `aether.custom_symbol` & `aether.custom_params` metadata, and allows
+/// `AetherStaticMemoryPlan` to manage output buffers with ZERO hidden heap allocs!
+struct LowerGenericCustomOp : public OpConversionPattern<aether::CustomOp> {
+  LowerGenericCustomOp(TypeConverter &converter, MLIRContext *ctx)
+      : OpConversionPattern<aether::CustomOp>(converter, ctx, /*benefit=*/0) {}
+
+  LogicalResult matchAndRewrite(aether::CustomOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    SmallVector<Type> convResTypes;
+    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(), convResTypes)))
+      return failure();
+
+    // Build DPS memref argument list: [inputs..., outputs...]
+    SmallVector<Value> callArgs;
+    SmallVector<Type> callArgTypes;
+    for (Value inVal : adaptor.getOperands()) {
+      if (auto rt = dyn_cast<RankedTensorType>(inVal.getType())) {
+        auto memTy = MemRefType::get(rt.getShape(), rt.getElementType());
+        Value mr = rewriter.create<bufferization::ToMemrefOp>(loc, memTy, inVal, /*read_only=*/true);
+        callArgs.push_back(mr);
+        callArgTypes.push_back(memTy);
+      } else {
+        callArgs.push_back(inVal);
+        callArgTypes.push_back(inVal.getType());
+      }
+    }
+
+    SmallVector<std::pair<RankedTensorType, Value>> outBufs;
+    SmallVector<int64_t> outKind; // >=0 index in outBufs, -1 chain token
+    for (size_t i = 0; i < convResTypes.size(); ++i) {
+      if (convResTypes[i].isInteger(1)) {
+        outKind.push_back(-1);
+        continue;
+      }
+      auto rt = dyn_cast<RankedTensorType>(convResTypes[i]);
+      if (!rt)
+        return rewriter.notifyMatchFailure(op, "generic custom op requires ranked tensor or chain results");
+      SmallVector<Value> dynDims;
+      for (int64_t d = 0; d < rt.getRank(); ++d) {
+        if (rt.isDynamicDim(d)) {
+          Value dv = resolveDynamicDimForCustomOut(rewriter, loc, op, static_cast<int64_t>(i), d, rewriter);
+          if (!dv)
+            return rewriter.notifyMatchFailure(op, "cannot resolve dynamic output dim for custom op");
+          dynDims.push_back(dv);
+        }
+      }
+      auto memTy = MemRefType::get(rt.getShape(), rt.getElementType());
+      Value outBuf = rewriter.create<memref::AllocOp>(loc, memTy, dynDims);
+      callArgs.push_back(outBuf);
+      callArgTypes.push_back(memTy);
+      outKind.push_back(static_cast<int64_t>(outBufs.size()));
+      outBufs.push_back({rt, outBuf});
+    }
+
+    auto fnTy = rewriter.getFunctionType(callArgTypes, {});
+    ModuleOp mod = op->getParentOfType<ModuleOp>();
+    if (!mod)
+      return rewriter.notifyMatchFailure(op, "custom op missing enclosing module");
+
+    std::string baseName = sanitizeCustomSymbolName(op.getSymbol());
+    std::string declName = baseName;
+    int suffix = 0;
+    func::FuncOp decl;
+    while (true) {
+      if (auto existing = mod.lookupSymbol<func::FuncOp>(declName)) {
+        if (existing.getFunctionType() == fnTy) {
+          decl = existing;
+          break;
+        }
+        declName = baseName + "_" + std::to_string(++suffix);
+        continue;
+      }
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(mod.getBody());
+      decl = rewriter.create<func::FuncOp>(loc, declName, fnTy);
+      decl.setPrivate();
+      decl->setAttr("llvm.emit_c_interface", rewriter.getUnitAttr());
+      decl->setAttr("aether.custom_symbol", rewriter.getStringAttr(op.getSymbol()));
+      if (auto params = op.getParametersAttr(); params && !params.empty())
+        decl->setAttr("aether.custom_params", params);
+      break;
+    }
+
+    auto call = rewriter.create<func::CallOp>(loc, decl.getSymName(), TypeRange{}, callArgs);
+    call->setAttr("aether.custom_symbol", rewriter.getStringAttr(op.getSymbol()));
+    if (auto params = op.getParametersAttr(); params && !params.empty())
+      call->setAttr("aether.custom_params", params);
+    SmallVector<Value> outTensors;
+    for (int64_t k : outKind) {
+      if (k < 0) {
+        outTensors.push_back(rewriter.create<arith::ConstantIntOp>(loc, 0, 1));
+      } else {
+        auto [rt, buf] = outBufs[k];
+        outTensors.push_back(rewriter.create<bufferization::ToTensorOp>(
+            loc, rt, buf, /*restrict=*/true, /*writable=*/true));
+      }
+    }
+    rewriter.replaceOp(op, outTensors);
+    return success();
+  }
+};
+
 } // namespace
 
 namespace aether {
@@ -324,7 +515,7 @@ void populateAetherControlFlowPatterns(TypeConverter &converter,
   MLIRContext *ctx = patterns.getContext();
   patterns.add<LowerAllReduceOp, LowerAllGatherOp, LowerAllToAllOp,
                LowerCondOp, LowerWhileOp, LowerYieldOp, LowerChainCreateOp,
-               LowerBufferSliceStoreOp>(converter, ctx);
+               LowerBufferSliceStoreOp, LowerCallOp, LowerGenericCustomOp>(converter, ctx);
 }
 
 } // namespace detail

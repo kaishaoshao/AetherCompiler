@@ -116,6 +116,27 @@ struct LowerSiluOp : public OpConversionPattern<aether::SiluOp> {
   }
 };
 
+struct LowerRebindOp : public OpConversionPattern<aether::RebindOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::RebindOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Value input = adaptor.getInput();
+    auto outTy = getTypeConverter()->convertType(op.getResult().getType());
+    if (!outTy)
+      return failure();
+    if (input.getType() == outTy) {
+      rewriter.replaceOp(op, input);
+      return success();
+    }
+    if (isa<RankedTensorType>(input.getType()) && isa<RankedTensorType>(outTy)) {
+      rewriter.replaceOpWithNewOp<tensor::CastOp>(op, outTy, input);
+      return success();
+    }
+    return rewriter.notifyMatchFailure(op, "unsupported rebind type conversion");
+  }
+};
+
 struct LowerCastOp : public OpConversionPattern<aether::CastOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -174,6 +195,30 @@ struct LowerCastOp : public OpConversionPattern<aether::CastOp> {
   }
 };
 
+static Value findDynamicDimFromUsers(aether::BroadcastToOp op, int64_t dimIdx,
+                                     ConversionPatternRewriter &rewriter) {
+  for (Operation *user : op.getResult().getUsers()) {
+    for (Value opnd : user->getOperands()) {
+      if (opnd == op.getResult())
+        continue;
+      Value mapped = rewriter.getRemappedValue(opnd);
+      if (!mapped)
+        continue;
+      auto mTy = dyn_cast<RankedTensorType>(mapped.getType());
+      if (!mTy || mTy.getRank() <= dimIdx)
+        continue;
+      // Match same axis index when ranks agree, or leading dim for 3D matmul(lhs, broadcast_to(w))
+      if (mTy.getRank() == static_cast<int64_t>(cast<aether::TensorType>(op.getResult().getType()).getShape().getDims().size()) ||
+          (isa<aether::MatmulOp>(user) && dimIdx == 0)) {
+        if (mTy.isDynamicDim(dimIdx))
+          return rewriter.create<tensor::DimOp>(op.getLoc(), mapped, dimIdx);
+        return rewriter.create<arith::ConstantIndexOp>(op.getLoc(), mTy.getDimSize(dimIdx));
+      }
+    }
+  }
+  return Value();
+}
+
 struct LowerBroadcastToOp : public OpConversionPattern<aether::BroadcastToOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -196,9 +241,13 @@ struct LowerBroadcastToOp : public OpConversionPattern<aether::BroadcastToOp> {
     for (int64_t i = 0; i < outRank; ++i) {
       if (outTy.isDynamicDim(i)) {
         int64_t inIdx = i - offset;
-        if (inIdx < 0 || inTy.getDimSize(inIdx) == 1)
+        if (inIdx >= 0 && inTy.getDimSize(inIdx) != 1) {
+          dynDims.push_back(rewriter.create<tensor::DimOp>(op.getLoc(), adaptor.getInput(), inIdx));
+        } else if (Value inferred = findDynamicDimFromUsers(op, i, rewriter)) {
+          dynDims.push_back(inferred);
+        } else {
           return rewriter.notifyMatchFailure(op, "cannot infer dynamic broadcast dim without runtime value");
-        dynDims.push_back(rewriter.create<tensor::DimOp>(op.getLoc(), adaptor.getInput(), inIdx));
+        }
       }
     }
     Value init = rewriter.create<tensor::EmptyOp>(op.getLoc(), outTy, dynDims);
@@ -220,6 +269,7 @@ struct LowerBroadcastToOp : public OpConversionPattern<aether::BroadcastToOp> {
         [&](OpBuilder &nb, Location loc, ValueRange args) {
           nb.create<linalg::YieldOp>(loc, args[0]);
         });
+    generic->setAttr("aether.semantic_op", rewriter.getStringAttr("broadcast_to"));
     rewriter.replaceOp(op, generic.getResults());
     return success();
   }
@@ -490,7 +540,7 @@ void populateAetherElementwisePatterns(TypeConverter &converter,
                LowerBinaryElemOp<aether::SubOp, arith::SubFOp, arith::SubIOp>,
                LowerBinaryElemOp<aether::MulOp, arith::MulFOp, arith::MulIOp>,
                LowerBinaryElemOp<aether::DivOp, arith::DivFOp, arith::DivSIOp>,
-               LowerScaleOp, LowerReluOp, LowerSiluOp, LowerCastOp,
+               LowerScaleOp, LowerReluOp, LowerSiluOp, LowerCastOp, LowerRebindOp,
                LowerBroadcastToOp, LowerSliceOp, LowerSoftplusCustomOp,
                LowerReshapeOp, LowerConcatOp, LowerTransposeOp>(converter, ctx);
   for (StringRef uOp : {"aether.neg", "aether.exp", "aether.sqrt", "aether.tanh",

@@ -384,16 +384,24 @@ struct ConvertAetherToLinalgPass
     }
 
     // 清理融合后变为 dead 的独立反量化 / Naive Attention Score 链（零中间巨型缓冲物化！）
-    if (fuseDequantMatmul || flashAttention) {
+    {
       bool changed = true;
       while (changed) {
         changed = false;
         SmallVector<Operation *> deadOps;
         getOperation().walk([&](Operation *op) {
-          if (op->use_empty() &&
-              isa<linalg::GenericOp, linalg::FillOp, linalg::MatmulOp, linalg::BatchMatmulOp,
-                  tensor::EmptyOp>(op))
+          if (!op->use_empty()) return;
+          if (fuseDequantMatmul || flashAttention) {
+            if (isa<linalg::GenericOp, linalg::FillOp, linalg::MatmulOp, linalg::BatchMatmulOp,
+                    tensor::EmptyOp>(op))
+              deadOps.push_back(op);
+          } else if (auto g = dyn_cast<linalg::GenericOp>(op)) {
+            if (auto s = g->getAttrOfType<StringAttr>("aether.semantic_op");
+                s && s.getValue() == "broadcast_to")
+              deadOps.push_back(op);
+          } else if (isa<tensor::EmptyOp>(op)) {
             deadOps.push_back(op);
+          }
         });
         for (Operation *d : deadOps) {
           d->erase();

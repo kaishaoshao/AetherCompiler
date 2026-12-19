@@ -17,6 +17,15 @@
 
 ## [Unreleased]
 
+### Added (Midend Clean Sweep — 48/48 Ops, 11/11 Model Families)
+- **Midend 48/48 Op Coverage & 11/11 Model Families**: Closed every remaining gap in `src/midend/lib/Conversion/` with **0** warnings under `-Wall -Wextra` across all 12 midend C++ files:
+  - `LowerRebindOp` (`aether.rebind` → zero-copy identity / `tensor.cast`).
+  - `LowerCallOp` (`aether.call @callee` → `func.call @callee`).
+  - `LowerGenericCustomOp` (benefit=0 fallback): lowers any unspecialized `aether.custom` op to a destination-passing-style (DPS) external `func.call` returning `()` (`memref` inputs/outputs, `aether.custom_symbol` & `aether.custom_params` preserved, `!aether.chain` token support, recursive `#aether_sh.expr` dynamic dim resolution) — 100% legal in MLIR-19 `one-shot-bufferize`.
+  - `LowerMatmulFoldBroadcastRhsOp` (benefit=5) + `findDynamicDimFromUsers` in `LowerBroadcastToOp`: folds `broadcast_to(w:[K,N]|[1,K,N] -> [B,K,N])` directly into batched `linalg.generic` matmul with zero weight copy and full dynamic batch support.
+  - `LowerQuantDequantizeOp` & `LowerAWQAndAffineDequantOp`: added OCP `mxfp4` (packed `u8` + `fp4_e2m1fn` + UE8M0 scale), `symmetric_int8`, AutoAWQ `awq_int4` (`[0, 16, 4, 20, 8, 24, 12, 28]` + `qzeros`), and `affine_int4`.
+  - Verified via `tests/mlir/Conversion/aether_midend_complete_ops.mlir` (FileCheck) and `tests/python/test_midend_clean_all_models.py` (native `x86_64` `.so` numeric parity for `mxfp4`/`awq_int4`/folded broadcast matmul/`rebind+call+custom` + 11/11 model families compiling through `compile_aetherbc_to_midend`).
+
 ### Added (P0 Complete)
 - **Midend Lowerings (`src/midend/lib/Conversion/AetherToLinalgConvReduce.cpp`)**: Implemented full lowering patterns for `aether.conv1d` (NCL, groups/stride/padding/dilation/bias), `aether.conv2d` (NCHW, groups/stride/padding/dilation/bias), `aether.reduce_sum`, `aether.reduce_mean`, and `aether.transfer`, verified via FileCheck (`tests/mlir/Conversion/aether_conv_reduce_transfer.mlir`) and native `x86_64` `.so` numerical parity vs NumPy (`tests/python/test_p0_conv_reduce_codegen.py`).
 - **GPU Auto-Codegen (`src/backends/cuda/lib/AetherGPUAutoCodegen.cpp`)**: Added 1-axis warp-shuffle (`gpu.shuffle xor`, zero-SMEM, zero-barrier) reduction kernels (`addf`/`mulf`/`maximumf`/`maxnumf`/`minimumf`/`minnumf`/`addi` + fused pre-ops such as RMSNorm sum-of-squares) and `f16`/`bf16`/`i64` element type support with automatic `f32` promotion for inline PTX SFU instructions. Verified PTX 8.5 (`sm_89`) output contains `shfl.sync.bfly.b32`, zero `.extern`, and zero `.local` spills (`tests/mlir/Conversion/aether_gpu_auto_codegen_reduce.mlir`).

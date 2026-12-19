@@ -234,6 +234,79 @@ struct LowerFusedDequantMatmulOp : public OpConversionPattern<aether::MatmulOp> 
   }
 };
 
+/// Folds `aether.matmul(lhs:[B, M, K], aether.broadcast_to(w:[K, N] | [1, K, N] -> [B, K, N]))`
+/// directly into a batched `linalg.generic` matmul with ZERO `[B, K, N]` weight copy.
+struct LowerMatmulFoldBroadcastRhsOp : public OpConversionPattern<aether::MatmulOp> {
+  LowerMatmulFoldBroadcastRhsOp(TypeConverter &converter, MLIRContext *ctx)
+      : OpConversionPattern<aether::MatmulOp>(converter, ctx, /*benefit=*/5) {}
+
+  LogicalResult matchAndRewrite(aether::MatmulOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    auto bcOp = op.getRhs().getDefiningOp<aether::BroadcastToOp>();
+    if (!bcOp)
+      return failure();
+    Value lhs = adaptor.getLhs();
+    auto lhsTy = dyn_cast<RankedTensorType>(lhs.getType());
+    auto outTy = dyn_cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    if (!lhsTy || !outTy || lhsTy.getRank() != 3 || outTy.getRank() != 3)
+      return failure();
+    if (!outTy.getElementType().isF32() && !outTy.getElementType().isF16() &&
+        !outTy.getElementType().isBF16())
+      return failure();
+
+    Value rawW = rewriter.getRemappedValue(bcOp.getInput());
+    if (!rawW)
+      return failure();
+    auto wTy = dyn_cast<RankedTensorType>(rawW.getType());
+    if (!wTy)
+      return failure();
+    bool is2D = (wTy.getRank() == 2);
+    bool is1B3D = (wTy.getRank() == 3 && !wTy.isDynamicDim(0) && wTy.getDimSize(0) == 1);
+    if (!is2D && !is1B3D)
+      return failure();
+
+    Location loc = op.getLoc();
+    int64_t nDimIdx = is2D ? 1 : 2;
+    SmallVector<Value> dynDims;
+    if (outTy.isDynamicDim(0))
+      dynDims.push_back(rewriter.create<tensor::DimOp>(loc, lhs, 0));
+    if (outTy.isDynamicDim(1))
+      dynDims.push_back(rewriter.create<tensor::DimOp>(loc, lhs, 1));
+    if (outTy.isDynamicDim(2))
+      dynDims.push_back(rewriter.create<tensor::DimOp>(loc, rawW, nDimIdx));
+
+    Value empty = rewriter.create<tensor::EmptyOp>(loc, outTy, dynDims);
+    Value zero = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getFloatAttr(outTy.getElementType(), 0.0));
+    Value filled = rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
+
+    MLIRContext *ctx = rewriter.getContext();
+    AffineExpr dB = rewriter.getAffineDimExpr(0);
+    AffineExpr dM = rewriter.getAffineDimExpr(1);
+    AffineExpr dN = rewriter.getAffineDimExpr(2);
+    AffineExpr dK = rewriter.getAffineDimExpr(3);
+    AffineMap lhsMap = AffineMap::get(4, 0, {dB, dM, dK}, ctx);
+    AffineMap rhsMap = is2D
+                           ? AffineMap::get(4, 0, {dK, dN}, ctx)
+                           : AffineMap::get(4, 0, {rewriter.getAffineConstantExpr(0), dK, dN}, ctx);
+    AffineMap outMap = AffineMap::get(4, 0, {dB, dM, dN}, ctx);
+    SmallVector<utils::IteratorType> iters = {
+        utils::IteratorType::parallel, utils::IteratorType::parallel,
+        utils::IteratorType::parallel, utils::IteratorType::reduction};
+
+    auto bmm = rewriter.create<linalg::GenericOp>(
+        loc, TypeRange{outTy}, ValueRange{lhs, rawW}, ValueRange{filled},
+        ArrayRef<AffineMap>{lhsMap, rhsMap, outMap}, iters,
+        [&](OpBuilder &bb, Location bloc, ValueRange args) {
+          Value prod = bb.create<arith::MulFOp>(bloc, args[0], args[1]);
+          bb.create<linalg::YieldOp>(bloc, bb.create<arith::AddFOp>(bloc, args[2], prod).getResult());
+        });
+    bmm->setAttr("aether.folded_broadcast_rhs", rewriter.getBoolAttr(true));
+    rewriter.replaceOp(op, bmm.getResults());
+    return success();
+  }
+};
+
 struct LowerMatmulOp : public OpConversionPattern<aether::MatmulOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -375,15 +448,46 @@ struct LowerGroupedMatmulOp : public OpConversionPattern<aether::GroupedMatmulOp
   }
 };
 
+/// Branchless OCP MXFP4 E2M1FN (4-bit nibble) -> FP32 decoder.
+/// Exact IEEE-like LUT: [0, 0.5, 1, 1.5, 2, 3, 4, 6] * (+1 if sign==0 else -1).
+static Value decodeFP4E2M1FNToF32(OpBuilder &b, Location loc, Value nibI32) {
+  Value c0 = b.create<arith::ConstantIntOp>(loc, 0, 32);
+  Value c7 = b.create<arith::ConstantIntOp>(loc, 7, 32);
+  Value c8 = b.create<arith::ConstantIntOp>(loc, 8, 32);
+  Value mag = b.create<arith::AndIOp>(loc, nibI32, c7);
+  Value isNeg = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne,
+                                        b.create<arith::AndIOp>(loc, nibI32, c8), c0);
+  static const float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  Value val = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(kLut[0]));
+  for (int i = 1; i < 8; ++i) {
+    Value ci = b.create<arith::ConstantIntOp>(loc, i, 32);
+    Value eq = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, mag, ci);
+    Value fv = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(kLut[i]));
+    val = b.create<arith::SelectOp>(loc, eq, fv, val);
+  }
+  return b.create<arith::SelectOp>(loc, isNeg, b.create<arith::NegFOp>(loc, val), val);
+}
+
+static Value decodeUE8M0ByteToF32(OpBuilder &b, Location loc, Value scaleByte) {
+  Type f32Ty = b.getF32Type();
+  Value e32 = b.create<arith::ExtUIOp>(loc, b.getI32Type(), scaleByte);
+  Value c23 = b.create<arith::ConstantIntOp>(loc, 23, 32);
+  Value bits = b.create<arith::ShLIOp>(loc, e32, c23);
+  return b.create<arith::BitcastOp>(loc, f32Ty, bits);
+}
+
 struct LowerQuantDequantizeOp : public OpConversionPattern<aether::QuantDequantizeOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult matchAndRewrite(aether::QuantDequantizeOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
     StringRef scheme = op.getScheme();
-    if ((scheme != "fp8_block" && scheme != "fp8_ue8m0") || op.getZeros())
+    bool isMXFP4 = (scheme == "mxfp4");
+    bool isSymInt8 = (scheme == "symmetric_int8");
+    bool isFP8Block = (scheme == "fp8_block" || scheme == "fp8_ue8m0");
+    if ((!isFP8Block && !isMXFP4 && !isSymInt8) || op.getZeros())
       return rewriter.notifyMatchFailure(
-          op, "reference linalg lowering handles 2D fp8_block / fp8_ue8m0 without zeros");
+          op, "reference linalg lowering handles 2D fp8_block / fp8_ue8m0 / mxfp4 / symmetric_int8 without zeros");
 
     auto gs = op.getGroupShape();
     auto qw = adaptor.getQweight();
@@ -394,50 +498,201 @@ struct LowerQuantDequantizeOp : public OpConversionPattern<aether::QuantDequanti
       return rewriter.notifyMatchFailure(op, "expected rank-2 qweight and 2D group_shape");
 
     Location loc = op.getLoc();
-    Value init = createEmptyLike(rewriter, loc, outTy, qw);
     Value cBh = rewriter.create<arith::ConstantIndexOp>(loc, gs[0]);
     Value cBw = rewriter.create<arith::ConstantIndexOp>(loc, gs[1]);
     Type f32Ty = rewriter.getF32Type();
     Type dstElem = outTy.getElementType();
-    bool isUE8M0 = (scheme == "fp8_ue8m0");
+    bool isUE8M0 = (scheme == "fp8_ue8m0" || isMXFP4);
     bool isFP8Weight =
         llvm::isa<Float8E4M3FNType>(cast<aether::TensorType>(op.getQweight().getType()).getElementType());
+    bool isPackedMXFP4 = isMXFP4 && qwTy.getDimSize(1) * 2 == outTy.getDimSize(1);
 
+    // Build output tensor empty matching outTy (NOT qwTy when packed 2x FP4 per byte!)
+    SmallVector<Value> outDynDims;
+    for (int64_t d = 0; d < 2; ++d) {
+      if (outTy.isDynamicDim(d)) {
+        Value base = rewriter.create<tensor::DimOp>(loc, qw, d);
+        if (isPackedMXFP4 && d == 1)
+          base = rewriter.create<arith::MulIOp>(loc, base, rewriter.create<arith::ConstantIndexOp>(loc, 2));
+        outDynDims.push_back(base);
+      }
+    }
+    Value init = rewriter.create<tensor::EmptyOp>(loc, outTy, outDynDims);
     auto idMap = rewriter.getMultiDimIdentityMap(2);
-    SmallVector<AffineMap> maps(2, idMap);
     SmallVector<utils::IteratorType> iters(2, utils::IteratorType::parallel);
+    auto scTy = cast<RankedTensorType>(sc.getType());
+
+    auto decodeScaleAt = [&](OpBuilder &nb, Location nloc, Value i, Value j) -> Value {
+      Value si = nb.create<arith::DivUIOp>(nloc, i, cBh);
+      Value sj = nb.create<arith::DivUIOp>(nloc, j, cBw);
+      Value sRaw = (scTy.getRank() == 1)
+                       ? nb.create<tensor::ExtractOp>(nloc, sc, ValueRange{si}).getResult()
+                       : nb.create<tensor::ExtractOp>(nloc, sc, ValueRange{si, sj}).getResult();
+      if (isUE8M0 && sRaw.getType().isInteger(8))
+        return decodeUE8M0ByteToF32(nb, nloc, sRaw);
+      if (isa<FloatType>(sRaw.getType()) && sRaw.getType() != f32Ty)
+        return nb.create<arith::ExtFOp>(nloc, f32Ty, sRaw);
+      return sRaw;
+    };
+
+    SmallVector<Value> genIns;
+    SmallVector<AffineMap> maps;
+    if (!isPackedMXFP4) {
+      genIns.push_back(qw);
+      maps = {idMap, idMap};
+    } else {
+      maps = {idMap};
+    }
 
     auto generic = rewriter.create<linalg::GenericOp>(
-        loc, outTy, ValueRange{qw}, ValueRange{init}, maps, iters,
+        loc, outTy, genIns, ValueRange{init}, maps, iters,
         [&](OpBuilder &nb, Location nloc, ValueRange args) {
           Value i = nb.create<linalg::IndexOp>(nloc, 0);
           Value j = nb.create<linalg::IndexOp>(nloc, 1);
-          Value si = nb.create<arith::DivUIOp>(nloc, i, cBh);
-          Value sj = nb.create<arith::DivUIOp>(nloc, j, cBw);
-          Value sRaw = nb.create<tensor::ExtractOp>(nloc, sc, ValueRange{si, sj});
+          Value sF32 = decodeScaleAt(nb, nloc, i, j);
 
-          Value sF32 = sRaw;
-          if (isUE8M0 && sRaw.getType().isInteger(8)) {
-            // IEEE-754 单指令精确解码 2^(e - 127): bitcast<f32>(zext(e) << 23)
-            Value e32 = nb.create<arith::ExtUIOp>(nloc, nb.getI32Type(), sRaw);
-            Value c23 = nb.create<arith::ConstantIntOp>(nloc, 23, 32);
-            Value bits = nb.create<arith::ShLIOp>(nloc, e32, c23);
-            sF32 = nb.create<arith::BitcastOp>(nloc, f32Ty, bits);
-          } else if (isa<FloatType>(sRaw.getType()) && sRaw.getType() != f32Ty) {
-            sF32 = nb.create<arith::ExtFOp>(nloc, f32Ty, sRaw);
-          }
-
-          Value qVal = args[0];
-          Value qF32 = qVal;
-          if (isFP8Weight) {
-            qF32 = decodeFP8E4M3FNToF32(nb, nloc, qVal);
-          } else if (isa<FloatType>(qVal.getType()) && qVal.getType() != f32Ty) {
-            qF32 = nb.create<arith::ExtFOp>(nloc, f32Ty, qVal);
-          } else if (isa<IntegerType>(qVal.getType())) {
-            qF32 = nb.create<arith::SIToFPOp>(nloc, f32Ty, qVal);
+          Value qF32;
+          if (isPackedMXFP4) {
+            Value c2 = nb.create<arith::ConstantIndexOp>(nloc, 2);
+            Value jByte = nb.create<arith::DivUIOp>(nloc, j, c2);
+            Value isHi = nb.create<arith::CmpIOp>(
+                nloc, arith::CmpIPredicate::ne,
+                nb.create<arith::RemUIOp>(nloc, j, c2),
+                nb.create<arith::ConstantIndexOp>(nloc, 0));
+            Value rawByte = nb.create<tensor::ExtractOp>(nloc, qw, ValueRange{i, jByte});
+            Value byteI32 = nb.create<arith::ExtUIOp>(nloc, nb.getI32Type(), rawByte);
+            Value hiNib = nb.create<arith::ShRUIOp>(nloc, byteI32, nb.create<arith::ConstantIntOp>(nloc, 4, 32));
+            Value nib = nb.create<arith::SelectOp>(nloc, isHi, hiNib, byteI32);
+            qF32 = decodeFP4E2M1FNToF32(nb, nloc, nib);
+          } else if (isMXFP4) {
+            Value rawVal = args[0];
+            Value vI32 = isa<IntegerType>(rawVal.getType())
+                             ? nb.create<arith::ExtUIOp>(nloc, nb.getI32Type(), rawVal).getResult()
+                             : nb.create<arith::FPToSIOp>(nloc, nb.getI32Type(), rawVal).getResult();
+            qF32 = decodeFP4E2M1FNToF32(nb, nloc, vI32);
+          } else {
+            Value qVal = args[0];
+            if (isFP8Weight) {
+              qF32 = decodeFP8E4M3FNToF32(nb, nloc, qVal);
+            } else if (isa<FloatType>(qVal.getType()) && qVal.getType() != f32Ty) {
+              qF32 = nb.create<arith::ExtFOp>(nloc, f32Ty, qVal);
+            } else if (isa<IntegerType>(qVal.getType())) {
+              qF32 = nb.create<arith::SIToFPOp>(nloc, f32Ty, qVal);
+            } else {
+              qF32 = qVal;
+            }
           }
 
           Value prod = nb.create<arith::MulFOp>(nloc, qF32, sF32);
+          if (dstElem != f32Ty)
+            prod = nb.create<arith::TruncFOp>(nloc, dstElem, prod);
+          nb.create<linalg::YieldOp>(nloc, prod);
+        });
+    rewriter.replaceOp(op, generic.getResults());
+    return success();
+  }
+};
+
+/// Unpacks AutoAWQ GEMM `awq_int4` (`qweight:[K, N/8] i32`, `qzeros:[K/g, N/8] i32`,
+/// `scales:[K/g, N]`) using exact AutoAWQ shift order `[0, 16, 4, 20, 8, 24, 12, 28]`,
+/// and also lowers `affine_int4` (`(q - z) * scale`).
+struct LowerAWQAndAffineDequantOp : public OpConversionPattern<aether::QuantDequantizeOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult matchAndRewrite(aether::QuantDequantizeOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    StringRef scheme = op.getScheme();
+    bool isAWQ = (scheme == "awq_int4");
+    bool isAffine = (scheme == "affine_int4");
+    if (!isAWQ && !isAffine)
+      return failure();
+    if (isAWQ && !adaptor.getZeros())
+      return rewriter.notifyMatchFailure(op, "awq_int4 requires qzeros");
+
+    Value qw = adaptor.getQweight();
+    Value sc = adaptor.getScales();
+    Value zr = adaptor.getZeros();
+    auto qwTy = cast<RankedTensorType>(qw.getType());
+    auto outTy = cast<RankedTensorType>(getTypeConverter()->convertType(op.getResult().getType()));
+    if (qwTy.getRank() != 2 || outTy.getRank() != 2)
+      return rewriter.notifyMatchFailure(op, "expected rank-2 qweight for awq_int4/affine_int4");
+
+    auto gs = op.getGroupShape();
+    int64_t g = (!gs.empty() && gs[0] > 0) ? gs[0] : 1;
+    Location loc = op.getLoc();
+    Type f32Ty = rewriter.getF32Type();
+    Type dstElem = outTy.getElementType();
+    Value cG = rewriter.create<arith::ConstantIndexOp>(loc, g);
+    Value c8 = rewriter.create<arith::ConstantIndexOp>(loc, 8);
+    Value cMask = rewriter.create<arith::ConstantIntOp>(loc, 0xF, 32);
+
+    SmallVector<Value> dynDims;
+    if (outTy.isDynamicDim(0))
+      dynDims.push_back(rewriter.create<tensor::DimOp>(loc, qw, 0));
+    if (outTy.isDynamicDim(1)) {
+      Value d1 = rewriter.create<tensor::DimOp>(loc, qw, 1);
+      dynDims.push_back(isAWQ ? rewriter.create<arith::MulIOp>(loc, d1, c8).getResult() : d1);
+    }
+    Value init = rewriter.create<tensor::EmptyOp>(loc, outTy, dynDims);
+    auto idMap = rewriter.getMultiDimIdentityMap(2);
+    SmallVector<utils::IteratorType> iters(2, utils::IteratorType::parallel);
+
+    auto emitAWQShift = [&](OpBuilder &nb, Location nloc, Value laneIdx) -> Value {
+      // Exact AutoAWQ pack order: [0, 16, 4, 20, 8, 24, 12, 28]
+      static const int32_t kShifts[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+      Value lane32 = nb.create<arith::IndexCastOp>(nloc, nb.getI32Type(), laneIdx);
+      Value s = nb.create<arith::ConstantIntOp>(nloc, kShifts[0], 32);
+      for (int i = 1; i < 8; ++i) {
+        Value eq = nb.create<arith::CmpIOp>(nloc, arith::CmpIPredicate::eq, lane32,
+                                            nb.create<arith::ConstantIntOp>(nloc, i, 32));
+        s = nb.create<arith::SelectOp>(nloc, eq, nb.create<arith::ConstantIntOp>(nloc, kShifts[i], 32), s);
+      }
+      return s;
+    };
+
+    auto generic = rewriter.create<linalg::GenericOp>(
+        loc, outTy, ValueRange{}, ValueRange{init}, ArrayRef<AffineMap>{idMap}, iters,
+        [&](OpBuilder &nb, Location nloc, ValueRange) {
+          Value i = nb.create<linalg::IndexOp>(nloc, 0);
+          Value j = nb.create<linalg::IndexOp>(nloc, 1);
+          Value qF32, zF32, sF32;
+          if (isAWQ) {
+            Value gi = nb.create<arith::DivUIOp>(nloc, i, cG);
+            Value jPack = nb.create<arith::DivUIOp>(nloc, j, c8);
+            Value lane = nb.create<arith::RemUIOp>(nloc, j, c8);
+            Value shift = emitAWQShift(nb, nloc, lane);
+            Value qWord = nb.create<tensor::ExtractOp>(nloc, qw, ValueRange{i, jPack});
+            Value zWord = nb.create<tensor::ExtractOp>(nloc, zr, ValueRange{gi, jPack});
+            Value qI32 = isa<IntegerType>(qWord.getType()) && qWord.getType().isInteger(32)
+                             ? qWord
+                             : nb.create<arith::ExtUIOp>(nloc, nb.getI32Type(), qWord).getResult();
+            Value zI32 = isa<IntegerType>(zWord.getType()) && zWord.getType().isInteger(32)
+                             ? zWord
+                             : nb.create<arith::ExtUIOp>(nloc, nb.getI32Type(), zWord).getResult();
+            Value qN = nb.create<arith::AndIOp>(nloc, nb.create<arith::ShRUIOp>(nloc, qI32, shift), cMask);
+            Value zN = nb.create<arith::AndIOp>(nloc, nb.create<arith::ShRUIOp>(nloc, zI32, shift), cMask);
+            qF32 = nb.create<arith::SIToFPOp>(nloc, f32Ty, qN);
+            zF32 = nb.create<arith::SIToFPOp>(nloc, f32Ty, zN);
+            Value sRaw = nb.create<tensor::ExtractOp>(nloc, sc, ValueRange{gi, j});
+            sF32 = (sRaw.getType() == f32Ty) ? sRaw : nb.create<arith::ExtFOp>(nloc, f32Ty, sRaw).getResult();
+          } else {
+            Value gj = nb.create<arith::DivUIOp>(nloc, j, cG);
+            Value qRaw = nb.create<tensor::ExtractOp>(nloc, qw, ValueRange{i, j});
+            qF32 = isa<IntegerType>(qRaw.getType())
+                       ? nb.create<arith::SIToFPOp>(nloc, f32Ty, qRaw).getResult()
+                       : ((qRaw.getType() == f32Ty) ? qRaw : nb.create<arith::ExtFOp>(nloc, f32Ty, qRaw).getResult());
+            if (zr) {
+              Value zRaw = nb.create<tensor::ExtractOp>(nloc, zr, ValueRange{i, gj});
+              zF32 = isa<IntegerType>(zRaw.getType())
+                         ? nb.create<arith::SIToFPOp>(nloc, f32Ty, zRaw).getResult()
+                         : ((zRaw.getType() == f32Ty) ? zRaw : nb.create<arith::ExtFOp>(nloc, f32Ty, zRaw).getResult());
+            } else {
+              zF32 = nb.create<arith::ConstantOp>(nloc, nb.getF32FloatAttr(0.0f));
+            }
+            Value sRaw = nb.create<tensor::ExtractOp>(nloc, sc, ValueRange{i, gj});
+            sF32 = (sRaw.getType() == f32Ty) ? sRaw : nb.create<arith::ExtFOp>(nloc, f32Ty, sRaw).getResult();
+          }
+          Value prod = nb.create<arith::MulFOp>(nloc, nb.create<arith::SubFOp>(nloc, qF32, zF32), sF32);
           if (dstElem != f32Ty)
             prod = nb.create<arith::TruncFOp>(nloc, dstElem, prod);
           nb.create<linalg::YieldOp>(nloc, prod);
@@ -457,7 +712,7 @@ void populateAetherMatmulQuantPatterns(TypeConverter &converter,
                                        RewritePatternSet &patterns,
                                        bool fuseDequantMatmul) {
   MLIRContext *ctx = patterns.getContext();
-  patterns.add<LowerMatmulOp, LowerGroupedMatmulOp, LowerQuantDequantizeOp>(
+  patterns.add<LowerMatmulOp, LowerMatmulFoldBroadcastRhsOp, LowerGroupedMatmulOp, LowerQuantDequantizeOp, LowerAWQAndAffineDequantOp>(
       converter, ctx);
   if (fuseDequantMatmul)
     patterns.add<LowerFusedDequantMatmulOp>(converter, ctx);

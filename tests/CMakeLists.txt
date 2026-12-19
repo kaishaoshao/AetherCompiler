@@ -184,6 +184,11 @@ if(FILECHECK_BIN)
     COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_conv_reduce_transfer.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_conv_reduce_transfer.mlir"
   )
 
+  add_test(
+    NAME mlir_conv_aether_midend_complete_ops
+    COMMAND bash -c "$<TARGET_FILE:aether-opt> ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_midend_complete_ops.mlir --aether-to-linalg | ${FILECHECK_BIN} ${CMAKE_CURRENT_SOURCE_DIR}/mlir/Conversion/aether_midend_complete_ops.mlir"
+  )
+
   # --- 4. Negative Diagnostic & Verifier Tests ---
   set(_negative_mlir_tests
     validate_device_mismatch
